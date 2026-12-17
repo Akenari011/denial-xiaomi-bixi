@@ -80,7 +80,12 @@ Hardware survey and port record following the `linux-perpetua` `add-device` proc
 - **DT handoff host check**: `devices/handoff/test` passed (`exit 0`) against live `/sys/firmware/fdt` with `0xa8010000 0xaa3affff` (`16 ranges, 47 reservations`).
 - **Live Lid/GPIO polarity verification (`hall_gpio209_check.txt`, 03:02 CST)**:
   - `gpio209` stayed `in high func0 2mA pull up` across OPEN, CLOSED, and RE-OPENED states (it is the wireless charger `sc96281` `hall-int2`, **not** the clamshell lid switch; must not be wired as `SW_LID`).
-  - No AP TLMM GPIO tracks the hinge directly; stock Android fuses dual IMUs (`lsm6dsv_0` + `lsm6dso_1`) with a secondary magnetometer soft-hall (`ak0991x_soft_hall_0`) inside the **ADSP Sensor SubSystem (SSC / `qti_qmi_sensor_v2`)** (`sns_flip_status.json` & `sns_oem_hinge_angle.json` -> `oem_hinge_angle`, `178-179 deg` open -> `14 deg` closed -> `119-123 deg` reopened).
+  - No AP TLMM GPIO tracks the hinge directly; stock Android fuses dual IMUs (`lsm6dsv_0` + `lsm6dso_1`) with a secondary magnetometer soft-hall (`ak0991x_soft_hall_0`) inside the **ADSP Sensor SubSystem (SSC / `qti_qmi_sensor_v2`)** (`sns_flip_status.json` & `sns_oem_hinge_angle.json` -> `oem_hinge_angle`).
+  - **Stock CIT hardware-test switching hysteresis (observed on-device)**:
+    - Fully unfolded: `~179°`
+    - Inner -> Cover (closing): triggers at `~5°` via magnetic soft-hall detection (`ak0991x_soft_hall_0` / `sns_flip_status`)
+    - Cover -> Inner (opening): triggers at `90°` hinge angle
+    - Asymmetric `~5° / 90°` hysteresis prevents display oscillation across partial-fold angles and matches `SW_LID` emission requirements for `deniald`.
 - **Additional Firmware & Calibration Inventory (`extra_fw_and_sensors.txt`)**:
   - **CS35L43 Factory Calibration**: `/mnt/vendor/persist/audio/crus_calr.bin` & `crus_calr.txt` (plus `/odm/etc/acdbdata/Mi/Mi_acdb_cal.acdb` and `/odm/etc/audio/sku_sun/mixer_paths_sun_mtp.xml`).
   - **Bluetooth / UWB (`/vendor/bt_firmware/image/`)**: `brhbtfw{10,20}.{tlv,mbn,ver}`, `brhbtnv{10,20}.*`, `gngbtfw{10,20}.*`, `gngbtnv{10,20}.*`, `gnguwbfw{10,20}.mbn`.
