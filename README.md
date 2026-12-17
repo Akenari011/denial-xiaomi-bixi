@@ -49,8 +49,9 @@ su -c sh /sdcard/Download/capture_lid_event.sh
 ## Stage 2 推进现状（云端已完成代码编写与本地验证）
 
 - **主线内核（`Akenari011/linux-perpetua` `bixi` 分支）**：已集成 PMIH0108 Haptics、双屏 Panel 绑定与驱动（内屏 `1224x2912` 4-lane + 外屏 `1208x1392` 2-lane，均支持 120/60 Hz DSC Command Mode）、Synaptics S3910P + Goodix GT9916 触摸、双 BQ27Z561 电量计、3x CS35L43 TDM 功放 + LPASS DMIC 以及小米真机 `adspslpi_mem` / `cont_splash_mem` 保留内存；`devices/handoff/test` 已用真机 `/sys/firmware/fdt` 与 `0xa8010000 0xaa3affff` 实测通过（`exit 0`）。
-- **Userspace（`Akenari011/phonewave` `bixi` 分支）**：已提交 `70-bixi-touchscreen.rules`（`WL_OUTPUT=DSI-1/DSI-2`）、`70-hapticd-qcom-spmi-haptics.rules`、`bixi.conf`（logind 忽略盖子/电源键）、`51-bixi-audio.conf` 与 `Xiaomi-MIX-Flip-2.m4` AudioReach 拓扑骨架（4-slot TDM）。
-- **合成器（`Akenari011/denial` `bixi` 分支）**：已提交翻盖开合盖 `DSI-1` / `DSI-2` 互斥切屏策略（`output_policy.rs`）及绑定 `WL_OUTPUT` 屏熄灭时的触控事件隔离（`wayland_frontend/input.rs`）。
+- **Userspace（`Akenari011/phonewave` `bixi` 分支 @ `9d11609`）**：已提交 `70-bixi-touchscreen.rules`（`WL_OUTPUT=DSI-1/DSI-2`）、`70-hapticd-qcom-spmi-haptics.rules`、`bixi.conf`（logind 忽略盖子/电源键）、`51-bixi-audio.conf`、精简后的 `Xiaomi-MIX-Flip-2.m4` AudioReach 拓扑（仅包含 DTS 启用的 `SECONDARY_TDM_RX_0` 与 `VA_CODEC_DMA_TX_0`）、SM8750 ALSA UCM2 配置（`conf.d/sm8750/Xiaomi-MIX-Flip-2.conf` + `Qualcomm/sm8750/Xiaomi-MIX-Flip-2/HiFi.conf`）以及完整打包骨架 `devices/bixi/boot/`（`build-boot.sh` + `tail/{phone.conf,stock-firmware.conf}`）；`udevadm verify` 与 `phonewave/image/tests/*` 全部通过。
+- **合成器（`Akenari011/denial` `bixi` 分支 @ `cb067a1`）**：已提交翻盖开合盖 `DSI-1` / `DSI-2` 互斥切屏策略（`output_policy.rs`）及绑定 `WL_OUTPUT` 屏熄灭时的触控事件隔离（`wayland_frontend/input.rs`），CI Run [`50130902758`](https://github.com/Akenari011/denial-xiaomi-bixi/actions/runs/50130902758) `678 passed`。
+- **真机准备与刷机回滚指南**：已由手机端归档全量私有固件（`/sdcard/Download/bixi-stage0/private-firmware-vault.tar.gz`），配套 PC 端 Vault 整理脚本 [`scripts/prepare_vault_tail.sh`](scripts/prepare_vault_tail.sh) 与完整 Slot A 联调 / Slot B 回滚手册 [`docs/SLOT_A_BRINGUP_RUNBOOK.md`](docs/SLOT_A_BRINGUP_RUNBOOK.md)。
 
 ## 手机端下一步只读核实与固件提取清单（仅在需要进一步实机数据时运行）
 

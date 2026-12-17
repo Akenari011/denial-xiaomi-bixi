@@ -91,15 +91,15 @@ Hardware survey and port record following the `linux-perpetua` `add-device` proc
 
 | Feature | Reference kernel | This kernel | Item |
 | --- | --- | --- | --- |
-| Display (Inner) | works (1224x2912, 24-120 Hz) | Stage 2 wired (CI building) | `panel-xiaomi-bixi.c` |
-| Display (Cover) | works (1208x1392, 60/120 Hz) | Stage 2 wired (CI building) | `panel-xiaomi-bixi.c` + `deniald` |
-| Touch (Inner / Cover) | works (synaptics_tcm / goodix_ts) | Stage 2 wired (CI building) | `syna,s3910` + `goodix,gt9916` |
-| Storage | works (UFS) | Stage 1 wired | `&ufs_mem_hc` |
-| USB (Device / Host) | works (USB 2.0 HS only) | Stage 1 wired | `&usb` HS-only |
+| Display (Inner) | works (1224x2912, 24-120 Hz) | Stage 2 built (CI Run `50130648107`) | `panel-xiaomi-bixi.c` |
+| Display (Cover) | works (1208x1392, 60/120 Hz) | Stage 2 built + `deniald` tested (CI Run `50130902758`) | `panel-xiaomi-bixi.c` + `deniald` |
+| Touch (Inner / Cover) | works (synaptics_tcm / goodix_ts) | Stage 2 built + `70-bixi-touchscreen.rules` | `syna,s3910` + `goodix,gt9916` |
+| Storage | works (UFS) | Stage 2 built | `&ufs_mem_hc` + `ufs-boot-lpm=on` |
+| USB (Device / Host) | works (USB 2.0 HS only) | Stage 2 built | `&usb` HS-only + `runtime-pm-auto` |
 | USB-C Video Out | none (hardware disabled) | none | |
-| Wi-Fi | works (WCN7860 peach) | Stage 1 wired | `wcn7860-pmu` + PCIe0 |
-| Bluetooth | works (WCN7860 peach) | Stage 1 wired | `uart14` |
-| Audio | works (LPASS DMIC + 3x cs35l43) | Stage 2 wired (CI building) | `Xiaomi-MIX-Flip-2.m4` |
+| Wi-Fi | works (WCN7860 peach) | Stage 2 built + vault packaging scripted | `wcn7860-pmu` + PCIe0 |
+| Bluetooth | works (WCN7860 peach) | Stage 2 built + vault packaging scripted | `uart14` + `qca/gng*` |
+| Audio | works (LPASS DMIC + 3x cs35l43) | Topology + SM8750 UCM2 wired | `Xiaomi-MIX-Flip-2.m4` + `HiFi.conf` |
 | Haptics | works (PMIH0108 HAP530) | Stage 2 wired | `pmih0108_haptics` |
 | Battery | works (dual bq27z561) | Stage 2 wired | `i2c5` + `i2c6` |
 | Hall / Lid polarity | ADSP SSC hinge/hall (not AP GPIO 209) | Verified via live survey (03:02 CST) | Needs `libssc` / ADSP sensor bridge -> `SW_LID` |
