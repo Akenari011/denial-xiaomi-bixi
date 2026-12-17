@@ -1,0 +1,63 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * Xiaomi MIX Flip 2 (bixi) - Stage 1 Bring-up Skeleton DRAFT
+ *
+ * WARNING: Placeholder draft derived from MiCode bixi-v-oss + linux-perpetua erhai.
+ * Do NOT boot until /chosen/fdt-handoff and reserved-memory match Stage 0 fdt.dtb!
+ */
+
+/dts-v1/;
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/linux-event-codes.h>
+#include <dt-bindings/pinctrl/qcom,pmic-gpio.h>
+#include "sm8750.dtsi"
+#include "pm8550.dtsi"
+#include "pmih0108.dtsi"
+#include "pmk8550.dtsi"
+
+/ {
+	model = "Xiaomi MIX Flip 2";
+	compatible = "xiaomi,bixi", "qcom,sm8750";
+	chassis-type = "handset";
+
+	chosen {
+		/* TODO(Stage 0): populate bootargs & stock-compatible from real /sys/firmware/fdt */
+		fdt-handoff {
+			compatible = "arm,fdt-handoff";
+			/* stock-compatible = "..."; */
+			/* bootargs-match = "..."; */
+		};
+	};
+
+	gpio-keys {
+		compatible = "gpio-keys";
+		label = "gpio-keys";
+
+		key-volume-up {
+			label = "Volume Up";
+			gpios = <&pm8550_gpios 6 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_VOLUMEUP>;
+			wakeup-source;
+			debounce-interval = <32>;
+		};
+	};
+};
+
+/* USB 2.0 HS only on bixi (dwc3_0 + eusb2_phy0, no USB3/DP QMP PHY) */
+&usb_1 {
+	status = "okay";
+};
+
+&usb_1_dwc3_hs {
+	dr_mode = "peripheral";
+	maximum-speed = "high-speed";
+};
+
+&ufs_mem_hc {
+	status = "okay";
+};
+
+&ufs_mem_phy {
+	status = "okay";
+};

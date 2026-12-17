@@ -1,0 +1,45 @@
+# Denial Mobile — Xiaomi MIX Flip 2 (`bixi`) 适配工程
+
+本项目旨在将 [Denial](https://denialwm.org/)（[Denial Mobile](https://denialwm.org/zh-cn/mobile/)）与共享主线内核 [linux-perpetua](https://github.com/denialwm/linux-perpetua) 移植到 **Xiaomi MIX Flip 2 (`bixi`, SM8750)**，并推进到日常可用级别。
+
+## 仓库拓扑（方案 A）
+
+| 仓库 | 分支 | 用途 |
+| :--- | :--- | :--- |
+| [Akenari011/denial-xiaomi-bixi](https://github.com/Akenari011/denial-xiaomi-bixi) | `main` | 本协调仓：真机测绘档案 (`record.md`)、手机端采集脚本、DTS 草案与 CI 构建流水线 |
+| [Akenari011/linux-perpetua](https://github.com/Akenari011/linux-perpetua/tree/bixi) | `bixi` | 主线内核移植：`devices/bixi/`、`sm8750-xiaomi-bixi.dts`、内外屏 Panel 驱动与硬件修复 |
+| [Akenari011/phonewave](https://github.com/Akenari011/phonewave/tree/bixi) | `bixi` | 用户态硬件适配：`devices/bixi/`、固件打包规则、UCM 音频、`dmail` 基带配置与 `init_boot` 打包 |
+| [Akenari011/denial](https://github.com/Akenari011/denial/tree/bixi) | `bixi` | 合成器改造：折叠屏翻盖双屏策略（`output_policy.rs` / `lid_switch.rs` / 外屏触控与 UI） |
+
+---
+
+## ⚠️ 重要安全红线（当前：B 槽 SukiSU Root / 暂无电脑）
+
+1. **只读测绘安全，严禁无电脑刷写**：在手上没有电脑（无法使用 `fastboot` 救援）的情况下，**严禁执行任何 `dd` 写分区操作，也严禁修改活动槽位 (`set_active`)**。
+2. **保留 B 槽作为原厂救援槽**：当前手机运行在 **slot `_b`**。未来所有 Linux/Denial 测试都将以 **slot `_a`** 作为实验槽，`_b` 槽原厂 Android + SukiSU 保持原封不动。
+3. **警惕小米单槽空分区陷阱**：小米部分新机型非活动槽位（此处为 `_a`）可能存在未刷入数据的空白分区（如 `vendor_boot_a`、`dtbo_a`、`imagefv_a`）。切换槽位前必须完成双槽对比审计，并在写入前先从 `_b` 槽补齐缺失分区。
+4. **切勿公开上传私有备份**：`private-backups/` 目录包含机密或特定于本机的分区备份（尤其是 `persist`、`modemst*` 等，如自行额外备份时），**绝对不要提交到公开 GitHub 仓库**；只需传回脱敏后的 `bixi-survey-share.tar.gz`。
+
+---
+
+## Stage 0：在手机端采集硬件测绘数据（无需电脑）
+
+手机已具备 SukiSU Root，你可以直接在手机上使用 **Termux**（或 MT 管理器 / 任意终端 App）执行纯只读采集脚本：
+
+```sh
+# 1. 下载脚本（或从浏览器下载后放到 /sdcard/Download/）
+curl -fsSL -o /sdcard/Download/stage0_collect.sh \
+  https://raw.githubusercontent.com/Akenari011/denial-xiaomi-bixi/main/scripts/stage0_collect.sh
+curl -fsSL -o /sdcard/Download/capture_lid_event.sh \
+  https://raw.githubusercontent.com/Akenari011/denial-xiaomi-bixi/main/scripts/capture_lid_event.sh
+
+# 2. 以 root 权限运行全量只读测绘与分区备份
+su -c sh /sdcard/Download/stage0_collect.sh
+
+# 3. 捕获翻盖霍尔传感器事件（运行后 10 秒内合上并打开一次盖子）
+su -c sh /sdcard/Download/capture_lid_event.sh
+```
+
+运行完成后会在 `/sdcard/Download/bixi-stage0/` 生成：
+- `bixi-survey-share.tar.gz`：**脱敏测绘包**（约数百 KB，含 `fdt.dtb`、`iomem`、`bootconfig`、`ab_partition_audit.txt`、硬件拓扑与固件清单），可直接上传分析。
+- `private-backups/`：**关键启动分区镜像备份**（`boot_a/b`、`init_boot_a/b`、`vendor_boot_a/b`、`dtbo_a/b`、`vbmeta*`），请妥善留存在手机本地或私有云盘中，**不要上传到公开仓库**。
