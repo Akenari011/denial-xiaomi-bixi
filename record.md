@@ -72,22 +72,29 @@ Hardware survey and port record following the `linux-perpetua` `add-device` proc
 | `xiaomi,xiaomi-fp` (`O8_n1_141`) | Userspace MITEE/QTEE fingerprint service |
 | MCA charging (`sc8541`, `sc96281`) | Replaced initially by mainline `qcom_battmgr` + `bq27xxx` |
 
+## Verified Stage 2 Corrections (from live `fdt.dtb` & `fw_lists`)
+
+- **Reserved memory**: `adspslpi_mem` spans `69.5 MiB` (`0x9ee00000` size `0x4580000`, ending at `0xa3380000`, immediately below `ramoops@a3500000`); `trust_ui_vm_mem` is `0x5000000` at `0xf3800000`; `oem_vm_mem` is `0x3800000` at `0xf8800000`; `cont_splash_mem` is `0x2b00000` at `0xfc800000`.
+- **Displays**: Inner `1224x2912` on `&mdss_dsi0` (4 lanes, `vci=vreg_l13b_3p0`, `vddio=vreg_l2g_1p8`, `vddd=tlmm 119`, `reset=tlmm 117`, TE `gpio86`); Cover `1208x1392` on `&mdss_dsi1` (2 lanes `<0 1>`, `vci=vreg_l8b_3p0`, `vddd=vreg_l11b_1p1`, `vddio=tlmm 109`, `reset=tlmm 110`, TE `gpio87`). Both are DSC 1.2 10bpc 8bpp Command Mode.
+- **Audio**: Stock FDT sets `wcd939x-codec` `status = "disabled"` (`qcom,wcd-disabled = <1>`) and `qcom,tdm-max-slots = <4>`. Three `cirrus,cs35l43` amplifiers on `&i2c_hub_0` (`@40` `B`, `@41` `TF`, `@42` `TB`) use `SECONDARY_TDM_RX_0` (4x32-bit TDM) plus LPASS DMIC01/23/45 enabled by TLMM GPIOs `182, 183, 201`.
+- **DT handoff host check**: `devices/handoff/test` passed (`exit 0`) against live `/sys/firmware/fdt` with `0xa8010000 0xaa3affff` (`16 ranges, 47 reservations`).
+
 ## Features
 
 | Feature | Reference kernel | This kernel | Item |
 | --- | --- | --- | --- |
-| Display (Inner) | works (1224x2912, 24-120 Hz) | not started | |
-| Display (Cover) | works (1208x1392, 60/120 Hz) | not started | |
-| Touch (Inner / Cover) | works (synaptics_tcm / goodix_ts) | not started | |
-| Storage | works (UFS) | not started | |
-| USB (Device / Host) | works (USB 2.0 HS only) | not started | |
+| Display (Inner) | works (1224x2912, 24-120 Hz) | Stage 2 wired (CI building) | `panel-xiaomi-bixi.c` |
+| Display (Cover) | works (1208x1392, 60/120 Hz) | Stage 2 wired (CI building) | `panel-xiaomi-bixi.c` + `deniald` |
+| Touch (Inner / Cover) | works (synaptics_tcm / goodix_ts) | Stage 2 wired (CI building) | `syna,s3910` + `goodix,gt9916` |
+| Storage | works (UFS) | Stage 1 wired | `&ufs_mem_hc` |
+| USB (Device / Host) | works (USB 2.0 HS only) | Stage 1 wired | `&usb` HS-only |
 | USB-C Video Out | none (hardware disabled) | none | |
-| Wi-Fi | works (WCN7860 peach) | not started | |
-| Bluetooth | works (WCN7860 peach) | not started | |
-| Audio | works (wcd939x + 3x cs35l43) | not started | |
-| Charging | works | not started | |
-| Battery | works (dual bq27z561) | not started | |
-| Sensors & Hall/Lid | works (ADSP + hallstate) | not started | |
+| Wi-Fi | works (WCN7860 peach) | Stage 1 wired | `wcn7860-pmu` + PCIe0 |
+| Bluetooth | works (WCN7860 peach) | Stage 1 wired | `uart14` |
+| Audio | works (LPASS DMIC + 3x cs35l43) | Stage 2 wired (CI building) | `Xiaomi-MIX-Flip-2.m4` |
+| Haptics | works (PMIH0108 HAP530) | Stage 2 wired | `pmih0108_haptics` |
+| Battery | works (dual bq27z561) | Stage 2 wired | `i2c5` + `i2c6` |
+| Hall / Lid polarity | ADSP `hallstate` + GPIO 209 | pending polarity measurement | Run `scripts/check_hall_gpio209.sh` |
 | Suspend | works | not started | |
 | Modem | works | not started | |
 | Camera | works | not started | |
