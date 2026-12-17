@@ -20,7 +20,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            bc bison build-essential cpio flex git kmod libelf-dev libssl-dev \
+            bc bison build-essential cpio dwarves flex git kmod libdw-dev libelf-dev libssl-dev \
             lld llvm clang python3 python3-pip rsync xz-utils zstd device-tree-compiler
 
       - name: Checkout Akenari011/linux-perpetua
@@ -48,7 +48,7 @@ jobs:
           N="${{ inputs.release_num }}"
           O="../build-bixi"
           R="../release-bixi"
-          ARCH=arm64 LLVM=1 devices/config bixi "$O"
+          ARCH=arm64 LLVM=1 devices/config bixi "$O" || { tail -n 80 "$O/devices-config.log" || true; exit 1; }
           make ARCH=arm64 LLVM=1 O="$O" LOCALVERSION="-devices${N}-bixi" -j"$(nproc)" Image modules dtbs
           devices/check bixi "$O"
           mkdir -p "$R/artifacts"
