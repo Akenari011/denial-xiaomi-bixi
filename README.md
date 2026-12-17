@@ -43,3 +43,28 @@ su -c sh /sdcard/Download/capture_lid_event.sh
 运行完成后会在 `/sdcard/Download/bixi-stage0/` 生成：
 - `bixi-survey-share.tar.gz`：**脱敏测绘包**（约数百 KB，含 `fdt.dtb`、`iomem`、`bootconfig`、`ab_partition_audit.txt`、硬件拓扑与固件清单），可直接上传分析。
 - `private-backups/`：**关键启动分区镜像备份**（`boot_a/b`、`init_boot_a/b`、`vendor_boot_a/b`、`dtbo_a/b`、`vbmeta*`），请妥善留存在手机本地或私有云盘中，**不要上传到公开仓库**。
+
+---
+
+## Stage 2 推进现状（云端已完成代码编写与本地验证）
+
+- **主线内核（`Akenari011/linux-perpetua` `bixi` 分支）**：已集成 PMIH0108 Haptics、双屏 Panel 绑定与驱动（内屏 `1224x2912` 4-lane + 外屏 `1208x1392` 2-lane，均支持 120/60 Hz DSC Command Mode）、Synaptics S3910P + Goodix GT9916 触摸、双 BQ27Z561 电量计、3x CS35L43 TDM 功放 + LPASS DMIC 以及小米真机 `adspslpi_mem` / `cont_splash_mem` 保留内存；`devices/handoff/test` 已用真机 `/sys/firmware/fdt` 与 `0xa8010000 0xaa3affff` 实测通过（`exit 0`）。
+- **Userspace（`Akenari011/phonewave` `bixi` 分支）**：已提交 `70-bixi-touchscreen.rules`（`WL_OUTPUT=DSI-1/DSI-2`）、`70-hapticd-qcom-spmi-haptics.rules`、`bixi.conf`（logind 忽略盖子/电源键）、`51-bixi-audio.conf` 与 `Xiaomi-MIX-Flip-2.m4` AudioReach 拓扑骨架（4-slot TDM）。
+- **合成器（`Akenari011/denial` `bixi` 分支）**：已提交翻盖开合盖 `DSI-1` / `DSI-2` 互斥切屏策略（`output_policy.rs`）及绑定 `WL_OUTPUT` 屏熄灭时的触控事件隔离（`wayland_frontend/input.rs`）。
+
+## 手机端下一步只读核实与固件提取清单（仅在需要进一步实机数据时运行）
+
+1. **测量合盖传感器 GPIO 209 电平极性（只读，安全）**：
+   ```sh
+   curl -fsSL -o /sdcard/Download/check_hall_gpio209.sh \
+     https://raw.githubusercontent.com/Akenari011/denial-xiaomi-bixi/main/scripts/check_hall_gpio209.sh
+   su -c sh /sdcard/Download/check_hall_gpio209.sh
+   ```
+   确认开盖/合盖时 `gpio209` 是 `hi` 还是 `lo`，再决定在 DTS 中加入 `ACTIVE_LOW` 还是 `ACTIVE_HIGH` 的 `SW_LID` 按键（避免极性写反导致内屏开机黑屏）。
+2. **真机固件与音频校准提取清单**（仅作私有打包 `phonewave` 镜像输入，切勿公开上传）：
+   - `/vendor/firmware_mnt/image/`：`adsp*`、`cdsp*`、`soccp.mbn`、`ipa_fws*`、`fw_ipa_gsi_5.5_p.elf`、`peach/`
+   - `/vendor/firmware/`：`gen80000_aqe.fw`、`gen80000_gmu.bin`、`gen80000_sqe.fw`
+   - `/odm/firmware/`：`gen80000_zap.mbn`、`vpu35_4v.mbn`、`cs35l43-dsp1-spk-prot.wmfw`、`{B,TB,TF}-cs35l43-dsp1-spk-prot.bin`、`goodix_*_bixi.bin`、`o8/synaptics_spi_bixi.img`
+   - `/vendor/bt_firmware/`、`/vendor/modem_firmware/`、`/mnt/vendor/persist`（确认是否存在扬声器校准）与 `/odm/etc/`
+
+> 再次提醒：当前你手上没有电脑，**千万不要**尝试刷写 `_a` 槽或切换槽位；待日后有电脑可随时通过 `fastboot` 救砖时，再使用 CI 构建出的内核 `Image` 与 `phonewave` 镜像刷入实验槽 `_a` 测试（保留 `_b` 槽救砖）。
