@@ -78,6 +78,10 @@ Hardware survey and port record following the `linux-perpetua` `add-device` proc
 - **Displays**: Inner `1224x2912` on `&mdss_dsi0` (4 lanes, `vci=vreg_l13b_3p0`, `vddio=vreg_l2g_1p8`, `vddd=tlmm 119`, `reset=tlmm 117`, TE `gpio86`); Cover `1208x1392` on `&mdss_dsi1` (2 lanes `<0 1>`, `vci=vreg_l8b_3p0`, `vddd=vreg_l11b_1p1`, `vddio=tlmm 109`, `reset=tlmm 110`, TE `gpio87`). Both are DSC 1.2 10bpc 8bpp Command Mode.
 - **Audio**: Stock FDT sets `wcd939x-codec` `status = "disabled"` (`qcom,wcd-disabled = <1>`) and `qcom,tdm-max-slots = <4>`. Three `cirrus,cs35l43` amplifiers on `&i2c_hub_0` (`@40` `B`, `@41` `TF`, `@42` `TB`) use `SECONDARY_TDM_RX_0` (4x32-bit TDM) plus LPASS DMIC01/23/45 enabled by TLMM GPIOs `182, 183, 201`.
 - **DT handoff host check**: `devices/handoff/test` passed (`exit 0`) against live `/sys/firmware/fdt` with `0xa8010000 0xaa3affff` (`16 ranges, 47 reservations`).
+- **Live Lid/GPIO polarity verification (`hall_gpio209_check.txt`, 03:02 CST)**:
+  - `gpio209` stayed `in high func0 2mA pull up` across OPEN, CLOSED, and RE-OPENED states (it is the wireless charger `sc96281` `hall-int2`, **not** the clamshell lid switch; must not be wired as `SW_LID`).
+  - No AP TLMM GPIO tracks the hinge directly; stock Android tracks hinge angle (`178-179 deg` open -> `14 deg` closed -> `119-123 deg` reopened) and lid state inside the **ADSP Sensor SubSystem (SSC / `qti_qmi_sensor_v2`)**.
+  - Verified display power & reset polarity during lid transitions: OPEN drives inner `gpio119=high, gpio117=high` and cover `gpio109=low, gpio110=low`; CLOSED flips inner `gpio119=low, gpio117=low` and cover `gpio109=high, gpio110=high`, confirming `GPIO_ACTIVE_LOW` on both reset lines and `enable-active-high` on both fixed regulators.
 
 ## Features
 
@@ -94,7 +98,7 @@ Hardware survey and port record following the `linux-perpetua` `add-device` proc
 | Audio | works (LPASS DMIC + 3x cs35l43) | Stage 2 wired (CI building) | `Xiaomi-MIX-Flip-2.m4` |
 | Haptics | works (PMIH0108 HAP530) | Stage 2 wired | `pmih0108_haptics` |
 | Battery | works (dual bq27z561) | Stage 2 wired | `i2c5` + `i2c6` |
-| Hall / Lid polarity | ADSP `hallstate` + GPIO 209 | pending polarity measurement | Run `scripts/check_hall_gpio209.sh` |
+| Hall / Lid polarity | ADSP SSC hinge/hall (not AP GPIO 209) | Verified via live survey (03:02 CST) | Needs `libssc` / ADSP sensor bridge -> `SW_LID` |
 | Suspend | works | not started | |
 | Modem | works | not started | |
 | Camera | works | not started | |
