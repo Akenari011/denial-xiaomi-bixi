@@ -37,7 +37,7 @@ jobs:
             # Fallback: download Alpine aarch64 erofs-utils apk? No, compile natively with musl-cross or apt
             mkdir -p /tmp/musl
             git clone --depth 1 -b v1.9.4 https://github.com/lz4/lz4.git /tmp/lz4
-            make -C /tmp/lz4 CC=aarch64-linux-gnu-gcc AR=aarch64-linux-gnu-ar -j$(nproc) lib/liblz4.a
+            make -C /tmp/lz4/lib CC=aarch64-linux-gnu-gcc AR=aarch64-linux-gnu-ar -j$(nproc) liblz4.a
             git clone --depth 1 -b v1.8.5 https://git.kernel.org/pub/scm/linux/kernel/git/xiang/erofs-utils.git /tmp/erofs
             cd /tmp/erofs
             ./autogen.sh
