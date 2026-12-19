@@ -5,12 +5,22 @@
 # abl*, xbl*, persist, or userdata.
 #
 # Usage:
-#   su -c sh /sdcard/Download/flash_slot_a_smoke.sh /sdcard/Download/bixi-smoke
-#   su -c sh /sdcard/Download/flash_slot_a_smoke.sh /sdcard/Download/bixi-smoke --yes-flash-slot-a
+#   su -c sh /sdcard/Download/flash_slot_a_smoke.sh /sdcard/Download/bixi-smoke [--allow-spoofed-locked]
+#   su -c sh /sdcard/Download/flash_slot_a_smoke.sh /sdcard/Download/bixi-smoke --yes-flash-slot-a [--allow-spoofed-locked]
 set -eu
 
 PACK_DIR="${1:-/sdcard/Download/bixi-smoke}"
-MODE="${2:-dry-run}"
+shift || true
+MODE="dry-run"
+ALLOW_SPOOFED_LOCKED=0
+for arg in "$@"; do
+  case "$arg" in
+    --yes-flash-slot-a) MODE="flash" ;;
+    --allow-spoofed-locked) ALLOW_SPOOFED_LOCKED=1 ;;
+    --dry-run) MODE="dry-run" ;;
+    *) echo "Unknown option: $arg" >&2; exit 2 ;;
+  esac
+done
 BACKUP_DIR="/sdcard/Download/bixi-stage0/private-backups"
 EXPECTED_BOOT_A_SZ=100663296
 EXPECTED_INIT_BOOT_A_SZ=8388608
@@ -21,7 +31,16 @@ SLOT="$(getprop ro.boot.slot_suffix 2>/dev/null || true)"
 [ "$SLOT" = "_b" ] || die "current slot is '$SLOT', expected '_b'. Refusing to run."
 
 BL_STATE="$(getprop ro.boot.vbmeta.device_state 2>/dev/null || true)"
-[ "$BL_STATE" = "unlocked" ] || die "bootloader state is '$BL_STATE', expected 'unlocked'."
+CMDLINE_STATE="$(tr ' ' '\n' < /proc/cmdline 2>/dev/null | grep '^androidboot.vbmeta.device_state=' | tail -n 1 || true)"
+BOOTCFG_STATE="$(grep '^androidboot.vbmeta.device_state' /proc/bootconfig 2>/dev/null | tail -n 1 || true)"
+echo "BL prop='$BL_STATE' cmdline='$CMDLINE_STATE' bootconfig='$BOOTCFG_STATE'"
+if [ "$BL_STATE" != "unlocked" ]; then
+  if [ "$ALLOW_SPOOFED_LOCKED" = "1" ]; then
+    echo "WARN: ro.boot.vbmeta.device_state='$BL_STATE' (continuing due to --allow-spoofed-locked; ensure BL is truly unlocked!)"
+  else
+    die "bootloader state prop is '$BL_STATE', expected 'unlocked' (SukiSU/hide plugins may spoof it; pass --allow-spoofed-locked only if BL is genuinely unlocked)."
+  fi
+fi
 
 BY_NAME=""
 for d in /dev/block/bootdevice/by-name /dev/block/by-name; do
@@ -71,17 +90,17 @@ EXPECT_INIT_SHA="$(sha256sum "$PACK_DIR/init_boot-bixi-rescue.img" | awk '{print
 echo "boot-bixi-smoke.img   sha256=$EXPECT_BOOT_SHA"
 echo "init_boot-bixi-rescue sha256=$EXPECT_INIT_SHA"
 
-if [ "$MODE" != "--yes-flash-slot-a" ]; then
+if [ "$MODE" != "flash" ]; then
   echo ""
   echo "=== DRY-RUN OK (nothing flashed) ==="
   echo "To actually flash ONLY boot_a and init_boot_a, re-run with:"
-  echo "  su -c sh $0 $PACK_DIR --yes-flash-slot-a"
+  echo "  su -c sh $0 $PACK_DIR --yes-flash-slot-a --allow-spoofed-locked"
   exit 0
 fi
 
 echo "=== 4. Flashing ONLY boot_a and init_boot_a (Slot _b untouched) ==="
-dd if="$WORK/boot-bixi-smoke.img" of="$BOOT_A" bs=1048576 conv=fsync
-dd if="$PACK_DIR/init_boot-bixi-rescue.img" of="$INIT_BOOT_A" bs=1048576 conv=fsync
+dd if="$WORK/boot-bixi-smoke.img" of="$BOOT_A" bs=1048576
+dd if="$PACK_DIR/init_boot-bixi-rescue.img" of="$INIT_BOOT_A" bs=1048576
 sync
 
 echo "=== 5. Readback SHA-256 verification ==="
