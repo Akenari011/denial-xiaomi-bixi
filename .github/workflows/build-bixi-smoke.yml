@@ -122,6 +122,7 @@ jobs:
           if [ -f /tmp/dropbear.tar.bz2 ]; then tar -xjf /tmp/dropbear.tar.bz2 -C /tmp/db-src --strip-components=1; else tar -xzf /tmp/dropbear.tar.gz -C /tmp/db-src --strip-components=1; fi
           cd /tmp/db-src
           [ -f ./configure ] || (autoconf && autoheader)
+          printf '#define DROPBEAR_SVR_PASSWORD_AUTH 0\n' > localoptions.h
           CC=aarch64-linux-gnu-gcc LDFLAGS="-static" ./configure \
             --host=aarch64-linux-gnu \
             --disable-zlib --disable-pam --disable-lastlog --disable-utmp --disable-utmpx \
