@@ -9,8 +9,16 @@
 #   su -c sh /sdcard/Download/flash_slot_a_smoke.sh /sdcard/Download/bixi-smoke --yes-flash-slot-a [--allow-spoofed-locked]
 set -eu
 
-PACK_DIR="${1:-/sdcard/Download/bixi-smoke}"
-shift || true
+PACK_DIR="/sdcard/Download/bixi-smoke"
+if [ $# -gt 0 ]; then
+  case "$1" in
+    --*) ;;
+    *)
+      PACK_DIR="$1"
+      shift
+      ;;
+  esac
+fi
 MODE="dry-run"
 ALLOW_SPOOFED_LOCKED=0
 for arg in "$@"; do
