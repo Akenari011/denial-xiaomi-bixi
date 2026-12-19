@@ -13,54 +13,41 @@ jobs:
       - name: Checkout denial-xiaomi-bixi
         uses: actions/checkout@v4
 
-      - name: Build static aarch64 mkfs.erofs via Alpine edge/3.21 container
-        run: |
-          set -euo pipefail
-          mkdir -p out
-          docker run --rm --platform linux/arm64 -v "$PWD/out:/out" alpine:3.21 sh -eux -c '
-            apk add --no-cache build-base autoconf automake libtool pkgconf git linux-headers               lz4-dev lz4-static util-linux-dev util-linux-static zlib-dev zlib-static zstd-dev zstd-static
-            # Note: build erofs-utils with static lz4/uuid (fully static musl binary!)
-            git clone --depth 1 -b v1.8.5 https://git.kernel.org/pub/scm/linux/kernel/git/xiang/erofs-utils.git /tmp/erofs
-            cd /tmp/erofs
-            ./autogen.sh
-            ./configure --disable-fuse --disable-selinux --without-libdeflate --with-lz4 --without-libzstd --without-zlib               LDFLAGS="-static" CFLAGS="-O2"
-            make -j$(nproc)
-            cp mkfs/mkfs.erofs /out/mkfs.erofs
-            strip /out/mkfs.erofs
-            file /out/mkfs.erofs || ls -lh /out/mkfs.erofs
-          ' 2>/tmp/erofs-docker.log || {
-            echo "=== Docker arm64 unavailable, checking fallback ==="
-            cat /tmp/erofs-docker.log | tail -n 30
-            sudo apt-get update
-            sudo apt-get install -y gcc-aarch64-linux-gnu autoconf automake libtool pkg-config git liblz4-dev uuid-dev zlib1g-dev
-            curl -fsSL -o /tmp/erofs-deb.tgz https://dl-cdn.alpinelinux.org/alpine/v3.21/main/aarch64/APKINDEX.tar.gz || true
-            # Fallback: download Alpine aarch64 erofs-utils apk? No, compile natively with musl-cross or apt
-            mkdir -p /tmp/musl
-            git clone --depth 1 -b v1.9.4 https://github.com/lz4/lz4.git /tmp/lz4
-            make -C /tmp/lz4/lib CC=aarch64-linux-gnu-gcc AR=aarch64-linux-gnu-ar -j$(nproc) liblz4.a
-            git clone --depth 1 -b v1.8.5 https://git.kernel.org/pub/scm/linux/kernel/git/xiang/erofs-utils.git /tmp/erofs
-            cd /tmp/erofs
-            ./autogen.sh
-            ./configure --host=aarch64-linux-gnu --disable-fuse --disable-selinux --without-libdeflate --without-uuid --with-lz4               --without-libzstd --without-zlib --without-xxhash               CFLAGS="-O2 -I/tmp/lz4/lib" LDFLAGS="-static -L/tmp/lz4/lib"               lz4_CFLAGS="-I/tmp/lz4/lib" lz4_LIBS="-L/tmp/lz4/lib -llz4"
-            make -j$(nproc) -C lib && make -j$(nproc) -C mkfs
-            cp mkfs/mkfs.erofs /out/mkfs.erofs
-            aarch64-linux-gnu-strip /out/mkfs.erofs
-          }
-          file out/mkfs.erofs
-          ls -lh out/mkfs.erofs
-
-      - name: Install cross compiler and gdisk for split-gpt-denial
+      - name: Install cross-build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc gcc-aarch64-linux-gnu gdisk
+          sudo apt-get install -y gcc gcc-aarch64-linux-gnu autoconf automake libtool pkg-config git gdisk
 
-      - name: Build and self-test split-gpt-denial
+      - name: Build static aarch64 mkfs.erofs (erofs-utils v1.8.5 + lz4/lz4hc)
+        run: |
+          set -euo pipefail
+          OUT="$GITHUB_WORKSPACE/out"
+          mkdir -p "$OUT"
+          git clone --depth 1 -b v1.9.4 https://github.com/lz4/lz4.git /tmp/lz4
+          make -C /tmp/lz4/lib CC=aarch64-linux-gnu-gcc AR=aarch64-linux-gnu-ar -j$(nproc) liblz4.a
+          git clone --depth 1 -b v1.8.5 https://git.kernel.org/pub/scm/linux/kernel/git/xiang/erofs-utils.git /tmp/erofs
+          cd /tmp/erofs
+          ./autogen.sh
+          ./configure --host=aarch64-linux-gnu --disable-fuse --disable-selinux --without-libdeflate \
+            --without-uuid --with-lz4 --without-libzstd --without-zlib --without-xxhash \
+            CFLAGS="-O2 -I/tmp/lz4/lib" LDFLAGS="-L/tmp/lz4/lib" \
+            lz4_CFLAGS="-I/tmp/lz4/lib" lz4_LIBS="-L/tmp/lz4/lib -llz4"
+          make -j$(nproc) -C lib
+          make -j$(nproc) -C mkfs LDFLAGS="-all-static -L/tmp/lz4/lib"
+          cp mkfs/mkfs.erofs "$OUT/mkfs.erofs"
+          aarch64-linux-gnu-strip "$OUT/mkfs.erofs"
+          cd "$GITHUB_WORKSPACE"
+          file out/mkfs.erofs
+          file out/mkfs.erofs | grep -q 'statically linked'
+          ls -lh out/mkfs.erofs
+
+      - name: Build static aarch64 split-gpt-denial
         run: |
           set -euo pipefail
           gcc -O2 -Wall -Wextra -Werror -o /tmp/split-gpt-host tools/split_gpt_denial.c
           aarch64-linux-gnu-gcc -static -O2 -Wall -Wextra -Werror -o out/split-gpt-denial tools/split_gpt_denial.c
           aarch64-linux-gnu-strip out/split-gpt-denial
-          file out/split-gpt-denial
+          file out/split-gpt-denial | grep -q 'statically linked'
           sha256sum out/split-gpt-denial out/mkfs.erofs > out/SHA256SUMS
 
       - name: Publish static tools release
@@ -72,5 +59,5 @@ jobs:
           gh release delete "$TAG" --yes 2>/dev/null || true
           gh release create "$TAG" out/split-gpt-denial out/mkfs.erofs out/SHA256SUMS \
             --title "bixi static aarch64 tools (v2)" \
-            --notes "Static aarch64 split-gpt-denial and mkfs.erofs (erofs-utils v1.8.5 with lz4/lz4hc)." \
+            --notes "Fully static aarch64 split-gpt-denial and mkfs.erofs (erofs-utils v1.8.5 with lz4/lz4hc)." \
             --prerelease
