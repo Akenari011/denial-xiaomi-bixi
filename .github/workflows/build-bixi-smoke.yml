@@ -56,9 +56,10 @@ jobs:
             git clone --depth 1 https://android.googlesource.com/platform/system/tools/mkbootimg aosp-mkbootimg
           git clone --depth 1 https://github.com/LineageOS/android_external_avb.git aosp-avb || \
             git clone --depth 1 https://android.googlesource.com/platform/external/avb aosp-avb
-          install -m 755 aosp-mkbootimg/mkbootimg.py tools-bin/mkbootimg
-          install -m 755 aosp-mkbootimg/unpack_bootimg.py tools-bin/unpack_bootimg
-          install -m 755 aosp-avb/avbtool.py tools-bin/avbtool
+          ln -sf "$PWD/aosp-mkbootimg/mkbootimg.py" tools-bin/mkbootimg
+          ln -sf "$PWD/aosp-mkbootimg/unpack_bootimg.py" tools-bin/unpack_bootimg
+          ln -sf "$PWD/aosp-avb/avbtool.py" tools-bin/avbtool
+          chmod 755 aosp-mkbootimg/mkbootimg.py aosp-mkbootimg/unpack_bootimg.py aosp-avb/avbtool.py
           echo "$PWD/tools-bin" >> "$GITHUB_PATH"
           tools-bin/avbtool version
 
