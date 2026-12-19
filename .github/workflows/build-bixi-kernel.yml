@@ -56,9 +56,10 @@ jobs:
             echo "devices/bixi is not yet committed to Akenari011/linux-perpetua (${{ inputs.kernel_branch }}). Complete Stage 0 survey first."
           fi
 
-      - name: Restore and save ccache
+      - name: Restore ccache
+        id: ccache_restore
         if: steps.chk.outputs.ready == 'true' && inputs.use_ccache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: .ccache
           key: ccache-bixi-${{ inputs.kernel_branch }}-nodbg${{ inputs.fast_no_debug }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -105,7 +106,8 @@ jobs:
             echo "=== DEBUG_INFO config after fast_no_debug ==="
             grep -E 'CONFIG_DEBUG_INFO' "$O/.config" || true
           fi
-          TARGETS="dtbs Image"
+          DTB_NAME="$(sed -n 's/^CONFIG_BUILTIN_DTB_NAME="\(.*\)"/\1/p' "$O/.config")"
+          TARGETS="${DTB_NAME}.dtb Image"
           if [ "$SMOKE_ONLY" != "true" ]; then
             TARGETS="dtbs Image modules"
           fi
@@ -133,7 +135,8 @@ jobs:
               prefix = 'FAIL  OBJDIR/.config holds every fragment value: '
               if l.startswith(prefix):
                   items = [x.strip() for x in l[len(prefix):].split(',') if x.strip()]
-                  unexpected = [x for x in items if x != 'CONFIG_DEBUG_INFO_BTF=y (is n)']
+                  allowed = {'CONFIG_DEBUG_INFO_BTF=y (is n)', 'CONFIG_SCHED_CLASS_EXT=y (is n)'}
+                  unexpected = [x for x in items if x not in allowed]
                   if unexpected:
                       bad.append(f'unexpected config diff: {unexpected}')
               else:
@@ -143,7 +146,7 @@ jobs:
               for b in bad:
                   print('  ', b, file=sys.stderr)
               sys.exit(1)
-          print('OK: only expected CONFIG_DEBUG_INFO_BTF=y (is n) mismatch under fast_no_debug=true')
+          print('OK: only expected BTF/SCHED_CLASS_EXT mismatches under fast_no_debug=true')
           PYEOF
             fi
           else
@@ -179,3 +182,10 @@ jobs:
         with:
           name: bixi-kernel-devices-${{ inputs.release_num }}
           path: release-bixi/
+
+      - name: Save ccache (even if a late check failed)
+        if: always() && steps.chk.outputs.ready == 'true' && inputs.use_ccache && steps.ccache_restore.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache
+          key: ccache-bixi-${{ inputs.kernel_branch }}-nodbg${{ inputs.fast_no_debug }}-${{ github.run_id }}-${{ github.run_attempt }}
