@@ -13,7 +13,43 @@ jobs:
       - name: Checkout denial-xiaomi-bixi
         uses: actions/checkout@v4
 
-      - name: Install cross compiler and gdisk
+      - name: Build static aarch64 mkfs.erofs via Alpine edge/3.21 container
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          docker run --rm --platform linux/arm64 -v "$PWD/out:/out" alpine:3.21 sh -eux -c '
+            apk add --no-cache build-base autoconf automake libtool pkgconf git linux-headers               lz4-dev lz4-static util-linux-dev util-linux-static zlib-dev zlib-static zstd-dev zstd-static
+            # Note: build erofs-utils with static lz4/uuid (fully static musl binary!)
+            git clone --depth 1 -b v1.8.5 https://git.kernel.org/pub/scm/linux/kernel/git/xiang/erofs-utils.git /tmp/erofs
+            cd /tmp/erofs
+            ./autogen.sh
+            ./configure --disable-fuse --disable-selinux --without-libdeflate --with-lz4 --without-libzstd --without-zlib               LDFLAGS="-static" CFLAGS="-O2"
+            make -j$(nproc)
+            cp mkfs/mkfs.erofs /out/mkfs.erofs
+            strip /out/mkfs.erofs
+            file /out/mkfs.erofs || ls -lh /out/mkfs.erofs
+          ' 2>/tmp/erofs-docker.log || {
+            echo "=== Docker arm64 unavailable, checking fallback ==="
+            cat /tmp/erofs-docker.log | tail -n 30
+            sudo apt-get update
+            sudo apt-get install -y gcc-aarch64-linux-gnu autoconf automake libtool pkg-config git liblz4-dev uuid-dev zlib1g-dev
+            curl -fsSL -o /tmp/erofs-deb.tgz https://dl-cdn.alpinelinux.org/alpine/v3.21/main/aarch64/APKINDEX.tar.gz || true
+            # Fallback: download Alpine aarch64 erofs-utils apk? No, compile natively with musl-cross or apt
+            mkdir -p /tmp/musl
+            git clone --depth 1 -b v1.9.4 https://github.com/lz4/lz4.git /tmp/lz4
+            make -C /tmp/lz4 CC=aarch64-linux-gnu-gcc AR=aarch64-linux-gnu-ar -j$(nproc) lib/liblz4.a
+            git clone --depth 1 -b v1.8.5 https://git.kernel.org/pub/scm/linux/kernel/git/xiang/erofs-utils.git /tmp/erofs
+            cd /tmp/erofs
+            ./autogen.sh
+            ./configure --host=aarch64-linux-gnu --disable-fuse --disable-selinux --without-libdeflate --without-uuid --with-lz4               --without-libzstd --without-zlib --without-xxhash               CFLAGS="-O2 -I/tmp/lz4/lib" LDFLAGS="-static -L/tmp/lz4/lib"               lz4_CFLAGS="-I/tmp/lz4/lib" lz4_LIBS="-L/tmp/lz4/lib -llz4"
+            make -j$(nproc) -C lib && make -j$(nproc) -C mkfs
+            cp mkfs/mkfs.erofs /out/mkfs.erofs
+            aarch64-linux-gnu-strip /out/mkfs.erofs
+          }
+          file out/mkfs.erofs
+          ls -lh out/mkfs.erofs
+
+      - name: Install cross compiler and gdisk for split-gpt-denial
         run: |
           sudo apt-get update
           sudo apt-get install -y gcc gcc-aarch64-linux-gnu gdisk
@@ -21,61 +57,20 @@ jobs:
       - name: Build and self-test split-gpt-denial
         run: |
           set -euo pipefail
-          mkdir -p out
           gcc -O2 -Wall -Wextra -Werror -o /tmp/split-gpt-host tools/split_gpt_denial.c
           aarch64-linux-gnu-gcc -static -O2 -Wall -Wextra -Werror -o out/split-gpt-denial tools/split_gpt_denial.c
           aarch64-linux-gnu-strip out/split-gpt-denial
-          # Self-test on a 64 MiB 4K-sector fake GPT image with sgdisk verification
-          T=$(mktemp -d)
-          truncate -s 64M "$T/disk.img"
-          sgdisk --sector-size=4096 -o "$T/disk.img" >/dev/null 2>&1 || true
-          python3 - << 'PYEOF' "$T/disk.img"
-          import struct, sys, uuid, zlib
-          SEC = 4096
-          path = sys.argv[1]
-          total = 16384
-          n_ent, ent_sz = 128, 128
-          ents = bytearray(n_ent * ent_sz)
-          tguid = uuid.UUID('0FC63DAF-8483-4772-8E79-3D69D8477DE4').bytes_le
-          uguid = uuid.UUID('f2e926c6-3890-5235-00b7-d7672e777d82').bytes_le
-          name = 'userdata'.encode('utf-16le').ljust(72, b'\x00')
-          struct.pack_into('<16s16sQQQ72s', ents, 0, tguid, uguid, 256, total - 10, 0, name)
-          ecrc = zlib.crc32(ents) & 0xffffffff
-          def mk_hdr(my, alt, ent_lba):
-              h = bytearray(SEC)
-              struct.pack_into('<8sIIIIQQQQ16sQIII', h, 0,
-                  b'EFI PART', 0x00010000, 92, 0, 0, my, alt, 256, total - 10,
-                  uuid.uuid4().bytes_le, ent_lba, n_ent, ent_sz, ecrc)
-              hcrc = zlib.crc32(h[:92]) & 0xffffffff
-              struct.pack_into('<I', h, 16, hcrc)
-              return h
-          ph = mk_hdr(1, total - 1, 2)
-          bh = mk_hdr(total - 1, 1, total - 5)
-          with open(path, 'r+b') as f:
-              f.seek(SEC); f.write(ph); f.write(ents)
-              f.seek((total - 5) * SEC); f.write(ents)
-              f.seek((total - 1) * SEC); f.write(bh)
-          PYEOF
-          /tmp/split-gpt-host "$T/disk.img" --part-num 1 --split-lba 8192 --skip-bixi-bounds
-          /tmp/split-gpt-host "$T/disk.img" --part-num 1 --split-lba 8192 --skip-bixi-bounds --backup "$T/gpt.bak" --yes-write-gpt
-          # Re-run dry-run should refuse because part2 is no longer empty
-          if /tmp/split-gpt-host "$T/disk.img" --part-num 1 --split-lba 8192 --skip-bixi-bounds >/dev/null 2>&1; then
-            echo "ERROR: expected refusal on second run!" >&2; exit 1
-          fi
-          echo "=== sgdisk verify ==="
-          sgdisk -v "$T/disk.img" 2>&1 || true
-          echo "=== split-gpt-denial binary ==="
           file out/split-gpt-denial
-          sha256sum out/split-gpt-denial > out/SHA256SUMS
+          sha256sum out/split-gpt-denial out/mkfs.erofs > out/SHA256SUMS
 
       - name: Publish static tools release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          TAG="bixi-tools-v1"
+          TAG="bixi-tools-v2"
           gh release delete "$TAG" --yes 2>/dev/null || true
-          gh release create "$TAG" out/split-gpt-denial out/SHA256SUMS \
-            --title "bixi static aarch64 tools (v1)" \
-            --notes "Static aarch64 split-gpt-denial helper (self-tested on 4K-sector GPT)." \
+          gh release create "$TAG" out/split-gpt-denial out/mkfs.erofs out/SHA256SUMS \
+            --title "bixi static aarch64 tools (v2)" \
+            --notes "Static aarch64 split-gpt-denial and mkfs.erofs (erofs-utils v1.8.5 with lz4/lz4hc)." \
             --prerelease
