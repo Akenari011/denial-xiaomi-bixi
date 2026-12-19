@@ -77,8 +77,8 @@ jobs:
           tools-bin/avbtool verify_image --image "$T/verify/recovery.img"
           tools-bin/unpack_bootimg --boot_img "$T/merged.img" --out "$T/unpacked" | tee "$T/unpack.txt"
           grep -q 'boot magic: ANDROID!' "$T/unpack.txt"
-          grep -q 'header version: 4' "$T/unpack.txt"
-          grep -q 'boot signature size: 0' "$T/unpack.txt"
+          grep -q 'boot image header version: 4' "$T/unpack.txt"
+          grep -q 'boot.img signature size: 0' "$T/unpack.txt"
           cmp -s "$T/unpacked/kernel" "$T/boot_krn"
           cmp -s "$T/unpacked/ramdisk" "$T/rec_rd"
 
