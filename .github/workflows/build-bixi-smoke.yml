@@ -1,0 +1,195 @@
+name: Build bixi open-source Slot A smoke pack
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_artifact_id:
+        description: 'Artifact ID of bixi-kernel-devices-2'
+        required: true
+        default: '17155945103'
+      release_tag:
+        description: 'Prerelease tag to publish open-source smoke files'
+        required: true
+        default: 'smoke-devices-2'
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  build-smoke:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout denial-xiaomi-bixi
+        uses: actions/checkout@v4
+        with:
+          path: coord
+
+      - name: Checkout Akenari011/linux-perpetua (bixi)
+        uses: actions/checkout@v4
+        with:
+          repository: Akenari011/linux-perpetua
+          ref: bixi
+          fetch-depth: 1
+          path: linux-perpetua
+
+      - name: Checkout Akenari011/phonewave (bixi)
+        uses: actions/checkout@v4
+        with:
+          repository: Akenari011/phonewave
+          ref: bixi
+          fetch-depth: 1
+          path: phonewave
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            alsa-utils autoconf bzip2 cpio curl erofs-utils file gcc-aarch64-linux-gnu \
+            libc6-dev-arm64-cross lz4 m4 make python3 unzip xz-utils
+
+      - name: Install AOSP mkbootimg, unpack_bootimg, and avbtool
+        run: |
+          set -euo pipefail
+          mkdir -p tools-bin
+          git clone --depth 1 https://github.com/LineageOS/android_system_tools_mkbootimg.git aosp-mkbootimg || \
+            git clone --depth 1 https://android.googlesource.com/platform/system/tools/mkbootimg aosp-mkbootimg
+          git clone --depth 1 https://github.com/LineageOS/android_external_avb.git aosp-avb || \
+            git clone --depth 1 https://android.googlesource.com/platform/external/avb aosp-avb
+          install -m 755 aosp-mkbootimg/mkbootimg.py tools-bin/mkbootimg
+          install -m 755 aosp-mkbootimg/unpack_bootimg.py tools-bin/unpack_bootimg
+          install -m 755 aosp-avb/avbtool.py tools-bin/avbtool
+          echo "$PWD/tools-bin" >> "$GITHUB_PATH"
+          tools-bin/avbtool version
+
+      - name: Build static aarch64 patch-boot-gki and verify against android-gki
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          gcc -O2 -Wall -Wextra -Werror -o /tmp/patch-boot-gki-host coord/tools/patch_boot_gki.c
+          aarch64-linux-gnu-gcc -static -O2 -Wall -Wextra -Werror -o out/patch-boot-gki coord/tools/patch_boot_gki.c
+          aarch64-linux-gnu-strip out/patch-boot-gki
+          file out/patch-boot-gki
+          # Self-test against AOSP mkbootimg + avbtool + linux-perpetua/devices/boot/android-gki
+          T=$(mktemp -d)
+          dd if=/dev/urandom of="$T/fake_old_kernel" bs=1024 count=64 2>/dev/null
+          dd if=/dev/urandom of="$T/fake_new_kernel" bs=1024 count=128 2>/dev/null
+          tools-bin/mkbootimg --header_version 4 --kernel "$T/fake_old_kernel" --os_version 17.0.0 --os_patch_level 2026-11 --output "$T/tpl.img"
+          tools-bin/avbtool add_hash_footer --image "$T/tpl.img" --partition_size 16777216 \
+            --partition_name boot --hash_algorithm sha256 --algorithm NONE \
+            --salt 00112233445566778899aabbccddeeff \
+            --prop com.android.build.boot.os_version:17
+          linux-perpetua/devices/boot/android-gki boot "$T/tpl.img" "$T/fake_new_kernel" "$T/ref.img"
+          /tmp/patch-boot-gki-host "$T/tpl.img" "$T/fake_new_kernel" "$T/got.img"
+          mkdir -p "$T/verify"
+          ln -s "$T/got.img" "$T/verify/boot.img"
+          tools-bin/avbtool verify_image --image "$T/verify/boot.img"
+          tools-bin/unpack_bootimg --boot_img "$T/got.img" --out "$T/unpacked"
+          cmp -s "$T/unpacked/kernel" "$T/fake_new_kernel"
+          cmp -s "$T/ref.img" "$T/got.img" && echo 'EXACT BYTE-FOR-BYTE MATCH with android-gki!' || { echo 'DIFF vs android-gki (checking avbtool info)'; tools-bin/avbtool info_image --image "$T/ref.img"; tools-bin/avbtool info_image --image "$T/got.img"; exit 1; }
+          rm -rf "$T"
+
+      - name: Fetch static arm64 busybox and build static arm64 dropbearmulti
+        run: |
+          set -euo pipefail
+          mkdir -p vault/image/initramfs-bin
+          python3 - << 'EOF'
+          import gzip, re, urllib.request
+          for suite in ('noble-updates', 'noble'):
+              idx_url = f'http://ports.ubuntu.com/ubuntu-ports/dists/{suite}/main/binary-arm64/Packages.gz'
+              data = gzip.decompress(urllib.request.urlopen(idx_url, timeout=30).read()).decode('utf-8', 'replace')
+              m = re.search(r'^Package: busybox-static\n(?:.*?\n)*?Filename: (\S+)', data, re.M)
+              if m:
+                  deb_url = 'http://ports.ubuntu.com/ubuntu-ports/' + m.group(1)
+                  print('Downloading', deb_url)
+                  urllib.request.urlretrieve(deb_url, '/tmp/busybox-static-arm64.deb')
+                  break
+          else:
+              raise SystemExit('busybox-static arm64 not found')
+          EOF
+          mkdir -p /tmp/bb-extract
+          dpkg-deb -x /tmp/busybox-static-arm64.deb /tmp/bb-extract
+          BB_BIN="$(find /tmp/bb-extract -type f -name busybox | head -n 1)"
+          [ -n "$BB_BIN" ]
+          install -m 755 "$BB_BIN" vault/image/initramfs-bin/busybox
+          file vault/image/initramfs-bin/busybox
+
+          DB_VER=2024.86
+          curl -fsSL "https://matt.ucc.asn.au/dropbear/releases/dropbear-${DB_VER}.tar.bz2" -o /tmp/dropbear.tar.bz2 || \
+            curl -fsSL "https://github.com/mkj/dropbear/archive/refs/tags/DROPBEAR_${DB_VER}.tar.gz" -o /tmp/dropbear.tar.gz
+          mkdir -p /tmp/db-src
+          if [ -f /tmp/dropbear.tar.bz2 ]; then tar -xjf /tmp/dropbear.tar.bz2 -C /tmp/db-src --strip-components=1; else tar -xzf /tmp/dropbear.tar.gz -C /tmp/db-src --strip-components=1; fi
+          cd /tmp/db-src
+          [ -f ./configure ] || (autoconf && autoheader)
+          CC=aarch64-linux-gnu-gcc LDFLAGS="-static" ./configure \
+            --host=aarch64-linux-gnu \
+            --disable-zlib --disable-pam --disable-lastlog --disable-utmp --disable-utmpx \
+            --disable-wtmp --disable-wtmpx --disable-syslog --disable-loginfunc --disable-shadow --disable-harden
+          make -j"$(nproc)" PROGRAMS="dropbear dropbearkey dbclient scp" MULTI=1 STATIC=1
+          aarch64-linux-gnu-strip dropbearmulti
+          cd "$GITHUB_WORKSPACE"
+          install -m 755 /tmp/db-src/dropbearmulti vault/image/initramfs-bin/dropbearmulti
+          file vault/image/initramfs-bin/dropbearmulti
+
+      - name: Build shared rescue init_boot (open-source, no SSH keys embedded)
+        env:
+          PHONEWAVE_VAULT: ${{ github.workspace }}/vault
+          PHONEWAVE_KERNEL: ${{ github.workspace }}/linux-perpetua
+        run: |
+          set -euo pipefail
+          phonewave/image/init-boot out/init_boot-bixi-rescue.img --rescue
+          ls -lh out/init_boot-bixi-rescue.img
+
+      - name: Compile and validate Xiaomi-MIX-Flip-2 AudioReach topology
+        run: |
+          set -euo pipefail
+          m4 -I phonewave/services/audio/topology phonewave/devices/bixi/audio/Xiaomi-MIX-Flip-2.m4 > /tmp/Xiaomi-MIX-Flip-2.conf
+          rc=0
+          alsatplg -c /tmp/Xiaomi-MIX-Flip-2.conf -o out/Xiaomi-MIX-Flip-2-tplg.bin 2>/tmp/alsatplg.err || rc=$?
+          cat /tmp/alsatplg.err >&2 || true
+          (( rc == 0 )) || exit "$rc"
+          ls -lh out/Xiaomi-MIX-Flip-2-tplg.bin
+
+      - name: Download kernel Image from bixi-kernel-devices-2 artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ART_ID="${{ inputs.kernel_artifact_id }}"
+          curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/actions/artifacts/${ART_ID}/zip" -o /tmp/k.zip
+          unzip -q /tmp/k.zip -d /tmp/k-art
+          echo '=== kernel artifact sizes ==='
+          du -sh /tmp/k-art/* /tmp/k-art/artifacts/* 2>/dev/null || true
+          ls -lh /tmp/k-art/artifacts/
+          cp /tmp/k-art/artifacts/Image out/Image
+          cp /tmp/k-art/artifacts/bixi.dtb out/bixi.dtb
+          cp /tmp/k-art/manifest.json out/manifest.json
+          file out/Image
+          cp coord/scripts/flash_slot_a_smoke.sh out/flash_slot_a_smoke.sh
+          (cd out && sha256sum Image bixi.dtb init_boot-bixi-rescue.img Xiaomi-MIX-Flip-2-tplg.bin patch-boot-gki flash_slot_a_smoke.sh > SHA256SUMS)
+          cat out/SHA256SUMS
+          rm -rf /tmp/k.zip /tmp/k-art
+
+      - name: Upload smoke pack artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bixi-smoke-pack
+          path: out/
+
+      - name: Publish open-source prerelease for phone download
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${{ inputs.release_tag }}"
+          tar -czf bixi-smoke-pack.tar.gz -C out .
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" --repo "${{ github.repository }}" --clobber \
+              bixi-smoke-pack.tar.gz out/Image out/init_boot-bixi-rescue.img out/patch-boot-gki out/Xiaomi-MIX-Flip-2-tplg.bin out/SHA256SUMS out/flash_slot_a_smoke.sh
+          else
+            gh release create "$TAG" --repo "${{ github.repository }}" --prerelease \
+              --title "bixi open-source Slot A smoke pack ($TAG)" \
+              --notes "Open-source kernel Image, rescue init_boot, static patch-boot-gki, AudioReach topology, and flash script. Contains NO proprietary firmware or per-unit backups." \
+              bixi-smoke-pack.tar.gz out/Image out/init_boot-bixi-rescue.img out/patch-boot-gki out/Xiaomi-MIX-Flip-2-tplg.bin out/SHA256SUMS out/flash_slot_a_smoke.sh
+          fi
