@@ -1,0 +1,133 @@
+name: Build bixi standalone recovery_a kernel merger
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Prerelease tag for open-source recovery_a merger tool'
+        required: true
+        default: 'recovery-tool-v1'
+  push:
+    paths:
+      - 'tools/merge_recovery_kernel.c'
+      - 'scripts/flash_recovery_a_standalone.sh'
+      - 'scripts/run_recovery_a_dryrun.sh'
+      - '.github/workflows/build-bixi-recovery-tool.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  build-recovery-tool:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout denial-xiaomi-bixi
+        uses: actions/checkout@v4
+
+      - name: Install cross-compiler and dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y file gcc gcc-aarch64-linux-gnu libc6-dev-arm64-cross python3
+
+      - name: Install AOSP mkbootimg, unpack_bootimg, and avbtool
+        run: |
+          set -euo pipefail
+          mkdir -p tools-bin
+          git clone --depth 1 https://github.com/LineageOS/android_system_tools_mkbootimg.git aosp-mkbootimg || \
+            git clone --depth 1 https://android.googlesource.com/platform/system/tools/mkbootimg aosp-mkbootimg
+          git clone --depth 1 https://github.com/LineageOS/android_external_avb.git aosp-avb || \
+            git clone --depth 1 https://android.googlesource.com/platform/external/avb aosp-avb
+          ln -sf "$PWD/aosp-mkbootimg/mkbootimg.py" tools-bin/mkbootimg
+          ln -sf "$PWD/aosp-mkbootimg/unpack_bootimg.py" tools-bin/unpack_bootimg
+          ln -sf "$PWD/aosp-avb/avbtool.py" tools-bin/avbtool
+          chmod 755 aosp-mkbootimg/mkbootimg.py aosp-mkbootimg/unpack_bootimg.py aosp-avb/avbtool.py
+          tools-bin/avbtool version
+
+      - name: Build static aarch64 merge-recovery-kernel and run full self-tests
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          gcc -O2 -Wall -Wextra -Werror -o /tmp/merge-recovery-kernel-host tools/merge_recovery_kernel.c
+          aarch64-linux-gnu-gcc -static -O2 -Wall -Wextra -Werror -o out/merge-recovery-kernel tools/merge_recovery_kernel.c
+          aarch64-linux-gnu-strip out/merge-recovery-kernel
+          file out/merge-recovery-kernel
+
+          # Validate shell scripts syntax
+          sh -n scripts/flash_recovery_a_standalone.sh
+          sh -n scripts/run_recovery_a_dryrun.sh
+
+          # Self-test 1: merge kernel from v4 boot into ramdisk-only v4 recovery
+          T=$(mktemp -d)
+          dd if=/dev/urandom of="$T/boot_krn" bs=1024 count=512 2>/dev/null
+          dd if=/dev/urandom of="$T/rec_rd" bs=1024 count=768 2>/dev/null
+          tools-bin/mkbootimg --header_version 4 --kernel "$T/boot_krn" --os_version 17.0.0 --os_patch_level 2026-11 --output "$T/boot.img"
+          tools-bin/avbtool add_hash_footer --image "$T/boot.img" --partition_size 16777216 \
+            --partition_name boot --hash_algorithm sha256 --algorithm NONE \
+            --salt 11223344556677889900aabbccddeeff --prop com.android.build.boot.os_version:17
+
+          tools-bin/mkbootimg --header_version 4 --ramdisk "$T/rec_rd" --os_version 17.0.0 --os_patch_level 2026-10 --output "$T/rec.img"
+          tools-bin/avbtool add_hash_footer --image "$T/rec.img" --partition_size 33554432 \
+            --partition_name recovery --hash_algorithm sha256 --algorithm NONE \
+            --salt 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a --prop com.android.build.recovery.os_version:17
+
+          /tmp/merge-recovery-kernel-host "$T/boot.img" "$T/rec.img" "$T/merged.img"
+          [ "$(wc -c < "$T/merged.img")" = "33554432" ]
+          mkdir -p "$T/verify"
+          ln -s "$T/merged.img" "$T/verify/recovery.img"
+          tools-bin/avbtool verify_image --image "$T/verify/recovery.img"
+          tools-bin/unpack_bootimg --boot_img "$T/merged.img" --out "$T/unpacked" | tee "$T/unpack.txt"
+          grep -q 'boot magic: ANDROID!' "$T/unpack.txt"
+          grep -q 'header version: 4' "$T/unpack.txt"
+          grep -q 'boot signature size: 0' "$T/unpack.txt"
+          cmp -s "$T/unpacked/kernel" "$T/boot_krn"
+          cmp -s "$T/unpacked/ramdisk" "$T/rec_rd"
+
+          # Self-test 2: idempotent re-merge with a different kernel
+          dd if=/dev/urandom of="$T/boot_krn2" bs=1024 count=640 2>/dev/null
+          tools-bin/mkbootimg --header_version 4 --kernel "$T/boot_krn2" --output "$T/boot2.img"
+          /tmp/merge-recovery-kernel-host "$T/boot2.img" "$T/merged.img" "$T/merged2.img"
+          mkdir -p "$T/verify2"
+          ln -s "$T/merged2.img" "$T/verify2/recovery.img"
+          tools-bin/avbtool verify_image --image "$T/verify2/recovery.img"
+          tools-bin/unpack_bootimg --boot_img "$T/merged2.img" --out "$T/unpacked2"
+          cmp -s "$T/unpacked2/kernel" "$T/boot_krn2"
+          cmp -s "$T/unpacked2/ramdisk" "$T/rec_rd"
+
+          # Self-test 3: oversized kernel must fail cleanly
+          tools-bin/mkbootimg --header_version 4 --ramdisk "$T/rec_rd" --output "$T/rec_tiny.img"
+          tools-bin/avbtool add_hash_footer --image "$T/rec_tiny.img" --partition_size 1048576 \
+            --partition_name recovery --hash_algorithm sha256 --algorithm NONE --salt 00112233
+          if /tmp/merge-recovery-kernel-host "$T/boot.img" "$T/rec_tiny.img" "$T/should_fail.img"; then
+            echo 'ERROR: oversized merge should have failed' >&2
+            exit 1
+          fi
+          [ ! -e "$T/should_fail.img" ]
+          rm -rf "$T"
+
+          cp scripts/flash_recovery_a_standalone.sh scripts/run_recovery_a_dryrun.sh out/
+          chmod 755 out/flash_recovery_a_standalone.sh out/run_recovery_a_dryrun.sh
+          (cd out && sha256sum merge-recovery-kernel flash_recovery_a_standalone.sh run_recovery_a_dryrun.sh > SHA256SUMS)
+          cat out/SHA256SUMS
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bixi-recovery-tool
+          path: out/
+
+      - name: Publish open-source prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${{ inputs.release_tag || 'recovery-tool-v1' }}"
+          tar -czf bixi-recovery-tool.tar.gz -C out .
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" --repo "${{ github.repository }}" --clobber \
+              bixi-recovery-tool.tar.gz out/merge-recovery-kernel out/flash_recovery_a_standalone.sh out/run_recovery_a_dryrun.sh out/SHA256SUMS
+          else
+            gh release create "$TAG" --repo "${{ github.repository }}" --prerelease \
+              --title "bixi standalone recovery_a kernel merger ($TAG)" \
+              --notes "Open-source static arm64 merge-recovery-kernel tool and dry-run-by-default flash script for recovery_a. Leaves recovery_b untouched and contains NO proprietary images or backups." \
+              bixi-recovery-tool.tar.gz out/merge-recovery-kernel out/flash_recovery_a_standalone.sh out/run_recovery_a_dryrun.sh out/SHA256SUMS
+          fi
