@@ -11,6 +11,21 @@ on:
         description: "Perpetua device release number"
         required: true
         default: "1"
+      smoke_only:
+        description: "Build Image + dtbs only (skip modules & modules_install) for fast bring-up"
+        required: false
+        type: boolean
+        default: false
+      fast_no_debug:
+        description: "Disable DWARF debug info and BTF for faster build & smaller artifacts"
+        required: false
+        type: boolean
+        default: false
+      use_ccache:
+        description: "Use ccache with GitHub Actions cache for faster incremental builds"
+        required: false
+        type: boolean
+        default: true
 
 jobs:
   build-kernel:
@@ -20,7 +35,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            bc bison build-essential cpio dwarves flex git kmod libdw-dev libelf-dev libssl-dev \
+            bc bison build-essential ccache cpio dwarves flex git kmod libdw-dev libelf-dev libssl-dev \
             lld llvm clang python3 python3-pip rsync xz-utils zstd device-tree-compiler
 
       - name: Checkout Akenari011/linux-perpetua
@@ -41,28 +56,125 @@ jobs:
             echo "devices/bixi is not yet committed to Akenari011/linux-perpetua (${{ inputs.kernel_branch }}). Complete Stage 0 survey first."
           fi
 
+      - name: Restore and save ccache
+        if: steps.chk.outputs.ready == 'true' && inputs.use_ccache
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-bixi-${{ inputs.kernel_branch }}-nodbg${{ inputs.fast_no_debug }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ccache-bixi-${{ inputs.kernel_branch }}-nodbg${{ inputs.fast_no_debug }}-
+            ccache-bixi-${{ inputs.kernel_branch }}-
+            ccache-bixi-
+
       - name: Configure and build linux-perpetua for bixi
         if: steps.chk.outputs.ready == 'true'
+        env:
+          SMOKE_ONLY: ${{ inputs.smoke_only }}
+          FAST_NO_DEBUG: ${{ inputs.fast_no_debug }}
+          USE_CCACHE: ${{ inputs.use_ccache }}
+          RELEASE_NUM: ${{ inputs.release_num }}
         run: |
+          set -euo pipefail
           cd linux-perpetua
-          N="${{ inputs.release_num }}"
+          N="$RELEASE_NUM"
           O="../build-bixi"
           R="../release-bixi"
+          CC_ARG=""
+          if [ "$USE_CCACHE" = "true" ]; then
+            export CCACHE_DIR="$GITHUB_WORKSPACE/.ccache"
+            export CCACHE_BASEDIR="$GITHUB_WORKSPACE"
+            export CCACHE_NOHASHDIR="true"
+            export CCACHE_MAXSIZE="3G"
+            export CCACHE_COMPILERCHECK="content"
+            export CCACHE_SLOPPINESS="file_macro,time_macros,include_file_mtime,include_file_ctime"
+            mkdir -p "$CCACHE_DIR"
+            ccache -z
+            CC_ARG="ccache clang"
+          fi
           ARCH=arm64 LLVM=1 devices/config bixi "$O" || { tail -n 80 "$O/devices-config.log" || true; exit 1; }
-          make ARCH=arm64 LLVM=1 O="$O" LOCALVERSION="-devices${N}-bixi" -j"$(nproc)" Image modules dtbs
-          devices/check bixi "$O"
+          if [ "$FAST_NO_DEBUG" = "true" ]; then
+            scripts/config --file "$O/.config" \
+              --disable DEBUG_INFO_BTF \
+              --disable DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT \
+              --disable DEBUG_INFO_DWARF4 \
+              --disable DEBUG_INFO_DWARF5 \
+              --disable DEBUG_INFO_REDUCED \
+              --enable DEBUG_INFO_NONE
+            make ARCH=arm64 LLVM=1 O="$O" olddefconfig
+            echo "=== DEBUG_INFO config after fast_no_debug ==="
+            grep -E 'CONFIG_DEBUG_INFO' "$O/.config" || true
+          fi
+          TARGETS="dtbs Image"
+          if [ "$SMOKE_ONLY" != "true" ]; then
+            TARGETS="dtbs Image modules"
+          fi
+          echo "Building targets: $TARGETS (smoke_only=$SMOKE_ONLY, fast_no_debug=$FAST_NO_DEBUG, use_ccache=$USE_CCACHE)"
+          if [ -n "$CC_ARG" ]; then
+            make ARCH=arm64 LLVM=1 CC="$CC_ARG" O="$O" LOCALVERSION="-devices${N}-bixi" -j"$(nproc)" $TARGETS
+            echo "=== ccache stats ==="
+            ccache -s
+          else
+            make ARCH=arm64 LLVM=1 O="$O" LOCALVERSION="-devices${N}-bixi" -j"$(nproc)" $TARGETS
+          fi
+          if [ "$FAST_NO_DEBUG" = "true" ]; then
+            set +e
+            devices/check bixi "$O" > /tmp/devices-check.log 2>&1
+            CHK_RC=$?
+            set -e
+            cat /tmp/devices-check.log
+            if [ "$CHK_RC" -ne 0 ]; then
+              python3 - << 'PYEOF'
+          import sys
+          lines = open('/tmp/devices-check.log').read().splitlines()
+          fails = [l for l in lines if l.startswith('FAIL  ')]
+          bad = []
+          for l in fails:
+              prefix = 'FAIL  OBJDIR/.config holds every fragment value: '
+              if l.startswith(prefix):
+                  items = [x.strip() for x in l[len(prefix):].split(',') if x.strip()]
+                  unexpected = [x for x in items if x != 'CONFIG_DEBUG_INFO_BTF=y (is n)']
+                  if unexpected:
+                      bad.append(f'unexpected config diff: {unexpected}')
+              else:
+                  bad.append(l)
+          if bad:
+              print('ERROR: unexpected devices/check failures:', file=sys.stderr)
+              for b in bad:
+                  print('  ', b, file=sys.stderr)
+              sys.exit(1)
+          print('OK: only expected CONFIG_DEBUG_INFO_BTF=y (is n) mismatch under fast_no_debug=true')
+          PYEOF
+            fi
+          else
+            devices/check bixi "$O"
+          fi
           mkdir -p "$R/artifacts"
-          make ARCH=arm64 LLVM=1 O="$O" LOCALVERSION="-devices${N}-bixi" \
-            INSTALL_MOD_PATH="$R/modules-root" INSTALL_MOD_STRIP=1 modules_install
+          if [ "$SMOKE_ONLY" != "true" ]; then
+            make ARCH=arm64 LLVM=1 O="$O" LOCALVERSION="-devices${N}-bixi" \
+              INSTALL_MOD_PATH="$R/modules-root" INSTALL_MOD_STRIP=1 modules_install
+          fi
           cp "$O/arch/arm64/boot/Image" "$R/artifacts/Image"
           DTB_NAME="$(sed -n 's/^CONFIG_BUILTIN_DTB_NAME="\(.*\)"/\1/p' "$O/.config")"
           cp "$O/arch/arm64/boot/dts/${DTB_NAME}.dtb" "$R/artifacts/bixi.dtb"
           cp "$O/.config" "$R/artifacts/kernel.config"
           cp "$O/System.map" "$R/artifacts/System.map"
-          printf '{"release": "%s"}\n' "$(cat "$O/include/config/kernel.release")" > "$R/manifest.json"
+          printf '{"release": "%s", "smoke_only": %s, "fast_no_debug": %s}\n' \
+            "$(cat "$O/include/config/kernel.release")" "$SMOKE_ONLY" "$FAST_NO_DEBUG" > "$R/manifest.json"
+          echo "=== artifact sizes ==="
+          du -sh "$R" "$R/artifacts" "$R/artifacts"/* 2>/dev/null || true
 
-      - name: Upload kernel artifacts
+      - name: Upload small kernel Image artifact (for smoke packs)
         if: steps.chk.outputs.ready == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: bixi-kernel-image-devices-${{ inputs.release_num }}
+          path: |
+            release-bixi/artifacts/
+            release-bixi/manifest.json
+
+      - name: Upload full kernel artifacts (with modules-root)
+        if: steps.chk.outputs.ready == 'true' && !inputs.smoke_only
         uses: actions/upload-artifact@v4
         with:
           name: bixi-kernel-devices-${{ inputs.release_num }}

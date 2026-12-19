@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       kernel_artifact_id:
-        description: 'Artifact ID of bixi-kernel-devices-2'
+        description: 'Artifact ID of bixi-kernel-image-devices-N (or full bixi-kernel-devices-N)'
         required: true
         default: '17155945103'
       release_tag:
@@ -152,7 +152,7 @@ jobs:
           (( rc == 0 )) || exit "$rc"
           ls -lh out/Xiaomi-MIX-Flip-2-tplg.bin
 
-      - name: Download kernel Image from bixi-kernel-devices-2 artifact
+      - name: Download kernel Image from kernel artifact
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
