@@ -1,0 +1,59 @@
+name: Build bixi deniald (denial)
+
+on:
+  workflow_dispatch:
+    inputs:
+      denial_branch:
+        description: "Branch in Akenari011/denial to build"
+        required: true
+        default: "bixi"
+
+jobs:
+  build-deniald:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config clang libclang-dev libudev-dev libinput-dev libgbm-dev libdrm-dev \
+            libxkbcommon-dev libseat-dev libsystemd-dev libwayland-dev zstd curl
+
+      - name: Checkout Akenari011/denial
+        uses: actions/checkout@v4
+        with:
+          repository: Akenari011/denial
+          ref: ${{ inputs.denial_branch }}
+          fetch-depth: 1
+          path: denial
+
+      - name: Install Rust 1.98.0
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.98.0
+
+      - name: Stage matching Flutter engine 0.7.5
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/engine
+          curl -fL "https://packages.denialwm.org/arch/aarch64/denial-flutter-engine-1%3A0.7.5-1-aarch64.pkg.tar.zst" -o /tmp/engine.pkg.tar.zst
+          tar --zstd -xf /tmp/engine.pkg.tar.zst -C /tmp/engine usr/lib/denial/flutter/lib/libflutter_engine.so
+          install -m 755 /tmp/engine/usr/lib/denial/flutter/lib/libflutter_engine.so \
+            denial/prebuilt/flutter-engine/linux-arm64-release/libflutter_engine.so
+          echo "6a0bb2cc6e83f5472a35ac84f27ee334d21ea323b4587719ec96dc3f2e330cd2  denial/prebuilt/flutter-engine/linux-arm64-release/libflutter_engine.so" | sha256sum -c -
+
+      - name: Build deniald
+        working-directory: denial/compositor
+        run: |
+          set -euo pipefail
+          cargo build --release --features flutter --bin deniald
+          ls -lh target/release/deniald
+          sha256sum target/release/deniald
+
+      - name: Upload deniald artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bixi-deniald
+          path: denial/compositor/target/release/deniald
+          if-no-files-found: error
