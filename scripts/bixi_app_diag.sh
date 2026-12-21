@@ -19,6 +19,21 @@ for f in "$ROOT"/usr/share/applications/*.desktop "$ROOT"/usr/local/share/applic
 done
 echo '=== denial app dirs ===' >> "$OUT"
 find "$ROOT/usr/lib/denial-apps" -maxdepth 2 -printf '%M %u:%g %p\n' 2>/dev/null | head -n 100 >> "$OUT"
+echo '=== installed denial app packages and missing files ===' >> "$OUT"
+for d in "$ROOT"/var/lib/pacman/local/denial-app-*; do
+  [ -d "$d" ] || continue
+  pkg=$(basename "$d" | sed 's/-[0-9].*//')
+  echo "PKG $pkg" >> "$OUT"
+  F="$d/files"
+  [ -f "$F" ] || continue
+  while IFS= read -r p; do
+    case "$p" in
+      /usr/lib/denial-apps/*|/usr/bin/*)
+        [ -e "$ROOT$p" ] || echo "  MISSING $p" >> "$OUT"
+        ;;
+    esac
+  done < "$F"
+done
 echo '=== outputs.conf ===' >> "$OUT"
 cat "$ROOT/home/a/.local/state/denial/outputs.conf" >> "$OUT" 2>&1
 umount "$ROOT"
