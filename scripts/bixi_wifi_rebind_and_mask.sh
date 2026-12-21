@@ -11,9 +11,10 @@ mount -t ext4 -o rw /dev/block/by-name/denial "$ROOT" || { echo "MOUNT_FAILED"; 
 mkdir -p "$ROOT/usr/local/bin"
 cat > "$ROOT/usr/local/bin/bixi-wifi-rebind.sh" <<'EOF'
 #!/bin/sh
-LOG=/run/bixi-wifi-rebind.log
+LOG=/var/log/bixi-wifi-rebind.log
 exec >>"$LOG" 2>&1
 echo "start $(date)"
+echo "bixi-wifi-rebind: start" > /dev/kmsg || true
 D=/sys/bus/pci/drivers/ath12k_wifi7_pci
 P=0000:01:00.0
 echo "driver=$D device=/sys/bus/pci/devices/$P"
