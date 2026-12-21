@@ -47,6 +47,12 @@ WantedBy=multi-user.target
 EOF
 mkdir -p "$ROOT/etc/systemd/system/multi-user.target.wants"
 ln -sf ../bixi-sensor-probe.service "$ROOT/etc/systemd/system/multi-user.target.wants/bixi-sensor-probe.service"
+
+# Temporary wake-glitch test: redraw composer catch-up instead of copying from the previously shown buffer.
+mkdir -p "$ROOT/etc/denial"
+if [ -f "$ROOT/etc/denial/session.conf" ] && [ ! -f "$ROOT/etc/denial/session.conf.bak-catchup" ]; then cp -a "$ROOT/etc/denial/session.conf" "$ROOT/etc/denial/session.conf.bak-catchup"; fi
+if ! grep -q '^export DENIAL_COMPOSER_CATCH_UP=redraw' "$ROOT/etc/denial/session.conf" 2>/dev/null; then printf '\nexport DENIAL_COMPOSER_CATCH_UP=redraw\n' >> "$ROOT/etc/denial/session.conf"; fi
+echo CATCHUP_REDRAW_SET
 sync
 umount "$ROOT"
 echo "INSTALL_SENSOR_PROBE_OK"
