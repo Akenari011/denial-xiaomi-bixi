@@ -17,6 +17,9 @@ if [ ! -f "$ROOT/usr/bin/steinerd.bak-pre-lid" ]; then
   exit 1
 fi
 cp -a "$ROOT/usr/bin/steinerd.bak-pre-lid" "$ROOT/usr/bin/steinerd"
+if [ -f "$ROOT/usr/lib/systemd/system/steinerd.service.bak-pre-lid" ]; then
+  cp -a "$ROOT/usr/lib/systemd/system/steinerd.service.bak-pre-lid" "$ROOT/usr/lib/systemd/system/steinerd.service"
+fi
 rm -f "$ROOT/etc/modules-load.d/uinput.conf"
 sync
 umount "$ROOT"
