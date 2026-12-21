@@ -26,6 +26,14 @@ cat "$ROOT/usr/lib/systemd/system/steinerd.service" >> "$OUT" 2>/dev/null || tru
 echo "=== uinput module / modules-load ===" >> "$OUT"
 ls "$ROOT"/usr/lib/modules/*/kernel/drivers/input/misc/uinput.ko* >> "$OUT" 2>&1 || echo "NO_UINPUT_MODULE_IN_ROOTFS" >> "$OUT"
 cat "$ROOT/etc/modules-load.d/uinput.conf" >> "$OUT" 2>/dev/null || echo "NO_UINPUT_CONF" >> "$OUT"
+echo "=== session.conf tail ===" >> "$OUT"
+tail -n 20 "$ROOT/etc/denial/session.conf" >> "$OUT" 2>&1 || true
+echo "=== probe files ===" >> "$OUT"
+ls -l "$ROOT/usr/local/bin/bixi-sensor-probe.sh" "$ROOT/etc/systemd/system/bixi-sensor-probe.service" "$ROOT/etc/systemd/system/multi-user.target.wants/bixi-sensor-probe.service" "$ROOT/var/log/bixi-sensor-probe.txt" >> "$OUT" 2>&1 || true
+echo "--- installed probe script ---" >> "$OUT"
+cat "$ROOT/usr/local/bin/bixi-sensor-probe.sh" >> "$OUT" 2>&1 || true
+echo "--- probe service unit ---" >> "$OUT"
+cat "$ROOT/etc/systemd/system/bixi-sensor-probe.service" >> "$OUT" 2>&1 || true
 echo "=== sensor probe (from /var/log/bixi-sensor-probe.txt) ===" >> "$OUT"
 cat "$ROOT/var/log/bixi-sensor-probe.txt" >> "$OUT" 2>/dev/null || echo "NO_SENSOR_PROBE_FILE" >> "$OUT"
 echo "=== outputs.conf ===" >> "$OUT"
@@ -35,7 +43,7 @@ echo "=== boots ===" >> "$OUT"
 if [ -x "$ROOT/usr/bin/journalctl" ]; then
   timeout 15 chroot "$ROOT" /usr/bin/journalctl -D /var/log/journal --list-boots --no-pager >> "$OUT" 2>&1 || echo "JOURNALCTL_LIST_FAILED" >> "$OUT"
   echo "=== journal (latest boots, timestamps) ===" >> "$OUT"
-  timeout 60 chroot "$ROOT" /usr/bin/journalctl -D /var/log/journal -o short-precise --no-pager 2>&1 | grep -iE 'Linux version|steinerd|lid |uinput|hinge|flip|panel-xiaomi|msm_dsi|dsi_|dpu_|drm|deniald|DSI-1|DSI-2|LidClosed|wake|DPMS|lock_frame|flutter|suspend|resume|watchdog|panic|Oops|BUG|boot stream|stock-sensors|hexagonrpcd|sns_oem|sns_flip|/odm/' | tail -n 6000 >> "$OUT" || true
+  timeout 60 chroot "$ROOT" /usr/bin/journalctl -D /var/log/journal -o short-precise --no-pager 2>&1 | grep -iE 'Linux version|steinerd|lid |uinput|hinge|flip|panel-xiaomi|msm_dsi|dsi_|dpu_|drm|deniald|DSI-1|DSI-2|LidClosed|wake|DPMS|lock_frame|flutter|suspend|resume|watchdog|panic|Oops|BUG|boot stream|stock-sensors|hexagonrpcd|sns_oem|sns_flip|/odm/|bixi-sensor-probe|steinerctl|sh:.*sensor' | tail -n 6000 >> "$OUT" || true
 else
   echo "NO_JOURNALCTL; falling back to strings" >> "$OUT"
   for J in $(ls -t "$ROOT"/var/log/journal/*/*.journal* 2>/dev/null | head -n 8); do
