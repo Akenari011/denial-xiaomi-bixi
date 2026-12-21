@@ -43,6 +43,10 @@ test -f /tmp/denial0614/stage/usr/lib/denial/flutter/lib/libflutter_engine.so
 rm -rf /usr/lib/denial /usr/lib/denial-apps /usr/share/denial
 rm -f /usr/bin/deniald /usr/bin/denial-session /usr/bin/denialctl /usr/bin/denial-portal /usr/bin/denial-settings /usr/bin/denial-polkit-agent
 cp -a /tmp/denial0614/stage/usr/. /usr/
+# Package tar entries can carry the build user numeric uid/gid (1001).
+# /usr and /usr/lib must stay root-owned: Droidloom rejects GApps paths
+# whose ancestors are not root-owned.
+chown -R root:root /usr
 cp -an /tmp/denial0614/stage/etc/. /etc/ 2>/dev/null || true
 rm -f /usr/lib/elogind/system-sleep/denial-suspend-mode
 rm -rf /tmp/denial0614
