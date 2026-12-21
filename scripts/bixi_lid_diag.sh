@@ -26,6 +26,8 @@ cat "$ROOT/usr/lib/systemd/system/steinerd.service" >> "$OUT" 2>/dev/null || tru
 echo "=== uinput module / modules-load ===" >> "$OUT"
 ls "$ROOT"/usr/lib/modules/*/kernel/drivers/input/misc/uinput.ko* >> "$OUT" 2>&1 || echo "NO_UINPUT_MODULE_IN_ROOTFS" >> "$OUT"
 cat "$ROOT/etc/modules-load.d/uinput.conf" >> "$OUT" 2>/dev/null || echo "NO_UINPUT_CONF" >> "$OUT"
+echo "=== sensor probe (from /var/log/bixi-sensor-probe.txt) ===" >> "$OUT"
+cat "$ROOT/var/log/bixi-sensor-probe.txt" >> "$OUT" 2>/dev/null || echo "NO_SENSOR_PROBE_FILE" >> "$OUT"
 echo "=== outputs.conf ===" >> "$OUT"
 cat "$ROOT/home/a/.local/state/denial/outputs.conf" >> "$OUT" 2>/dev/null || true
 
