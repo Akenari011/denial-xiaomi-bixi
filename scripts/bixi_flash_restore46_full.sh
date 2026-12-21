@@ -6,7 +6,7 @@ SLOT=$(getprop ro.boot.slot_suffix 2>/dev/null || true)
 [ "$SLOT" = "_b" ] || { echo "ABORT: current slot is $SLOT (expected _b)"; exit 1; }
 
 W=/data/local/tmp/bixi-restore46
-BOOT_SHA=67534657cbdfece97837fa8314eef975e28291303ced9f4d3a596a097a4641a6
+BOOT_SHA=69720734116b81e26322830a612f80f719ca708d3acdd967e50ab7cf0249504b
 BASE=https://github.com/Akenari011/denial-xiaomi-bixi/releases/download/bixi-restore-46-full
 
 rm -rf "$W"; mkdir -p "$W"

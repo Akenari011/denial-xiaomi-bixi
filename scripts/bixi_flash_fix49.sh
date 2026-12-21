@@ -5,9 +5,9 @@ set -eu
 SLOT=$(getprop ro.boot.slot_suffix 2>/dev/null || true)
 [ "$SLOT" = "_b" ] || { echo "ABORT: current slot is $SLOT (expected _b)"; exit 1; }
 
-W=/data/local/tmp/bixi48
-BOOT_SHA=965e35f7b8dad5eb7053da379b35195b2218431527717ca8d0b185de2e06fd20
-BASE=https://github.com/Akenari011/denial-xiaomi-bixi/releases/download/bixi-fix-48
+W=/data/local/tmp/bixi49
+BOOT_SHA=4ed744da857d2f02e851a256195c6a82d3195b03065c32185d5c0be41ee6e194
+BASE=https://github.com/Akenari011/denial-xiaomi-bixi/releases/download/bixi-fix-49
 
 rm -rf "$W"; mkdir -p "$W"
 curl -fL "$BASE/boot.img" -o "$W/boot.img"
