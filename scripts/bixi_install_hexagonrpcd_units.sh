@@ -24,6 +24,10 @@ chmod 755 "$ROOT/usr/lib/systemd/system-generators/phonewave-tail"
 # Remove old non-template hexagonrpcd unit enablement links (they never started with bixi's tail).
 find "$ROOT/etc/systemd/system" "$ROOT/usr/lib/systemd/system" -path '*/wants/*' \( -name 'hexagonrpcd.service' -o -name 'hexagonrpcd-stock-sensors.service' \) -delete 2>/dev/null || true
 
+# Mask the old non-template units so nothing can start them by mistake.
+ln -sf /dev/null "$ROOT/etc/systemd/system/hexagonrpcd.service"
+ln -sf /dev/null "$ROOT/etc/systemd/system/hexagonrpcd-stock-sensors.service"
+
 # Enable the template instance for the ADSP directly, in addition to phonewave-tail's rule.
 mkdir -p "$ROOT/etc/systemd/system/multi-user.target.wants"
 ln -sf /usr/lib/systemd/system/hexagonrpcd@.service "$ROOT/etc/systemd/system/multi-user.target.wants/hexagonrpcd@adsp.service"
