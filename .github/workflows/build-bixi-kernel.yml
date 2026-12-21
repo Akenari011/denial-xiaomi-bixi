@@ -26,6 +26,14 @@ on:
         required: false
         type: boolean
         default: true
+      source_tarball_url:
+        description: "Optional direct tarball URL (e.g. release asset) to bypass codeload 429"
+        required: false
+        default: ""
+      source_tarball_sha256:
+        description: "Optional SHA-256 checksum for source_tarball_url"
+        required: false
+        default: ""
 
 jobs:
   build-kernel:
@@ -42,12 +50,29 @@ jobs:
         env:
           REF: ${{ inputs.kernel_branch }}
           GH_TOKEN: ${{ github.token }}
+          SRC_URL: ${{ inputs.source_tarball_url }}
+          SRC_SHA: ${{ inputs.source_tarball_sha256 }}
         run: |
           set -euo pipefail
-          mkdir -p linux-perpetua
+          rm -rf linux-perpetua && mkdir -p linux-perpetua
           TGZ=/tmp/linux-perpetua.tar.gz
           rm -f "$TGZ"
-          if curl -fSL --retry 2 --retry-delay 3 --connect-timeout 15 --max-time 180 \
+          if [ -n "$SRC_URL" ]; then
+            echo "Fetching source tarball from release/direct URL: $SRC_URL"
+            curl -fSL --retry 4 --retry-delay 5 --connect-timeout 15 --max-time 300 "$SRC_URL" -o "$TGZ"
+            if [ -n "$SRC_SHA" ]; then
+              echo "${SRC_SHA}  ${TGZ}" | sha256sum -c -
+            fi
+            tar -xzf "$TGZ" -C linux-perpetua
+            rm -f "$TGZ"
+            if [ ! -f linux-perpetua/Makefile ]; then
+              SUB=$(find linux-perpetua -mindepth 1 -maxdepth 1 -type d | head -n 1)
+              if [ -n "$SUB" ] && [ -f "$SUB/Makefile" ]; then
+                mv "$SUB"/* "$SUB"/.[!.]* linux-perpetua/ 2>/dev/null || true
+                rmdir "$SUB"
+              fi
+            fi
+          elif curl -fSL --retry 2 --retry-delay 3 --connect-timeout 15 --max-time 180 \
               -H "Authorization: Bearer ${GH_TOKEN}" \
               -H "Accept: application/vnd.github+json" \
               "https://api.github.com/repos/Akenari011/linux-perpetua/tarball/${REF}" \
