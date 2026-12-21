@@ -15,6 +15,9 @@ if [ -z "$NEWEST" ]; then
   exit 1
 fi
 ls -l "$NEWEST"
+SZ=$(wc -c < "$NEWEST" | tr -d ' ')
+echo "NEWEST_SIZE $SZ"
+[ "$SZ" != "0" ] || echo "SCREENSHOT_EMPTY $NEWEST"
 cp "$NEWEST" "$OUT"
 ls -l "$OUT"
 echo "PULL_SCREENSHOT_OK $OUT"
