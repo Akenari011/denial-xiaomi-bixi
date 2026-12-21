@@ -46,6 +46,16 @@ echo "=== screenshots ===" >> "$OUT"
 ls -lt "$ROOT/home/a/Pictures/Screenshots"/Screenshot-*.png >> "$OUT" 2>&1 | head -n 10 || true
 echo "=== outputs.conf ===" >> "$OUT"
 cat "$ROOT/home/a/.local/state/denial/outputs.conf" >> "$OUT" 2>/dev/null || true
+echo "=== services inventory ===" >> "$OUT"
+for f in /usr/bin/dmail /usr/lib/dmail/modem-setup /etc/dmail/device.toml /usr/bin/fprintd /usr/bin/gf3626-qtee-worker /usr/bin/gf3626-worker /usr/lib/fingerprint-phonewave /usr/local/bin/bixi-sensor-check.sh /etc/systemd/system/bixi-sensor-check.service /etc/systemd/system/dmail.service /etc/systemd/system/fprintd.service /etc/systemd/system/gf3626-qtee-resident.service /etc/systemd/system/steinerd.service; do
+  ls -l "$ROOT$f" >> "$OUT" 2>&1 || echo "MISSING $f" >> "$OUT"
+done
+echo "--- modem-setup ipa wait ---" >> "$OUT"
+grep -n 'ipa_expected\|IPA is not up' "$ROOT/usr/lib/dmail/modem-setup" >> "$OUT" 2>&1 || true
+echo "--- rootfs modules releases ---" >> "$OUT"
+ls "$ROOT/usr/lib/modules" >> "$OUT" 2>&1 || true
+echo "--- rootfs packages (phone/sensor/fp) ---" >> "$OUT"
+timeout 20 chroot "$ROOT" /usr/bin/pacman -Q 2>/dev/null | grep -iE 'dmail|fingerprint|fprint|phonewave|sensor|steinerd|hexagon|qcomtee|modem' >> "$OUT" || echo 'PACMAN_QUERY_FAILED' >> "$OUT"
 
 echo "=== boots ===" >> "$OUT"
 if [ -x "$ROOT/usr/bin/journalctl" ]; then
