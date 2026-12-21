@@ -1,6 +1,7 @@
 #!/system/bin/sh
 set -eu
 
+echo "REPAIR_SCRIPT_R204"
 [ "$(id -u)" = "0" ] || { echo "NOT_ROOT"; exit 1; }
 ROOT=/data/local/tmp/d
 W=/data/local/tmp/bixi-apps
