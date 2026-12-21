@@ -36,6 +36,10 @@ echo "--- probe service unit ---" >> "$OUT"
 cat "$ROOT/etc/systemd/system/bixi-sensor-probe.service" >> "$OUT" 2>&1 || true
 echo "=== sensor probe (from /var/log/bixi-sensor-probe.txt) ===" >> "$OUT"
 cat "$ROOT/var/log/bixi-sensor-probe.txt" >> "$OUT" 2>/dev/null || echo "NO_SENSOR_PROBE_FILE" >> "$OUT"
+echo "=== input log ===" >> "$OUT"
+tail -n 400 "$ROOT/var/log/bixi-input.log" >> "$OUT" 2>&1 || echo NO_INPUT_LOG >> "$OUT"
+echo "=== logind.conf ===" >> "$OUT"
+grep -vE "^#|^$" "$ROOT/etc/systemd/logind.conf" >> "$OUT" 2>&1 || true
 echo "=== outputs.conf ===" >> "$OUT"
 cat "$ROOT/home/a/.local/state/denial/outputs.conf" >> "$OUT" 2>/dev/null || true
 
