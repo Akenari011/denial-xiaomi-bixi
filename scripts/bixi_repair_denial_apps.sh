@@ -3,23 +3,34 @@ set -eu
 
 [ "$(id -u)" = "0" ] || { echo "NOT_ROOT"; exit 1; }
 ROOT=/data/local/tmp/d
+W=/data/local/tmp/bixi-apps
+BASE=https://github.com/Akenari011/denial-xiaomi-bixi/releases/download/bixi-denial-apps-r204
+PKGS="denial-app-calls-2026.12.20.r204-1-aarch64.pkg.tar.zst denial-app-camera-2026.12.20.r204-1-aarch64.pkg.tar.zst denial-app-messages-2026.12.20.r204-1-aarch64.pkg.tar.zst denial-app-sensors-2026.12.20.r204-1-aarch64.pkg.tar.zst"
 trap 'umount "$ROOT" 2>/dev/null || true' EXIT
 umount "$ROOT" 2>/dev/null || true
 mkdir -p "$ROOT"
 mount -t ext4 -o rw /dev/block/by-name/denial "$ROOT" || { echo "MOUNT_FAILED"; exit 1; }
-if [ ! -x "$ROOT/usr/bin/pacman" ]; then echo "NO_PACMAN"; exit 1; fi
+rm -rf "$W"; mkdir -p "$W"
+for P in $PKGS; do
+  curl -fL "$BASE/$P" -o "$W/$P"
+  echo "$P $(wc -c < "$W/$P") bytes"
+done
+rm -rf "$ROOT/tmp/bixi-apps"
+mkdir -p "$ROOT/tmp/bixi-apps"
+cp "$W"/*.pkg.tar.zst "$ROOT/tmp/bixi-apps/"
+[ -x "$ROOT/usr/bin/tar" ] || { echo "NO_ROOTFS_TAR"; exit 1; }
 chroot "$ROOT" /bin/sh -c '
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 set -eu
-pkgs=$(pacman -Qq 2>/dev/null | grep "^denial-app-" || true)
-if [ -z "$pkgs" ]; then echo NO_DENIAL_APP_PACKAGES; exit 0; fi
-echo "installed denial app packages:"
-echo "$pkgs"
-echo "reinstalling from the configured Denial repository..."
-pacman -S --noconfirm --needed --ignore denial --ignore denial-flutter-engine --ignore denial-session $pkgs
+for f in /tmp/bixi-apps/*.pkg.tar.zst; do
+  tar --zstd --no-same-owner -xf "$f" -C /
+done
+chown -R root:root /usr/lib/denial-apps
+rm -rf /tmp/bixi-apps
 echo "denial-apps after repair:"
-ls -l /usr/lib/denial-apps || true
+ls -l /usr/lib/denial-apps
 '
 sync
 umount "$ROOT"
+rm -rf "$W"
 echo "REPAIR_DENIAL_APPS_OK"
