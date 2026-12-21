@@ -38,13 +38,15 @@ jobs:
             bc bison build-essential ccache cpio dwarves flex git kmod libdw-dev libelf-dev libssl-dev \
             lld llvm clang python3 python3-pip rsync xz-utils zstd device-tree-compiler
 
-      - name: Checkout Akenari011/linux-perpetua
-        uses: actions/checkout@v4
-        with:
-          repository: Akenari011/linux-perpetua
-          ref: ${{ inputs.kernel_branch }}
-          fetch-depth: 1
-          path: linux-perpetua
+      - name: Download Akenari011/linux-perpetua source tarball
+        env:
+          REF: ${{ inputs.kernel_branch }}
+        run: |
+          set -euo pipefail
+          mkdir -p linux-perpetua
+          curl -fSL --retry 3 --connect-timeout 15 --max-time 300 \
+            "https://codeload.github.com/Akenari011/linux-perpetua/tar.gz/refs/heads/${REF}" \
+            | tar -xz -C linux-perpetua --strip-components=1
 
       - name: Check if devices/bixi exists
         id: chk
