@@ -17,6 +17,7 @@ MAP='gen80000_sqe.fw|qcom/gen80000_sqe.fw
 gen80000_gmu.bin|qcom/gen80000_gmu.bin
 gen80000_aqe.fw|qcom/gen80000_aqe.fw
 vpu35_4v.mbn|qcom/sm8750/xiaomi/bixi/vpu35_4v.mbn
+gen80000_zap.mbn|qcom/sm8750/xiaomi/bixi/gen80000_zap.mbn
 gngbtfw20.mbn|qca/gngbtfw20.mbn
 gngbtnv20.bin|qca/gngbtnv20.bin
 amss.bin|ath12k/WCN7860/hw2.0/amss.bin'
