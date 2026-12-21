@@ -44,7 +44,7 @@ tar --zstd -xf /tmp/denial075/engine.pkg.tar.zst -C /tmp/denial075/stage
 test -f /tmp/denial075/stage/usr/bin/deniald
 test -f /tmp/denial075/stage/usr/lib/denial/flutter/lib/libapp.so
 test -f /tmp/denial075/stage/usr/lib/denial/flutter/lib/libflutter_engine.so
-rm -rf /usr/lib/denial /usr/lib/denial-apps /usr/share/denial
+rm -rf /usr/lib/denial /usr/share/denial
 rm -f /usr/bin/deniald /usr/bin/denial-session /usr/bin/denialctl /usr/bin/denial-portal /usr/bin/denial-settings /usr/bin/denial-polkit-agent
 cp -a /tmp/denial075/stage/usr/. /usr/
 chown -R root:root /usr
