@@ -6,32 +6,45 @@ set -eu
 ROOT=/data/local/tmp/d
 OUT=/sdcard/Download/bixi_lid_diag.txt
 
-trap 'umount "$ROOT" 2>/dev/null || true' EXIT
+trap 'umount "$ROOT/sys" 2>/dev/null || true; umount "$ROOT/proc" 2>/dev/null || true; umount "$ROOT/dev" 2>/dev/null || true; umount "$ROOT" 2>/dev/null || true' EXIT
+umount "$ROOT/sys" 2>/dev/null || true
+umount "$ROOT/proc" 2>/dev/null || true
+umount "$ROOT/dev" 2>/dev/null || true
 umount "$ROOT" 2>/dev/null || true
 mkdir -p "$ROOT"
 mount -t ext4 -o ro /dev/block/by-name/denial "$ROOT" || { echo "MOUNT_FAILED"; exit 1; }
+mkdir -p "$ROOT/dev" "$ROOT/proc" "$ROOT/sys"
+mount --bind /dev "$ROOT/dev" 2>/dev/null || true
+mount --bind /proc "$ROOT/proc" 2>/dev/null || true
+mount --bind /sys "$ROOT/sys" 2>/dev/null || true
 
 : > "$OUT"
-echo "=== binaries/services ===" >> "$OUT"
-for F in /usr/bin/steinerd /usr/bin/steinerd.bak-pre-lid /usr/bin/steinerctl /usr/bin/hexagonrpcd /usr/lib/systemd/system/steinerd.service /etc/modules-load.d/uinput.conf /usr/lib/elogind/system-sleep/denial-suspend-mode /usr/lib/systemd/system-sleep/denial-suspend-mode; do
-  if [ -e "$ROOT$F" ]; then ls -ld "$ROOT$F" >> "$OUT" 2>&1; else echo "MISSING $F" >> "$OUT"; fi
-done
-echo "=== steinerd hash ===" >> "$OUT"
-sha256sum "$ROOT/usr/bin/steinerd" >> "$OUT" 2>&1 || true
-echo "=== uinput module ===" >> "$OUT"
-ls "$ROOT"/usr/lib/modules/*/kernel/drivers/input/misc/uinput.ko* >> "$OUT" 2>&1 || echo "NO_UINPUT_MODULE" >> "$OUT"
-
+echo "=== hashes ===" >> "$OUT"
+sha256sum "$ROOT/usr/bin/deniald" "$ROOT/usr/bin/deniald.bak-pre-075" "$ROOT/usr/bin/steinerd" "$ROOT/usr/bin/steinerd.bak-pre-lid" "$ROOT/usr/lib/systemd/system/steinerd.service" "$ROOT/usr/lib/systemd/system/steinerd.service.bak-pre-lid" >> "$OUT" 2>&1 || true
+echo "=== steinerd.service ===" >> "$OUT"
+cat "$ROOT/usr/lib/systemd/system/steinerd.service" >> "$OUT" 2>/dev/null || true
+echo "=== uinput module / modules-load ===" >> "$OUT"
+ls "$ROOT"/usr/lib/modules/*/kernel/drivers/input/misc/uinput.ko* >> "$OUT" 2>&1 || echo "NO_UINPUT_MODULE_IN_ROOTFS" >> "$OUT"
+cat "$ROOT/etc/modules-load.d/uinput.conf" >> "$OUT" 2>/dev/null || echo "NO_UINPUT_CONF" >> "$OUT"
 echo "=== outputs.conf ===" >> "$OUT"
 cat "$ROOT/home/a/.local/state/denial/outputs.conf" >> "$OUT" 2>/dev/null || true
-echo "=== settings display ===" >> "$OUT"
-grep -n -A 30 '"display"' "$ROOT/home/a/.config/denial/settings.json" >> "$OUT" 2>/dev/null || true
 
-echo "=== journal grep ===" >> "$OUT"
-for J in $(ls -t "$ROOT"/var/log/journal/*/*.journal* 2>/dev/null | head -n 8); do
-  echo "----- $J -----" >> "$OUT"
-  strings "$J" | grep -iE 'steiner|hexagon|adsprpc|libssc|hinge|lid|flip|SW_LID|uinput|panel-xiaomi|msm_dsi|dsi_|dpu_|drm|deniald|DSI-1|DSI-2|LidClosed|wake|DPMS|lock_frame|flutter|suspend|resume|watchdog|panic|Oops|BUG' | tail -n 1000 >> "$OUT" || true
-done
+echo "=== boots ===" >> "$OUT"
+if [ -x "$ROOT/usr/bin/journalctl" ]; then
+  timeout 15 chroot "$ROOT" /usr/bin/journalctl -D /var/log/journal --list-boots --no-pager >> "$OUT" 2>&1 || echo "JOURNALCTL_LIST_FAILED" >> "$OUT"
+  echo "=== journal (latest boots, timestamps) ===" >> "$OUT"
+  timeout 60 chroot "$ROOT" /usr/bin/journalctl -D /var/log/journal -o short-precise --no-pager 2>&1 | grep -iE 'Linux version|steinerd|lid |uinput|hinge|flip|panel-xiaomi|msm_dsi|dsi_|dpu_|drm|deniald|DSI-1|DSI-2|LidClosed|wake|DPMS|lock_frame|flutter|suspend|resume|watchdog|panic|Oops|BUG|boot stream' | tail -n 6000 >> "$OUT" || true
+else
+  echo "NO_JOURNALCTL; falling back to strings" >> "$OUT"
+  for J in $(ls -t "$ROOT"/var/log/journal/*/*.journal* 2>/dev/null | head -n 8); do
+    echo "----- $J -----" >> "$OUT"
+    strings "$J" | grep -iE 'steiner|lid|uinput|hinge|flip|panel-xiaomi|msm_dsi|dsi_|dpu_|deniald|wake|DPMS|lock_frame|flutter|suspend|resume|watchdog|boot stream' | tail -n 1000 >> "$OUT" || true
+  done
+fi
 
+umount "$ROOT/sys" 2>/dev/null || true
+umount "$ROOT/proc" 2>/dev/null || true
+umount "$ROOT/dev" 2>/dev/null || true
 umount "$ROOT"
 ls -lh "$OUT"
 echo "LID_DIAG_OK"
