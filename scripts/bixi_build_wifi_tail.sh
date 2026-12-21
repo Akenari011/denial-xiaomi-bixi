@@ -10,13 +10,14 @@ W=/data/local/tmp/bixi-tailbuild
 TREE_SHA=b73a7591784dcf6d6670132b134bcbb4583e7cb189b89e763e9f085ba0ebbfc0
 IMG_SHA=c3562892b7172a1b6e443e9fa76cf7da85a1f8232bca585749e537589960fc02
 PATCH_SHA=872dc56cdfcc6a066648e88d90092390814d8b158f7b97dfe2d1293427777817
+MKFS_SHA=10a99d9a9938a51acceb894ab458d67f13593b9c1cd8f4c7e8cda4acf640ad8c
 TREE_BASE=https://github.com/Akenari011/denial-xiaomi-bixi/releases/download/bixi-tail-base
 FIX46_BASE=https://github.com/Akenari011/denial-xiaomi-bixi/releases/download/bixi-fix-46
 
 trap 'umount "$ROOT" 2>/dev/null || true' EXIT
 umount "$ROOT" 2>/dev/null || true
 mkdir -p "$ROOT"
-mount -t ext4 -o ro /dev/block/by-name/denial "$ROOT" || { echo "MOUNT_FAILED"; exit 1; }
+mount -t ext4 -o rw /dev/block/by-name/denial "$ROOT" || { echo "MOUNT_FAILED"; exit 1; }
 rm -rf "$W"; mkdir -p "$W/tree"
 
 curl -fL "$TREE_BASE/bixi-tail-old-tree.tar.gz" -o "$W/tree.tar.gz"
@@ -37,7 +38,17 @@ echo 'tail firmware files:'
 find "$D/ath12k" "$D/qca" "$D/qcom" -type f | wc -l
 
 echo 'building LZMA erofs tail...'
-/system/bin/mkfs.erofs -zlzma "$W/tail.erofs" "$T"
+curl -fL "$TREE_BASE/mkfs.erofs.aarch64" -o "$W/mkfs.erofs"
+echo "$MKFS_SHA  $W/mkfs.erofs" | sha256sum -c -
+chmod 755 "$W/mkfs.erofs"
+TB="$ROOT/tmp/bixi-tailbuild"
+rm -rf "$TB"; mkdir -p "$TB"
+cp -a "$W/tree" "$TB/tree"
+cp "$W/mkfs.erofs" "$TB/mkfs.erofs"
+chmod 755 "$TB/mkfs.erofs"
+chroot "$ROOT" /bin/sh -c 'export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; /tmp/bixi-tailbuild/mkfs.erofs -zlzma /tmp/bixi-tailbuild/tail.erofs /tmp/bixi-tailbuild/tree'
+cp "$TB/tail.erofs" "$W/tail.erofs"
+rm -rf "$TB"
 TSZ=$(wc -c < "$W/tail.erofs")
 echo "tail size=$TSZ"
 [ "$TSZ" -gt 1000000 ] && [ "$TSZ" -lt 50000000 ] || { echo "BAD_TAIL_SIZE $TSZ"; exit 1; }
