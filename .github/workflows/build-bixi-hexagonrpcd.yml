@@ -1,0 +1,69 @@
+name: Build bixi hexagonrpcd (phonewave)
+
+on:
+  workflow_dispatch:
+    inputs:
+      phonewave_branch:
+        description: "Branch in Akenari011/phonewave for patches/scripts"
+        required: true
+        default: "bixi"
+
+permissions:
+  contents: read
+
+jobs:
+  build-hexagonrpcd:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - name: Checkout Akenari011/phonewave
+        uses: actions/checkout@v4
+        with:
+          repository: Akenari011/phonewave
+          ref: ${{ inputs.phonewave_branch }}
+          fetch-depth: 1
+          path: phonewave
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y meson ninja-build pkg-config libjson-c-dev patch
+
+      - name: Fetch and patch hexagonrpc
+        run: |
+          set -euo pipefail
+          curl -fsSL https://github.com/linux-msm/hexagonrpc/archive/da7a3742ab8d5273a281b70ee11f16fb2cb6a690.tar.gz -o hexagonrpc.tar.gz
+          echo "651ab53dcf92a2766ba6ec42cac2ccdbd67382da5211b14c5fa33b618153c435  hexagonrpc.tar.gz" | sha256sum -c -
+          tar -xzf hexagonrpc.tar.gz
+          for p in phonewave/services/sensors/hexagonrpcd/*.patch; do
+            patch -d hexagonrpc-da7a3742ab8d5273a281b70ee11f16fb2cb6a690 -Np1 -s < "$p"
+          done
+
+      - name: Build hexagonrpcd
+        run: |
+          set -euo pipefail
+          meson setup build hexagonrpc-da7a3742ab8d5273a281b70ee11f16fb2cb6a690 \
+            --prefix=/usr --libexecdir=lib --buildtype=release
+          meson compile -C build hexagonrpcd sscregistrygen
+          file build/hexagonrpcd/hexagonrpcd
+          strings build/hexagonrpcd/hexagonrpcd | grep -F '/odm/sensors/config' || true
+          sha256sum build/hexagonrpcd/hexagonrpcd build/libhexagonrpc/libhexagonrpc.so.0.5
+
+      - name: Assemble artifact
+        run: |
+          set -euo pipefail
+          rm -rf out
+          mkdir -p out
+          cp build/hexagonrpcd/hexagonrpcd out/hexagonrpcd
+          cp build/libhexagonrpc/libhexagonrpc.so.0.5 out/libhexagonrpc.so.0.5
+          cp phonewave/services/sensors/hexagonrpcd/stock-sensors out/stock-sensors
+          chmod 755 out/hexagonrpcd out/libhexagonrpc.so.0.5 out/stock-sensors
+          tar -czf hexagonrpcd-bixi.tar.gz -C out .
+          tar -tzf hexagonrpcd-bixi.tar.gz
+
+      - name: Upload hexagonrpcd artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bixi-hexagonrpcd
+          path: hexagonrpcd-bixi.tar.gz
+          if-no-files-found: error
