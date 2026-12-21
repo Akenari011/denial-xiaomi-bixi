@@ -21,9 +21,15 @@ mount --bind /sys "$ROOT/sys" 2>/dev/null || true
 : > "$OUT"
 echo "=== boots (tail) ===" >> "$OUT"
 if [ -x "$ROOT/usr/bin/journalctl" ]; then
-  timeout 15 chroot "$ROOT" /usr/bin/journalctl -D /var/log/journal --list-boots --no-pager 2>&1 | tail -n 30 >> "$OUT" || true
-  echo "=== full kernel journal (last 9000 lines) ===" >> "$OUT"
-  timeout 120 chroot "$ROOT" /usr/bin/journalctl -D /var/log/journal -k -o short-precise --no-pager 2>&1 | tail -n 9000 >> "$OUT" || true
+  timeout 15 chroot "$ROOT" /usr/bin/journalctl -D /var/log/journal --list-boots --no-pager 2>&1 | tail -n 15 >> "$OUT" || true
+  for B in '' -1 -2 -3 -4; do
+    echo "=== kernel journal boot ${B:-current} ===" >> "$OUT"
+    if [ -z "$B" ]; then
+      timeout 60 chroot "$ROOT" /usr/bin/journalctl -D /var/log/journal -k -o short-precise --no-pager >> "$OUT" 2>&1 || true
+    else
+      timeout 60 chroot "$ROOT" /usr/bin/journalctl -D /var/log/journal -k -b "$B" -o short-precise --no-pager >> "$OUT" 2>&1 || true
+    fi
+  done
 else
   echo "NO_JOURNALCTL" >> "$OUT"
 fi
@@ -32,7 +38,7 @@ echo "=== pstore files ===" >> "$OUT"
 for F in $(ls -t "$ROOT"/var/lib/systemd/pstore/* 2>/dev/null | head -n 5); do
   echo "--- $F ---" >> "$OUT"
   ls -l "$F" >> "$OUT" 2>&1 || true
-  strings "$F" 2>/dev/null | tail -n 1500 >> "$OUT" || true
+  strings "$F" 2>/dev/null | tail -n 800 >> "$OUT" || true
 done
 
 umount "$ROOT/sys" 2>/dev/null || true
