@@ -37,7 +37,7 @@ echo 'tail firmware files:'
 find "$D/ath12k" "$D/qca" "$D/qcom" -type f | wc -l
 
 echo 'building phonewave-style LZ4HC erofs tail...'
-/system/bin/mkfs.erofs --quiet -b4096 -zlz4hc --all-root -T0 "$W/tail.erofs" "$T"
+/system/bin/mkfs.erofs --quiet -b4096 -zlz4hc --all-root -T0 "$W/tail.erofs" "$W/tree"
 TSZ=$(wc -c < "$W/tail.erofs")
 echo "tail size=$TSZ"
 [ "$TSZ" -gt 1000000 ] && [ "$TSZ" -lt 50000000 ] || { echo "BAD_TAIL_SIZE $TSZ"; exit 1; }
