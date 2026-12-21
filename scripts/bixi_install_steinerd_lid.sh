@@ -8,7 +8,7 @@ SLOT=$(getprop ro.boot.slot_suffix 2>/dev/null || true)
 ROOT=/data/local/tmp/d
 W=/data/local/tmp/steinerd-lid
 BIN_SHA=a944dc8fdfbcbe724721de9faba13f9a08367e5d583bc62afbab830544dea5c7
-SVC_SHA=c346793ad5cd02c5a95b2990ea65f1a92881a004abe9286cfde51cd0f3939c68
+SVC_SHA=af233addc7ea44790916e7523e380766b9c1b4a43ff0b7d9c5a9f6bbb771a6df
 BASE=https://github.com/Akenari011/denial-xiaomi-bixi/releases/download/bixi-steinerd-lid-78d3509
 
 trap 'umount "$ROOT" 2>/dev/null || true' EXIT

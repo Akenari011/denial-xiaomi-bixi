@@ -9,10 +9,10 @@ ROOT=/data/local/tmp/d
 W=/data/local/tmp/bixi075fix
 DENIALD_SHA=4b12bfa6aeaa020d8982519f612550cd5b4718dbff8d4aa46cd2b577d11732f2
 STEINERD_SHA=a944dc8fdfbcbe724721de9faba13f9a08367e5d583bc62afbab830544dea5c7
-SERVICE_SHA=c346793ad5cd02c5a95b2990ea65f1a92881a004abe9286cfde51cd0f3939c68
+SERVICE_SHA=af233addc7ea44790916e7523e380766b9c1b4a43ff0b7d9c5a9f6bbb771a6df
 DENIALD_URL=https://github.com/Akenari011/denial-xiaomi-bixi/releases/download/bixi-deniald-075-e27556a/deniald
 STEINERD_URL=https://github.com/Akenari011/denial-xiaomi-bixi/releases/download/bixi-steinerd-lid-78d3509/steinerd
-SERVICE_URL=https://github.com/Akenari011/denial-xiaomi-bixi/releases/download/bixi-steinerd-lid-78d3509/steinerd.service
+SERVICE_URL=https://github.com/Akenari011/denial-xiaomi-bixi/releases/download/bixi-steinerd-svc-7b2ed87/steinerd.service
 
 trap 'umount "$ROOT" 2>/dev/null || true' EXIT
 umount "$ROOT" 2>/dev/null || true
