@@ -13,26 +13,24 @@ mount -t ext4 -o ro /dev/block/by-name/denial "$ROOT" || { echo "MOUNT_FAILED"; 
 
 : > "$OUT"
 echo "=== binaries/services ===" >> "$OUT"
-for F in /usr/bin/steinerd /usr/bin/steinerctl /usr/bin/hexagonrpcd /usr/bin/adsprpcd /usr/lib/systemd/system/steinerd.service /usr/lib/systemd/system/hexagonrpcd@.service /usr/lib/systemd/system/hexagonrpcd@adsp.service /usr/lib/systemd/system/adsprpcd.service /etc/steinerd /etc/phonewave /usr/share/steinerd; do
+for F in /usr/bin/steinerd /usr/bin/steinerd.bak-pre-lid /usr/bin/steinerctl /usr/bin/hexagonrpcd /usr/lib/systemd/system/steinerd.service /etc/modules-load.d/uinput.conf /usr/lib/elogind/system-sleep/denial-suspend-mode /usr/lib/systemd/system-sleep/denial-suspend-mode; do
   if [ -e "$ROOT$F" ]; then ls -ld "$ROOT$F" >> "$OUT" 2>&1; else echo "MISSING $F" >> "$OUT"; fi
 done
-echo "=== systemd units matching ===" >> "$OUT"
-ls "$ROOT/usr/lib/systemd/system" 2>/dev/null | grep -iE 'steiner|hexagon|adspr|sensor|lid|phonewave|denial' >> "$OUT" || true
-ls "$ROOT/etc/systemd/system" 2>/dev/null | grep -iE 'steiner|hexagon|adspr|sensor|lid|phonewave|denial' >> "$OUT" || true
-ls "$ROOT/usr/lib/systemd/system/multi-user.target.wants" 2>/dev/null | grep -iE 'steiner|hexagon|adspr|sensor|lid|phonewave' >> "$OUT" || true
-
-echo "=== journal grep ===" >> "$OUT"
-for J in $(ls -t "$ROOT"/var/log/journal/*/*.journal* 2>/dev/null | head -n 8); do
-  echo "----- $J -----" >> "$OUT"
-  strings "$J" | grep -iE 'steiner|hexagon|adsprpc|libssc|sensor|hinge|flip|LidClosed|SW_LID|lid_switch|output_policy|covered|DSI-2|DSI-1|deniald|the lid' | tail -n 500 >> "$OUT" || true
-done
+echo "=== steinerd hash ===" >> "$OUT"
+sha256sum "$ROOT/usr/bin/steinerd" >> "$OUT" 2>&1 || true
+echo "=== uinput module ===" >> "$OUT"
+ls "$ROOT"/usr/lib/modules/*/kernel/drivers/input/misc/uinput.ko* >> "$OUT" 2>&1 || echo "NO_UINPUT_MODULE" >> "$OUT"
 
 echo "=== outputs.conf ===" >> "$OUT"
 cat "$ROOT/home/a/.local/state/denial/outputs.conf" >> "$OUT" 2>/dev/null || true
 echo "=== settings display ===" >> "$OUT"
 grep -n -A 30 '"display"' "$ROOT/home/a/.config/denial/settings.json" >> "$OUT" 2>/dev/null || true
-echo "=== denial version ===" >> "$OUT"
-cat "$ROOT/usr/share/denial/version" >> "$OUT" 2>/dev/null || true
+
+echo "=== journal grep ===" >> "$OUT"
+for J in $(ls -t "$ROOT"/var/log/journal/*/*.journal* 2>/dev/null | head -n 8); do
+  echo "----- $J -----" >> "$OUT"
+  strings "$J" | grep -iE 'steiner|hexagon|adsprpc|libssc|hinge|lid|flip|SW_LID|uinput|panel-xiaomi|msm_dsi|dsi_|dpu_|drm|deniald|DSI-1|DSI-2|LidClosed|wake|DPMS|lock_frame|flutter|suspend|resume|watchdog|panic|Oops|BUG' | tail -n 1000 >> "$OUT" || true
+done
 
 umount "$ROOT"
 ls -lh "$OUT"
