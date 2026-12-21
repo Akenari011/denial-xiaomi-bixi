@@ -20,7 +20,7 @@ mount --bind /sys "$ROOT/sys" 2>/dev/null || true
 
 : > "$OUT"
 echo "=== hashes ===" >> "$OUT"
-sha256sum "$ROOT/usr/bin/deniald" "$ROOT/usr/bin/deniald.bak-pre-075" "$ROOT/usr/bin/steinerd" "$ROOT/usr/bin/steinerd.bak-pre-lid" "$ROOT/usr/lib/systemd/system/steinerd.service" "$ROOT/usr/lib/systemd/system/steinerd.service.bak-pre-lid" >> "$OUT" 2>&1 || true
+sha256sum "$ROOT/usr/bin/deniald" "$ROOT/usr/bin/steinerd" "$ROOT/usr/lib/systemd/system/steinerd.service" "$ROOT/usr/bin/hexagonrpcd" "$ROOT/usr/lib/libhexagonrpc.so.0.5" "$ROOT/usr/lib/hexagonrpcd/stock-sensors" "$ROOT/usr/bin/hexagonrpcd.bak-pre-odm" "$ROOT/usr/lib/libhexagonrpc.so.0.5.bak-pre-odm" "$ROOT/usr/lib/hexagonrpcd/stock-sensors.bak-pre-odm" >> "$OUT" 2>&1 || true
 echo "=== steinerd.service ===" >> "$OUT"
 cat "$ROOT/usr/lib/systemd/system/steinerd.service" >> "$OUT" 2>/dev/null || true
 echo "=== uinput module / modules-load ===" >> "$OUT"
@@ -33,7 +33,7 @@ echo "=== boots ===" >> "$OUT"
 if [ -x "$ROOT/usr/bin/journalctl" ]; then
   timeout 15 chroot "$ROOT" /usr/bin/journalctl -D /var/log/journal --list-boots --no-pager >> "$OUT" 2>&1 || echo "JOURNALCTL_LIST_FAILED" >> "$OUT"
   echo "=== journal (latest boots, timestamps) ===" >> "$OUT"
-  timeout 60 chroot "$ROOT" /usr/bin/journalctl -D /var/log/journal -o short-precise --no-pager 2>&1 | grep -iE 'Linux version|steinerd|lid |uinput|hinge|flip|panel-xiaomi|msm_dsi|dsi_|dpu_|drm|deniald|DSI-1|DSI-2|LidClosed|wake|DPMS|lock_frame|flutter|suspend|resume|watchdog|panic|Oops|BUG|boot stream' | tail -n 6000 >> "$OUT" || true
+  timeout 60 chroot "$ROOT" /usr/bin/journalctl -D /var/log/journal -o short-precise --no-pager 2>&1 | grep -iE 'Linux version|steinerd|lid |uinput|hinge|flip|panel-xiaomi|msm_dsi|dsi_|dpu_|drm|deniald|DSI-1|DSI-2|LidClosed|wake|DPMS|lock_frame|flutter|suspend|resume|watchdog|panic|Oops|BUG|boot stream|stock-sensors|hexagonrpcd|sns_oem|sns_flip|/odm/' | tail -n 6000 >> "$OUT" || true
 else
   echo "NO_JOURNALCTL; falling back to strings" >> "$OUT"
   for J in $(ls -t "$ROOT"/var/log/journal/*/*.journal* 2>/dev/null | head -n 8); do
