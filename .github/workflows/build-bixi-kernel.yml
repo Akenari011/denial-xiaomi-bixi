@@ -47,18 +47,21 @@ jobs:
           mkdir -p linux-perpetua
           TGZ=/tmp/linux-perpetua.tar.gz
           rm -f "$TGZ"
-          if ! curl -fSL --retry 4 --retry-delay 5 --connect-timeout 15 --max-time 300 \
+          if curl -fSL --retry 2 --retry-delay 3 --connect-timeout 15 --max-time 180 \
               -H "Authorization: Bearer ${GH_TOKEN}" \
               -H "Accept: application/vnd.github+json" \
               "https://api.github.com/repos/Akenari011/linux-perpetua/tarball/${REF}" \
               -o "$TGZ"; then
+            tar -xzf "$TGZ" -C linux-perpetua --strip-components=1
             rm -f "$TGZ"
-            curl -fSL --retry 5 --retry-delay 10 --connect-timeout 15 --max-time 300 \
-              "https://codeload.github.com/Akenari011/linux-perpetua/tar.gz/refs/heads/${REF}" \
-              -o "$TGZ"
+          else
+            echo "tarball API failed (likely codeload 429); falling back to shallow git clone"
+            rm -f "$TGZ"
+            rm -rf linux-perpetua
+            GIT_TERMINAL_PROMPT=0 timeout 180 git clone --depth=1 --single-branch \
+              --branch "${REF}" --filter=blob:none --no-tags \
+              "https://github.com/Akenari011/linux-perpetua.git" linux-perpetua
           fi
-          tar -xzf "$TGZ" -C linux-perpetua --strip-components=1
-          rm -f "$TGZ"
 
       - name: Check if devices/bixi exists
         id: chk
