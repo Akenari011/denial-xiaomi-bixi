@@ -56,7 +56,7 @@ while True:
             log('%s read error %s' % (name, e)); continue
         for off in range(0, len(data) - SIZE + 1, SIZE):
             sec, usec, typ, code, val = struct.unpack_from(FORMAT, data, off)
-            if typ in (1, 5) or (typ == 3 and code in (0x35, 0x36, 0x39, 0x30, 0x31)):
+            if typ in (1, 5):
                 log('%s t=%.6f type=%d code=%d value=%d' % (name, sec + usec / 1e6, typ, code, val))
 EOF
 chmod 755 "$ROOT/usr/local/bin/bixi-input-log.py"
