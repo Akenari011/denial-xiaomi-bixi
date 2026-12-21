@@ -14,10 +14,10 @@ MA=/data/local/tmp/ma
 MFA=/data/local/tmp/mfa
 W=/data/local/tmp/bixi-combined-safe
 TREE_SHA=67c0b2a45ab952832c39b5aec2972034cc06296bef64e46412c5d84201f1c8ad
-IMG_SHA=8e020518d11cc3d8c6a51bca077c44527e1b371700c480f46de044a61e77967d
+IMG_SHA=4705dab9104885d16867472cfcbb2f33051f56a32f5f5c856015f68225ef359f
 PATCH_SHA=872dc56cdfcc6a066648e88d90092390814d8b158f7b97dfe2d1293427777817
 TREE_BASE=https://github.com/Akenari011/denial-xiaomi-bixi/releases/download/bixi-tail-base
-K_BASE=https://github.com/Akenari011/denial-xiaomi-bixi/releases/download/bixi-combined-50
+K_BASE=https://github.com/Akenari011/denial-xiaomi-bixi/releases/download/bixi-combined-51
 
 cleanup() {
   umount "$ROOT" 2>/dev/null || true
@@ -123,7 +123,7 @@ echo "$PATCH_SHA  $W/patch-boot-gki" | sha256sum -c -
 chmod 755 "$W/patch-boot-gki"
 
 TS=$(date +%Y%m%d_%H%M%S)
-BK=/sdcard/Download/bixi_boot_a_before_combined_${TS}.img
+BK=/sdcard/Download/bixi_boot_a_before_combined51_${TS}.img
 dd if=/dev/block/by-name/boot_a of="$BK" bs=1048576 count=96 2>/dev/null
 sync
 [ "$(wc -c < "$BK")" = "100663296" ] || { echo "BACKUP_FAILED"; exit 1; }
