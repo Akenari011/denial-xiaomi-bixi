@@ -10,42 +10,52 @@ mount -t ext4 -o rw /dev/block/by-name/denial "$ROOT" || { echo "MOUNT_FAILED"; 
 mkdir -p "$ROOT/usr/local/bin"
 cat > "$ROOT/usr/local/bin/bixi-input-log.py" <<'EOF'
 #!/usr/bin/env python3
-import os, select, struct, time
-DEVICES = [
-    ('/dev/input/event0', 'pwrkey'),
-    ('/dev/input/event2', 'gpio-keys'),
-    ('/dev/input/event4', 'touch_inner'),
-    ('/dev/input/event5', 'gesture_inner'),
-    ('/dev/input/event6', 'touch_outer'),
-    ('/dev/input/event7', 'gesture_outer'),
-    ('/dev/input/event8', 'hinge_lid'),
-]
+import glob, os, select, struct, time
 OUT = '/var/log/bixi-input.log'
 FORMAT = 'llHHi'
 SIZE = struct.calcsize(FORMAT)
 def log(text):
     with open(OUT, 'a', buffering=1) as f:
         f.write(text + '\n')
+def device_name(path):
+    node = os.path.basename(path)
+    try:
+        with open('/sys/class/input/%s/device/name' % node) as f:
+            return f.read().strip().replace(' ', '_')
+    except OSError:
+        pass
+    try:
+        with open('/sys/class/input/%s/name' % node) as f:
+            return f.read().strip().replace(' ', '_')
+    except OSError:
+        return 'unknown'
 fds = {}
-def open_all():
-    for path, name in DEVICES:
+def scan():
+    for path in sorted(glob.glob('/dev/input/event*')):
         if path in fds: continue
         try:
-            fds[path] = (os.open(path, os.O_RDONLY | os.O_NONBLOCK), name)
+            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+            name = device_name(path)
+            fds[path] = (fd, name)
             log('opened %s %s' % (path, name))
         except OSError as e:
-            log('open failed %s %s: %s' % (path, name, e))
-open_all()
+            log('open failed %s: %s' % (path, e))
+try:
+    with open('/proc/bus/input/devices') as f:
+        for line in f:
+            if line.startswith(('N: ', 'H: ', 'P: ')):
+                log('device ' + line.strip())
+except OSError:
+    pass
 log('started pid=%d' % os.getpid())
+scan()
 while True:
     if not fds:
-        open_all(); time.sleep(2); continue
+        scan(); time.sleep(2); continue
     try:
         ready, _, _ = select.select([p[0] for p in fds.values()], [], [], 2.0)
     except OSError:
         ready = []
-    if not ready:
-        open_all(); continue
     for fd in ready:
         path = next((p for p, (f, n) in fds.items() if f == fd), None)
         if path is None: continue
@@ -57,7 +67,8 @@ while True:
         for off in range(0, len(data) - SIZE + 1, SIZE):
             sec, usec, typ, code, val = struct.unpack_from(FORMAT, data, off)
             if typ in (1, 5):
-                log('%s t=%.6f type=%d code=%d value=%d' % (name, sec + usec / 1e6, typ, code, val))
+                log('%s %s t=%.6f type=%d code=%d value=%d' % (path, name, sec + usec / 1e6, typ, code, val))
+    scan()
 EOF
 chmod 755 "$ROOT/usr/local/bin/bixi-input-log.py"
 cat > "$ROOT/etc/systemd/system/bixi-input-log.service" <<'EOF'
