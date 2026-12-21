@@ -53,6 +53,9 @@ echo "e6f010d5832ef07fd865e515d1784ac780871d41819e2636681bf620839e1fbc  $ROOT/us
 echo "41a56e2d662d240fe0ca28a57ff0e1c6ab13296d700a37f16f555d274e5e5b96  $ROOT/usr/lib/denial/flutter/lib/libflutter_engine.so" | sha256sum -c -
 
 ls -l "$ROOT/usr/bin/deniald" "$ROOT/usr/bin/denial-settings" "$ROOT/usr/bin/denial-polkit-agent" 2>&1 || true
+for F in "$ROOT/home/a/.local/state/denial/outputs.conf" "$ROOT/etc/denial/outputs.conf"; do
+  if [ -f "$F.bak-0614" ]; then cp -a "$F.bak-0614" "$F"; fi
+done
 sync
 umount "$ROOT"
 rm -rf "$W"
