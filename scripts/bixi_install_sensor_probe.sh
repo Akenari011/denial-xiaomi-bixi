@@ -33,9 +33,8 @@ chmod 755 "$ROOT/usr/local/bin/bixi-sensor-probe.sh"
 cat > "$ROOT/etc/systemd/system/bixi-sensor-probe.service" <<'EOF'
 [Unit]
 Description=Probe bixi ADSP sensor configuration and hinge sensor
-After=hexagonrpcd@adsp.service steinerd.service
-Requires=hexagonrpcd@adsp.service
-Wants=steinerd.service
+After=hexagonrpcd.service hexagonrpcd-stock-sensors.service steinerd.service
+Wants=hexagonrpcd.service steinerd.service
 
 [Service]
 Type=oneshot
