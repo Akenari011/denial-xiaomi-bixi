@@ -47,5 +47,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: bixi-steinerd-lid
-          path: phonewave/services/sensors/steinerd/target/release/steinerd
+          path: |
+            phonewave/services/sensors/steinerd/target/release/steinerd
+            phonewave/services/sensors/steinerd/target/release/steinerctl
           if-no-files-found: error

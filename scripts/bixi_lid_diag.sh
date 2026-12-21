@@ -36,6 +36,8 @@ echo "--- probe service unit ---" >> "$OUT"
 cat "$ROOT/etc/systemd/system/bixi-sensor-probe.service" >> "$OUT" 2>&1 || true
 echo "=== sensor probe (from /var/log/bixi-sensor-probe.txt) ===" >> "$OUT"
 cat "$ROOT/var/log/bixi-sensor-probe.txt" >> "$OUT" 2>/dev/null || echo "NO_SENSOR_PROBE_FILE" >> "$OUT"
+echo "=== sensor check ===" >> "$OUT"
+cat "$ROOT/var/log/bixi-sensor-check.txt" >> "$OUT" 2>&1 || echo "NO_SENSOR_CHECK_FILE" >> "$OUT"
 echo "=== input log ===" >> "$OUT"
 tail -n 400 "$ROOT/var/log/bixi-input.log" >> "$OUT" 2>&1 || echo NO_INPUT_LOG >> "$OUT"
 echo "=== logind.conf ===" >> "$OUT"
@@ -54,7 +56,7 @@ if [ -x "$ROOT/usr/bin/journalctl" ]; then
     echo "--- boot $B ---" >> "$OUT"
     timeout 30 chroot "$ROOT" /usr/bin/journalctl -D /var/log/journal -b "$B" -o short-precise --no-pager 2>&1 | grep -iE 'denial-session|deniald|steinerd|hexagonrpcd|stock-sensors|systemd-logind|power key|wake|DPMS|output_policy|GBM|session exited|Started Denial|Failed to start Denial|suspend|resume|lid' | tail -n 1500 >> "$OUT" || true
   done
-  timeout 60 chroot "$ROOT" /usr/bin/journalctl -D /var/log/journal -o short-precise --no-pager 2>&1 | grep -iE 'Linux version|steinerd|lid |uinput|hinge|flip|panel-xiaomi|msm_dsi|dsi_|dpu_|drm|deniald|DSI-1|DSI-2|LidClosed|wake|DPMS|lock_frame|flutter|suspend|resume|watchdog|panic|Oops|BUG|boot stream|stock-sensors|hexagonrpcd|sns_oem|sns_flip|/odm/|bixi-sensor-probe|steinerctl|sh:.*sensor' | tail -n 6000 >> "$OUT" || true
+  timeout 60 chroot "$ROOT" /usr/bin/journalctl -D /var/log/journal -o short-precise --no-pager 2>&1 | grep -iE 'Linux version|steinerd|lid |uinput|hinge|flip|panel-xiaomi|msm_dsi|dsi_|dpu_|drm|deniald|DSI-1|DSI-2|LidClosed|wake|DPMS|lock_frame|flutter|suspend|resume|watchdog|panic|Oops|BUG|boot stream|stock-sensors|hexagonrpcd|sns_oem|sns_flip|/odm/|bixi-sensor-probe|bixi-sensor-check|steinerctl|sh:.*sensor' | tail -n 6000 >> "$OUT" || true
 else
   echo "NO_JOURNALCTL; falling back to strings" >> "$OUT"
   for J in $(ls -t "$ROOT"/var/log/journal/*/*.journal* 2>/dev/null | head -n 8); do
