@@ -1,0 +1,51 @@
+name: Build bixi steinerd (phonewave)
+
+on:
+  workflow_dispatch:
+    inputs:
+      phonewave_branch:
+        description: "Branch in Akenari011/phonewave to build"
+        required: true
+        default: "bixi"
+
+permissions:
+  contents: read
+
+jobs:
+  build-steinerd:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - name: Checkout Akenari011/phonewave
+        uses: actions/checkout@v4
+        with:
+          repository: Akenari011/phonewave
+          ref: ${{ inputs.phonewave_branch }}
+          fetch-depth: 1
+          path: phonewave
+
+      - name: Install Rust 1.88.0
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.88.0
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: phonewave/services/sensors/steinerd -> target
+
+      - name: Test and build steinerd
+        working-directory: phonewave/services/sensors/steinerd
+        run: |
+          set -euo pipefail
+          cargo test --locked
+          cargo build --release --locked
+          ls -lh target/release/steinerd
+          sha256sum target/release/steinerd
+
+      - name: Upload steinerd artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bixi-steinerd-lid
+          path: phonewave/services/sensors/steinerd/target/release/steinerd
+          if-no-files-found: error
