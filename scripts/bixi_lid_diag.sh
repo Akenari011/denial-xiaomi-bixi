@@ -40,6 +40,8 @@ echo "=== input log ===" >> "$OUT"
 tail -n 400 "$ROOT/var/log/bixi-input.log" >> "$OUT" 2>&1 || echo NO_INPUT_LOG >> "$OUT"
 echo "=== logind.conf ===" >> "$OUT"
 grep -vE "^#|^$" "$ROOT/etc/systemd/logind.conf" >> "$OUT" 2>&1 || true
+echo "=== screenshots ===" >> "$OUT"
+ls -lt "$ROOT/home/a/Pictures/Screenshots"/Screenshot-*.png >> "$OUT" 2>&1 | head -n 10 || true
 echo "=== outputs.conf ===" >> "$OUT"
 cat "$ROOT/home/a/.local/state/denial/outputs.conf" >> "$OUT" 2>/dev/null || true
 
