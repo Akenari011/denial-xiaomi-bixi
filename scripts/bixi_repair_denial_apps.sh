@@ -17,6 +17,8 @@ echo "installed denial app packages:"
 echo "$pkgs"
 echo "reinstalling from the configured Denial repository..."
 pacman -S --noconfirm --needed --ignore denial --ignore denial-flutter-engine --ignore denial-session $pkgs
+echo "denial-apps after repair:"
+ls -l /usr/lib/denial-apps || true
 '
 sync
 umount "$ROOT"
