@@ -12,7 +12,7 @@ SLOT=$(getprop ro.boot.slot_suffix 2>/dev/null || true)
 ROOT=/data/local/tmp/d
 PER=/data/local/tmp/per
 cleanup() {
-  umount "$PER" 2>/dev/null || true
+  umount /data/local/tmp/per 2>/dev/null || true
   umount "$ROOT" 2>/dev/null || true
 }
 trap cleanup EXIT
@@ -20,7 +20,15 @@ cleanup
 
 mkdir -p "$ROOT" "$PER"
 mount -t ext4 -o rw /dev/block/by-name/denial "$ROOT" || { echo "MOUNT_ROOT_FAILED"; exit 1; }
-mount -t ext4 -o ro,noload /dev/block/by-name/persist "$PER" || { echo "MOUNT_PERSIST_FAILED"; exit 1; }
+if [ -d /mnt/vendor/persist/rfs ]; then
+  PER=/mnt/vendor/persist
+  echo "USING_LIVE_PERSIST=/mnt/vendor/persist"
+elif [ -d /persist/rfs ]; then
+  PER=/persist
+  echo "USING_LIVE_PERSIST=/persist"
+else
+  mount -t ext4 -o ro,noload /dev/block/by-name/persist "$PER" || { echo "MOUNT_PERSIST_FAILED"; exit 1; }
+fi
 
 echo "=== persist rfs layout ==="
 ls -la "$PER/rfs/msm/mpss" 2>&1 || true
