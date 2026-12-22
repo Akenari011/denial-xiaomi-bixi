@@ -9,7 +9,7 @@ umount "$ROOT" 2>/dev/null || true
 mkdir -p "$ROOT"
 mount -t ext4 -o rw /dev/block/by-name/denial "$ROOT"
 URL=https://github.com/Akenari011/denial-xiaomi-bixi/releases/download/bixi-pfm-loader-v1/bixi-ssgtzd
-SHA=fb027ceda561ce962855126c01ecd5ab4d1a4d41f501c0fe17a8705cefccafd3
+SHA=5e5d2c4f42adf0810ae7174c829de1456da25ab127844ecbffb6f2695ab137b1
 curl -fSL "$URL" -o "$ROOT/usr/local/bin/ssg.tmp"
 echo "$SHA  $ROOT/usr/local/bin/ssg.tmp" | sha256sum -c -
 mv "$ROOT/usr/local/bin/ssg.tmp" "$ROOT/usr/local/bin/ssg"

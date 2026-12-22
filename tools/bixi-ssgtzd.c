@@ -135,11 +135,18 @@ static int publish_qrtr_service(uint32_t service, uint32_t version, uint32_t ins
 {
     int fd = socket(AF_QIPCRTR, SOCK_DGRAM, 0);
     if (fd < 0) return -errno;
-    struct sockaddr_qrtr local = { .sq_family = AF_QIPCRTR, .sq_node = 0, .sq_port = 0 };
+    /* Read local nid first: af_qrtr bind() rejects sq_node != ipc->us.sq_node with EINVAL */
+    struct sockaddr_qrtr local = {0};
+    socklen_t llen = sizeof(local);
+    if (getsockname(fd, (struct sockaddr *)&local, &llen) < 0) {
+        int e = -errno; close(fd); return e;
+    }
+    local.sq_family = AF_QIPCRTR;
+    local.sq_port = 0;
     if (bind(fd, (struct sockaddr *)&local, sizeof(local)) < 0) {
         int e = -errno; close(fd); return e;
     }
-    socklen_t llen = sizeof(local);
+    llen = sizeof(local);
     if (getsockname(fd, (struct sockaddr *)&local, &llen) < 0) {
         int e = -errno; close(fd); return e;
     }
@@ -370,10 +377,14 @@ int main(int argc, char **argv)
     for (int t = 0; (daemon_mode || t < 15) && !g_stop; t++) {
         struct pollfd pfds[2] = {
             { .fd = g_qrtr_fd, .events = POLLIN },
-            { .fd = g_la_fd,   .events = (g_la_fd >= 0 ? POLLIN : 0) },
+            { .fd = g_la_fd,   .events = POLLIN },
         };
-        int pr = poll(pfds, 2, 1000);
+        nfds_t nfds = (g_la_fd >= 0) ? 2 : 1;
+        int pr = poll(pfds, nfds, 1000);
         if (pr <= 0) continue;
+        if (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+            sleep(1); continue;
+        }
         for (int idx = 0; idx < 2; idx++) {
             if (!(pfds[idx].revents & POLLIN)) continue;
             uint8_t buf[2048];
