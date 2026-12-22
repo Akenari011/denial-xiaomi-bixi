@@ -97,8 +97,10 @@ PC_TMP="$ROOT/tmp/bixi-pacman.conf"
 cat > "$PC_TMP" <<'PCEOF'
 [options]
 Architecture = aarch64
-SigLevel = Required DatabaseOptional
-LocalFileSigLevel = Optional
+# Slot B Android chroot lacks a working GPGME engine; rely on HTTPS to TUNA
+# for this temporary config only (/etc/pacman.conf is untouched).
+SigLevel = Never
+LocalFileSigLevel = Never
 [core]
 Include = /etc/pacman.d/mirrorlist
 [extra]
