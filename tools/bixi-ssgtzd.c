@@ -392,6 +392,8 @@ int main(int argc, char **argv)
             socklen_t flen = sizeof(from);
             ssize_t n = recvfrom(pfds[idx].fd, buf, sizeof(buf), 0, (struct sockaddr *)&from, &flen);
             if (n <= 0) continue;
+            /* Ignore QRTR_PORT_CTRL (DEL_CLIENT etc.) noise from local clients */
+            if (from.sq_port == QRTR_PORT_CTRL) continue;
             rx_cnt++;
             char tag[64];
             snprintf(tag, sizeof(tag), "RX[%s] node=%u port=%u",
