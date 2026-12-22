@@ -29,30 +29,49 @@ if [ ! -f "${MS}.bak-nostart" ]; then
   echo "BACKUP=${MS}.bak-nostart"
 fi
 
-awk '
-  /^if [[ $(<"$mss/state") == crashed ]]; then$/ {
-    print
-    print "\ttouch /run/bixi-modem-crashed"
-    print "\techo stop > \"$mss/state\""
-    print "\techo \"modem-setup: bixi: modem crashed; refusing restart to prevent SoC reset\" >&2"
-    print "\texit 1"
-    skip=1
-    next
-  }
-  skip && /^fi$/ {
-    print
-    print "if [[ -e /run/bixi-modem-crashed ]]; then"
-    print "\techo \"modem-setup: bixi: modem crashed this boot; reboot to restore cellular\" >&2"
-    print "\texit 1"
-    print "fi"
-    skip=0
-    next
-  }
-  !skip { print }
-' "$MS" > "${MS}.tmp"
+SRC="$MS"
+[ -f "${MS}.bak-nostart" ] && SRC="${MS}.bak-nostart"
 
-grep -q "bixi-modem-crashed" "${MS}.tmp" || { rm -f "${MS}.tmp"; echo "PATCH_PATTERN_NOT_FOUND"; exit 1; }
+while IFS= read -r line; do
+  case "$line" in
+    *"== crashed"*|*"= crashed"*)
+      printf "%s\n" "$line"
+      cat <<'PATCH_EOF'
+	touch /run/bixi-modem-crashed
+	echo stop > "$mss/state"
+	echo "modem-setup: bixi: modem crashed; refusing restart to prevent SoC reset" >&2
+	exit 1
+fi
+if [[ -e /run/bixi-modem-crashed ]]; then
+	echo "modem-setup: bixi: modem crashed this boot; reboot to restore cellular" >&2
+	exit 1
+PATCH_EOF
+      skip=1
+      ;;
+    fi)
+      if [ "${skip:-0}" = "1" ]; then
+        printf "fi\n"
+        skip=0
+      else
+        printf "%s\n" "$line"
+      fi
+      ;;
+    *)
+      if [ "${skip:-0}" != "1" ]; then
+        printf "%s\n" "$line"
+      fi
+      ;;
+  esac
+done < "$SRC" > "${MS}.tmp"
+
+if ! grep -q "bixi-modem-crashed" "${MS}.tmp"; then
+  rm -f "${MS}.tmp"
+  echo "PATCH_PATTERN_NOT_FOUND — printing crashed/start lines:"
+  grep -n -C 3 -E "crashed|start >|recovery" "$SRC" || true
+  exit 1
+fi
+
 mv "${MS}.tmp" "$MS"
 chmod 755 "$MS"
 echo "PATCHED_MODEM_SETUP_OK"
-grep -n -C 5 "bixi-modem-crashed" "$MS"
+grep -n -C 4 "bixi-modem-crashed" "$MS"
