@@ -21,6 +21,7 @@ ACTION=="add|change", SUBSYSTEM=="platform", KERNEL=="ae94000.dsi", ATTR{power/c
 ACTION=="add|change", SUBSYSTEM=="platform", KERNEL=="ae95000.phy", ATTR{power/control}="on"
 ACTION=="add|change", SUBSYSTEM=="platform", KERNEL=="ae96000.dsi", ATTR{power/control}="on"
 ACTION=="add|change", SUBSYSTEM=="platform", KERNEL=="ae97000.phy", ATTR{power/control}="on"
+ACTION=="add|change", SUBSYSTEM=="platform", KERNEL=="3f40000.ipa", ATTR{power/control}="on"
 EOF
 cat "$ROOT/etc/udev/rules.d/99-bixi-mdss-pm.rules"
 sync
