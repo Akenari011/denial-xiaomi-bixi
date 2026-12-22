@@ -41,6 +41,9 @@
 #define MINK_QRTR_LA_SERVICE            5009U
 #define MINK_QRTR_LA_VERSION            1U
 #define MINK_QRTR_LA_INSTANCE           1U
+#define SSGTZD_QMI_CSI_SERVICE          1059U /* 0x423 */
+#define SSGTZD_QMI_CSI_VERSION          1U
+#define SSGTZD_QMI_CSI_INSTANCE         0U
 #define CB_USER_OBJ_ID                  0x1001ULL
 
 #define TEE_IOC_MAGIC                   0xa4
@@ -74,6 +77,7 @@ static volatile sig_atomic_t g_stop = 0;
 static int g_tee_fd = -1;
 static int g_qrtr_fd = -1;
 static int g_la_fd = -1;
+static int g_1059_fd = -1;
 static struct sockaddr_qrtr g_ssgsca_addr;
 static int g_have_ssgsca = 0;
 static uint16_t g_txn = 1;
@@ -361,6 +365,12 @@ int main(int argc, char **argv)
         printf("publish 5009 failed: %d\n", g_la_fd);
         fflush(stdout);
     }
+    /* Publish qmi_csi service 1059 (0x423, v1, inst=0) used by stock ssgtzd */
+    g_1059_fd = publish_qrtr_service(SSGTZD_QMI_CSI_SERVICE, SSGTZD_QMI_CSI_VERSION, SSGTZD_QMI_CSI_INSTANCE);
+    if (g_1059_fd < 0) {
+        printf("publish 1059 failed: %d\n", g_1059_fd);
+        fflush(stdout);
+    }
 
     pthread_t th;
     pthread_create(&th, NULL, suppl_thread, NULL);
@@ -375,17 +385,15 @@ int main(int argc, char **argv)
 
     int rx_cnt = 0;
     for (int t = 0; (daemon_mode || t < 15) && !g_stop; t++) {
-        struct pollfd pfds[2] = {
-            { .fd = g_qrtr_fd, .events = POLLIN },
-            { .fd = g_la_fd,   .events = POLLIN },
-        };
-        nfds_t nfds = (g_la_fd >= 0) ? 2 : 1;
+        struct pollfd pfds[3];
+        const char *names[3];
+        nfds_t nfds = 0;
+        pfds[nfds].fd = g_qrtr_fd; pfds[nfds].events = POLLIN; names[nfds++] = "85";
+        if (g_la_fd >= 0)   { pfds[nfds].fd = g_la_fd;   pfds[nfds].events = POLLIN; names[nfds++] = "5009"; }
+        if (g_1059_fd >= 0) { pfds[nfds].fd = g_1059_fd; pfds[nfds].events = POLLIN; names[nfds++] = "1059"; }
         int pr = poll(pfds, nfds, 1000);
         if (pr <= 0) continue;
-        if (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
-            sleep(1); continue;
-        }
-        for (int idx = 0; idx < 2; idx++) {
+        for (nfds_t idx = 0; idx < nfds; idx++) {
             if (!(pfds[idx].revents & POLLIN)) continue;
             uint8_t buf[2048];
             struct sockaddr_qrtr from;
@@ -397,7 +405,7 @@ int main(int argc, char **argv)
             rx_cnt++;
             char tag[64];
             snprintf(tag, sizeof(tag), "RX[%s] node=%u port=%u",
-                     idx == 0 ? "85" : "5009", from.sq_node, from.sq_port);
+                     names[idx], from.sq_node, from.sq_port);
             dump_hex(tag, buf, (size_t)n);
             if (idx == 0 && n >= 14 && buf[0] == 0x04 && buf[7] == 0x01) {
                 uint32_t dlen = 0;
@@ -416,6 +424,7 @@ int main(int argc, char **argv)
     }
     printf("bixi-ssgtzd: done (rx_cnt=%d)\n", rx_cnt);
     g_stop = 1;
+    if (g_1059_fd >= 0) close(g_1059_fd);
     if (g_la_fd >= 0) close(g_la_fd);
     close(g_qrtr_fd);
     close(g_tee_fd);
