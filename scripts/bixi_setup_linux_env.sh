@@ -91,14 +91,21 @@ else
   cp "$RES_TMP" "$ROOT/etc/resolv.conf"
 fi
 
-# Temporary pacman.conf skipping [denial]/[denial-phone] (Slot B chroot has no gpgme engine)
+# Minimal temp pacman.conf with only standard Arch Linux ARM repos (no Include = denial*).
 # Original /etc/pacman.conf is NOT modified.
 PC_TMP="$ROOT/tmp/bixi-pacman.conf"
-awk '
-  /^\[denial(-phone)?\]$/ { skip=1; next }
-  /^\[/ { skip=0 }
-  !skip { print }
-' "$ROOT/etc/pacman.conf" > "$PC_TMP"
+cat > "$PC_TMP" <<'PCEOF'
+[options]
+Architecture = aarch64
+SigLevel = Required DatabaseOptional
+LocalFileSigLevel = Optional
+[core]
+Include = /etc/pacman.d/mirrorlist
+[extra]
+Include = /etc/pacman.d/mirrorlist
+[alarm]
+Include = /etc/pacman.d/mirrorlist
+PCEOF
 PAC_ARGS="--config /tmp/bixi-pacman.conf --disable-sandbox --noconfirm"
 
 echo "=== Installing monospace + CJK fonts (TUNA 4 MB/s) ==="
