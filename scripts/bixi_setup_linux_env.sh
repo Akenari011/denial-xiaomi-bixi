@@ -12,6 +12,7 @@ SLOT=$(getprop ro.boot.slot_suffix 2>/dev/null || true)
 
 ROOT=/data/local/tmp/d
 cleanup() {
+  umount "$ROOT/run/systemd/resolve/stub-resolv.conf" 2>/dev/null || true
   umount "$ROOT/etc/resolv.conf" 2>/dev/null || true
   umount "$ROOT/sys" 2>/dev/null || true
   umount "$ROOT/proc" 2>/dev/null || true
@@ -72,30 +73,40 @@ mount --bind /dev/pts "$ROOT/dev/pts" 2>/dev/null || true
 mount --bind /proc "$ROOT/proc"
 mount --bind /sys "$ROOT/sys"
 
-# Temporary resolv.conf for chroot pacman (restored automatically on unmount/exit).
+# Temporary resolv.conf for chroot pacman (handles systemd-resolved symlink without altering it).
 RES_TMP=/data/local/tmp/bixi_resolv.conf
 printf "nameserver 223.5.5.5\nnameserver 119.29.29.29\n" > "$RES_TMP"
-if [ -L "$ROOT/etc/resolv.conf" ] || [ ! -e "$ROOT/etc/resolv.conf" ]; then
-  rm -f /data/local/tmp/bixi_resolv_orig
-  echo "NOTE: resolv.conf is symlink/missing, skipping bind"
+if [ -L "$ROOT/etc/resolv.conf" ]; then
+  TARGET=$(readlink "$ROOT/etc/resolv.conf")
+  case "$TARGET" in
+    /*) DST="$ROOT$TARGET" ;;
+    *)  DST="$ROOT/etc/$TARGET" ;;
+  esac
+  mkdir -p "$(dirname "$DST")"
+  touch "$DST"
+  mount --bind "$RES_TMP" "$DST"
+elif [ -e "$ROOT/etc/resolv.conf" ]; then
+  mount --bind "$RES_TMP" "$ROOT/etc/resolv.conf"
 else
-  mount --bind "$RES_TMP" "$ROOT/etc/resolv.conf" 2>/dev/null || true
+  cp "$RES_TMP" "$ROOT/etc/resolv.conf"
 fi
 
-echo "=== Syncing pacman databases ==="
-chroot "$ROOT" /usr/bin/pacman -Sy --noconfirm
+echo "=== Syncing pacman databases (Android kernel: --disable-sandbox) ==="
+PAC_ARGS='--disable-sandbox --noconfirm'
+# Sync without failing if GPGME cannot verify denial repo inside Slot B chroot
+chroot "$ROOT" /usr/bin/pacman -Sy $PAC_ARGS || echo "NOTE: pacman -Sy returned nonzero (check above)"
 
 echo "=== Installing monospace + CJK fonts ==="
-chroot "$ROOT" /usr/bin/pacman -S --needed --noconfirm ttf-jetbrains-mono noto-fonts-cjk fontconfig
+chroot "$ROOT" /usr/bin/pacman -S --needed $PAC_ARGS ttf-jetbrains-mono noto-fonts-cjk fontconfig
 chroot "$ROOT" /usr/bin/fc-cache -f || true
 
 echo "=== Checking ladybird availability ==="
 if chroot "$ROOT" /usr/bin/pacman -Si ladybird >/dev/null 2>&1; then
   echo "INSTALLING ladybird"
-  chroot "$ROOT" /usr/bin/pacman -S --needed --noconfirm ladybird
+  chroot "$ROOT" /usr/bin/pacman -S --needed $PAC_ARGS ladybird
 else
   echo "LADYBIRD_NOT_IN_ARCHLINUXARM_REPOS -> installing chromium instead"
-  chroot "$ROOT" /usr/bin/pacman -S --needed --noconfirm chromium
+  chroot "$ROOT" /usr/bin/pacman -S --needed $PAC_ARGS chromium
 fi
 
 echo "=== fc-match monospace ==="
