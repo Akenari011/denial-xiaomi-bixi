@@ -1,26 +1,21 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * bixi-ssgtzd: Minimal standalone QRTR (SSGSCA svc=85) <-> QTEE (tzsc)
- * Secure Channel bridge for Xiaomi MIX Flip 2 (bixi, SM8750) on mainline
- * Linux qcomtee (/dev/tee0).
+ * bixi-ssgtzd v3: Minimal standalone QRTR (SSGSCA svc=85 + MINK_QRTR_LA_SERVICE
+ * svc=5009) <-> QTEE (tzsc) bridge for Xiaomi MIX Flip 2 (bixi, SM8750).
  *
  * Verified from stock /vendor/bin/ssgtzd & live qrtr-lookup:
  *   - CAppLoader(3) op=2 loadEmbedded("tzsc") -> app_ctrl
- *   - app_ctrl op=2 (1 OO) -> tzsc_svc (fallback: CAppClient(124) op=0)
- *   - tzsc_svc op=1 (1 IO) -> register callback user object
+ *   - app_ctrl op=2 (1 OO) -> tzsc_svc
+ *   - tzsc_svc op=1 (1 IO) -> register callback user object (qcomtee META ABI)
  *   - tzsc_svc op=3 (1 IB) -> forward modem message to tzsc
  *   - Modem SSGSCA QRTR service_id=85 (0x55), version=1, instance=0
- *     QMI msg_id=0x0001: req={u32 len, u8 data[1024]}, resp={u16 res, u16 err}
- *
- * v2 fixes:
- *   - Use local.sq_node (from getsockname) for QRTR_PORT_CTRL NEW_LOOKUP
- *   - Use qcomtee META VALUE_INOUT / VALUE_OUTPUT params[0] in SUPPL_RECV/SEND
- *   - Optional --daemon flag for continuous systemd operation
+ *   - Stock ssgtzd publishes MINK_QRTR_LA_SERVICE: service=5009, ver=1, inst=1
  */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/qrtr.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
@@ -43,6 +38,9 @@
 #define QCOMTEE_OP_RELEASE              0xffffU
 #define SSGSCA_QMI_SERVICE_ID           85U
 #define SSGSCA_QMI_MSG_SEND             0x0001U
+#define MINK_QRTR_LA_SERVICE            5009U
+#define MINK_QRTR_LA_VERSION            1U
+#define MINK_QRTR_LA_INSTANCE           1U
 #define CB_USER_OBJ_ID                  0x1001ULL
 
 #define TEE_IOC_MAGIC                   0xa4
@@ -75,6 +73,7 @@ struct tee_iocl_supp_send_arg {
 static volatile sig_atomic_t g_stop = 0;
 static int g_tee_fd = -1;
 static int g_qrtr_fd = -1;
+static int g_la_fd = -1;
 static struct sockaddr_qrtr g_ssgsca_addr;
 static int g_have_ssgsca = 0;
 static uint16_t g_txn = 1;
@@ -82,6 +81,14 @@ static pthread_mutex_t g_qrtr_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint8_t g_cb_buf[4096] __attribute__((aligned(8)));
 
 static void on_sig(int sig) { (void)sig; g_stop = 1; }
+
+static void dump_hex(const char *tag, const uint8_t *buf, size_t n)
+{
+    printf("%s len=%zu:", tag, n);
+    for (size_t i = 0; i < (n < 48 ? n : 48); i++) printf(" %02x", buf[i]);
+    printf("\n");
+    fflush(stdout);
+}
 
 static int tee_invoke(int fd, uint64_t obj_id, uint32_t op,
                       struct tee_ioctl_param *params, uint32_t nparams, uint32_t *svc_ret)
@@ -122,6 +129,38 @@ static int qmi_send_ssgsca(const uint8_t *data, size_t len)
     printf("bixi-ssgtzd: TX SSGSCA txn=%u len=%zu sent=%zd err=%d\n", txn, len, n, n < 0 ? errno : 0);
     fflush(stdout);
     return n < 0 ? -errno : 0;
+}
+
+static int publish_qrtr_service(uint32_t service, uint32_t version, uint32_t instance)
+{
+    int fd = socket(AF_QIPCRTR, SOCK_DGRAM, 0);
+    if (fd < 0) return -errno;
+    struct sockaddr_qrtr local = { .sq_family = AF_QIPCRTR, .sq_node = 0, .sq_port = 0 };
+    if (bind(fd, (struct sockaddr *)&local, sizeof(local)) < 0) {
+        int e = -errno; close(fd); return e;
+    }
+    socklen_t llen = sizeof(local);
+    if (getsockname(fd, (struct sockaddr *)&local, &llen) < 0) {
+        int e = -errno; close(fd); return e;
+    }
+    struct sockaddr_qrtr ctrl = {
+        .sq_family = AF_QIPCRTR,
+        .sq_node = local.sq_node,
+        .sq_port = QRTR_PORT_CTRL,
+    };
+    struct qrtr_ctrl_pkt pkt = {0};
+    pkt.cmd = QRTR_TYPE_NEW_SERVER;
+    pkt.server.service = service;
+    pkt.server.instance = (instance << 8) | version;
+    pkt.server.node = local.sq_node;
+    pkt.server.port = local.sq_port;
+    if (sendto(fd, &pkt, sizeof(pkt), 0, (struct sockaddr *)&ctrl, sizeof(ctrl)) < 0) {
+        int e = -errno; close(fd); return e;
+    }
+    printf("published QRTR svc=%u ver=%u inst=%u at node=%u port=%u\n",
+           service, version, instance, local.sq_node, local.sq_port);
+    fflush(stdout);
+    return fd;
 }
 
 static int lookup_ssgsca(struct sockaddr_qrtr *out)
@@ -173,7 +212,7 @@ static int lookup_ssgsca(struct sockaddr_qrtr *out)
 static void *suppl_thread(void *arg)
 {
     (void)arg;
-    const uint32_t maxp = 7; /* 1 meta + 6 callback params */
+    const uint32_t maxp = 7;
     size_t rsz = sizeof(struct tee_iocl_supp_recv_arg) + maxp * sizeof(struct tee_ioctl_param);
     size_t ssz = sizeof(struct tee_iocl_supp_send_arg) + maxp * sizeof(struct tee_ioctl_param);
     struct tee_iocl_supp_recv_arg *rv = calloc(1, rsz);
@@ -208,10 +247,7 @@ static void *suppl_thread(void *arg)
                        (unsigned long long)rv->params[i].b);
                 if (rv->params[i].attr == TEE_PARAM_UBUF_INPUT && rv->params[i].b > 0 && rv->params[i].b <= 1024) {
                     const uint8_t *d = (const uint8_t *)(uintptr_t)rv->params[i].a;
-                    printf("  hex:");
-                    for (size_t k = 0; k < (rv->params[i].b < 24 ? rv->params[i].b : 24); k++)
-                        printf(" %02x", d[k]);
-                    printf("\n");
+                    dump_hex("  cb_in", d, (size_t)rv->params[i].b);
                     qmi_send_ssgsca(d, (size_t)rv->params[i].b);
                 }
             }
@@ -308,13 +344,20 @@ int main(int argc, char **argv)
         g_have_ssgsca = 1;
         printf("SSGSCA(85) found: node=%u port=%u\n", g_ssgsca_addr.sq_node, g_ssgsca_addr.sq_port);
     } else {
-        printf("SSGSCA(85) NOT found yet (is modem online?)\n");
+        printf("SSGSCA(85) NOT found yet\n");
     }
     fflush(stdout);
 
+    /* Publish MINK_QRTR_LA_SERVICE (5009, v1, inst=1) so the modem can reach us */
+    g_la_fd = publish_qrtr_service(MINK_QRTR_LA_SERVICE, MINK_QRTR_LA_VERSION, MINK_QRTR_LA_INSTANCE);
+    if (g_la_fd < 0) {
+        printf("publish 5009 failed: %d\n", g_la_fd);
+        fflush(stdout);
+    }
+
     pthread_t th;
     pthread_create(&th, NULL, suppl_thread, NULL);
-    usleep(50000); /* let SUPPL_RECV enter kernel before registerCB */
+    usleep(50000);
     struct tee_ioctl_param rcb[1] = {
         { .attr = TEE_PARAM_OBJREF_INPUT, .a = CB_USER_OBJ_ID, .b = QCOMTEE_OBJREF_FLAG_USER },
     };
@@ -323,22 +366,27 @@ int main(int argc, char **argv)
     printf("tzsc.registerCB(op=1): rc=%d svc=%u(0x%x)\n", rc, svc, svc);
     fflush(stdout);
 
-    struct timeval tv = { .tv_sec = 1, .tv_usec = 0 };
-    setsockopt(g_qrtr_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     int rx_cnt = 0;
     for (int t = 0; (daemon_mode || t < 15) && !g_stop; t++) {
-        uint8_t buf[2048];
-        struct sockaddr_qrtr from;
-        socklen_t flen = sizeof(from);
-        ssize_t n = recvfrom(g_qrtr_fd, buf, sizeof(buf), 0, (struct sockaddr *)&from, &flen);
-        if (n > 0) {
+        struct pollfd pfds[2] = {
+            { .fd = g_qrtr_fd, .events = POLLIN },
+            { .fd = g_la_fd,   .events = (g_la_fd >= 0 ? POLLIN : 0) },
+        };
+        int pr = poll(pfds, 2, 1000);
+        if (pr <= 0) continue;
+        for (int idx = 0; idx < 2; idx++) {
+            if (!(pfds[idx].revents & POLLIN)) continue;
+            uint8_t buf[2048];
+            struct sockaddr_qrtr from;
+            socklen_t flen = sizeof(from);
+            ssize_t n = recvfrom(pfds[idx].fd, buf, sizeof(buf), 0, (struct sockaddr *)&from, &flen);
+            if (n <= 0) continue;
             rx_cnt++;
-            printf("RX QRTR node=%u port=%u len=%zd:", from.sq_node, from.sq_port, n);
-            for (ssize_t i = 0; i < (n < 24 ? n : 24); i++) printf(" %02x", buf[i]);
-            printf("\n");
-            fflush(stdout);
-            /* Forward QMI indication/message TLV 0x01 payload to tzsc_svc op=3 */
-            if (n >= 14 && buf[0] == 0x04 && buf[7] == 0x01) {
+            char tag[64];
+            snprintf(tag, sizeof(tag), "RX[%s] node=%u port=%u",
+                     idx == 0 ? "85" : "5009", from.sq_node, from.sq_port);
+            dump_hex(tag, buf, (size_t)n);
+            if (idx == 0 && n >= 14 && buf[0] == 0x04 && buf[7] == 0x01) {
                 uint32_t dlen = 0;
                 memcpy(&dlen, buf + 10, 4);
                 if (dlen > 0 && 14 + dlen <= (size_t)n) {
@@ -353,8 +401,9 @@ int main(int argc, char **argv)
             }
         }
     }
-    printf("bixi-ssgtzd: done probe (rx_cnt=%d)\n", rx_cnt);
+    printf("bixi-ssgtzd: done (rx_cnt=%d)\n", rx_cnt);
     g_stop = 1;
+    if (g_la_fd >= 0) close(g_la_fd);
     close(g_qrtr_fd);
     close(g_tee_fd);
     return 0;
