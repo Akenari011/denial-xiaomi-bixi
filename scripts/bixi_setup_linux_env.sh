@@ -91,23 +91,29 @@ else
   cp "$RES_TMP" "$ROOT/etc/resolv.conf"
 fi
 
-echo "=== Syncing pacman databases (Android kernel: --disable-sandbox) ==="
-PAC_ARGS='--disable-sandbox --noconfirm'
-# Sync without failing if GPGME cannot verify denial repo inside Slot B chroot
-chroot "$ROOT" /usr/bin/pacman -Sy $PAC_ARGS || echo "NOTE: pacman -Sy returned nonzero (check above)"
+# Temporary pacman.conf skipping [denial]/[denial-phone] (Slot B chroot has no gpgme engine)
+# Original /etc/pacman.conf is NOT modified.
+PC_TMP="$ROOT/tmp/bixi-pacman.conf"
+awk '
+  /^\[denial(-phone)?\]$/ { skip=1; next }
+  /^\[/ { skip=0 }
+  !skip { print }
+' "$ROOT/etc/pacman.conf" > "$PC_TMP"
+PAC_ARGS="--config /tmp/bixi-pacman.conf --disable-sandbox --noconfirm"
 
-echo "=== Installing monospace + CJK fonts ==="
+echo "=== Installing monospace + CJK fonts (TUNA 4 MB/s) ==="
 chroot "$ROOT" /usr/bin/pacman -S --needed $PAC_ARGS ttf-jetbrains-mono noto-fonts-cjk fontconfig
 chroot "$ROOT" /usr/bin/fc-cache -f || true
 
 echo "=== Checking ladybird availability ==="
-if chroot "$ROOT" /usr/bin/pacman -Si ladybird >/dev/null 2>&1; then
+if chroot "$ROOT" /usr/bin/pacman -Si --config /tmp/bixi-pacman.conf ladybird >/dev/null 2>&1; then
   echo "INSTALLING ladybird"
   chroot "$ROOT" /usr/bin/pacman -S --needed $PAC_ARGS ladybird
 else
   echo "LADYBIRD_NOT_IN_ARCHLINUXARM_REPOS -> installing chromium instead"
   chroot "$ROOT" /usr/bin/pacman -S --needed $PAC_ARGS chromium
 fi
+rm -f "$PC_TMP"
 
 echo "=== fc-match monospace ==="
 chroot "$ROOT" /usr/bin/fc-match monospace || true
