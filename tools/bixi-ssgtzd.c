@@ -8,9 +8,14 @@
  *   - CAppLoader(3) op=2 loadEmbedded("tzsc") -> app_ctrl
  *   - app_ctrl op=2 (1 OO) -> tzsc_svc (fallback: CAppClient(124) op=0)
  *   - tzsc_svc op=1 (1 IO) -> register callback user object
- *   - tzsc_svc op=3 -> forward modem message to tzsc
+ *   - tzsc_svc op=3 (1 IB) -> forward modem message to tzsc
  *   - Modem SSGSCA QRTR service_id=85 (0x55), version=1, instance=0
  *     QMI msg_id=0x0001: req={u32 len, u8 data[1024]}, resp={u16 res, u16 err}
+ *
+ * v2 fixes:
+ *   - Use local.sq_node (from getsockname) for QRTR_PORT_CTRL NEW_LOOKUP
+ *   - Use qcomtee META VALUE_INOUT / VALUE_OUTPUT params[0] in SUPPL_RECV/SEND
+ *   - Optional --daemon flag for continuous systemd operation
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -35,16 +40,20 @@
 #define APPCTRL_OP_GET_APP_OBJECT       2U
 #define TZSC_OP_REGISTER_CB             1U
 #define TZSC_OP_SEND_MSG                3U
+#define QCOMTEE_OP_RELEASE              0xffffU
 #define SSGSCA_QMI_SERVICE_ID           85U
 #define SSGSCA_QMI_MSG_SEND             0x0001U
 #define CB_USER_OBJ_ID                  0x1001ULL
 
 #define TEE_IOC_MAGIC                   0xa4
 #define TEE_OBJREF_NULL                 ((uint64_t)(-1))
+#define TEE_PARAM_VALUE_OUTPUT          2ULL
+#define TEE_PARAM_VALUE_INOUT           3ULL
 #define TEE_PARAM_UBUF_INPUT            8ULL
 #define TEE_PARAM_UBUF_OUTPUT           9ULL
 #define TEE_PARAM_OBJREF_INPUT          11ULL
 #define TEE_PARAM_OBJREF_OUTPUT         12ULL
+#define TEE_PARAM_ATTR_META             0x100ULL
 #define QCOMTEE_OBJREF_FLAG_USER        (1ULL << 1)
 
 struct tee_ioctl_buf_data { uint64_t buf_ptr; uint64_t buf_len; };
@@ -70,6 +79,7 @@ static struct sockaddr_qrtr g_ssgsca_addr;
 static int g_have_ssgsca = 0;
 static uint16_t g_txn = 1;
 static pthread_mutex_t g_qrtr_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint8_t g_cb_buf[4096] __attribute__((aligned(8)));
 
 static void on_sig(int sig) { (void)sig; g_stop = 1; }
 
@@ -93,8 +103,6 @@ static int tee_invoke(int fd, uint64_t obj_id, uint32_t op,
 static int qmi_send_ssgsca(const uint8_t *data, size_t len)
 {
     if (!g_have_ssgsca || g_qrtr_fd < 0 || len > 1024) return -ENODEV;
-    /* Standard QMI request frame: ctrl=0x00, txn(u16le), msg_id(u16le), tlv_len(u16le),
-     * TLV 0x01: u16le(4+len), u32le(len), data[len] */
     uint8_t pkt[7 + 3 + 4 + 1024];
     uint16_t txn, msg_len = (uint16_t)(3 + 4 + len), tlv_len = (uint16_t)(4 + len);
     pthread_mutex_lock(&g_qrtr_lock);
@@ -111,45 +119,61 @@ static int qmi_send_ssgsca(const uint8_t *data, size_t len)
     ssize_t n = sendto(g_qrtr_fd, pkt, 14 + len, 0,
                        (struct sockaddr *)&g_ssgsca_addr, sizeof(g_ssgsca_addr));
     pthread_mutex_unlock(&g_qrtr_lock);
-    printf("bixi-ssgtzd: TX SSGSCA txn=%u len=%zu sent=%zd errno=%d\n", txn, len, n, n < 0 ? errno : 0);
+    printf("bixi-ssgtzd: TX SSGSCA txn=%u len=%zu sent=%zd err=%d\n", txn, len, n, n < 0 ? errno : 0);
     fflush(stdout);
     return n < 0 ? -errno : 0;
 }
 
-static int lookup_ssgsca(int fd, struct sockaddr_qrtr *out)
+static int lookup_ssgsca(struct sockaddr_qrtr *out)
 {
-    struct sockaddr_qrtr ctrl = { .sq_family = AF_QIPCRTR, .sq_node = 0, .sq_port = QRTR_PORT_CTRL };
+    int lfd = socket(AF_QIPCRTR, SOCK_DGRAM, 0);
+    if (lfd < 0) return -errno;
+    struct sockaddr_qrtr local = {0};
+    socklen_t llen = sizeof(local);
+    if (getsockname(lfd, (struct sockaddr *)&local, &llen) < 0) {
+        int e = -errno; close(lfd); return e;
+    }
+    struct sockaddr_qrtr ctrl = {
+        .sq_family = AF_QIPCRTR,
+        .sq_node = local.sq_node,
+        .sq_port = QRTR_PORT_CTRL,
+    };
     struct qrtr_ctrl_pkt req = {0};
     req.cmd = QRTR_TYPE_NEW_LOOKUP;
     req.server.service = SSGSCA_QMI_SERVICE_ID;
     req.server.instance = 0;
-    if (sendto(fd, &req, sizeof(req), 0, (struct sockaddr *)&ctrl, sizeof(ctrl)) < 0)
-        return -errno;
-    struct timeval tv = { .tv_sec = 2, .tv_usec = 0 };
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    if (sendto(lfd, &req, sizeof(req), 0, (struct sockaddr *)&ctrl, sizeof(ctrl)) < 0) {
+        int e = -errno; close(lfd); return e;
+    }
+    struct timeval tv = { .tv_sec = 3, .tv_usec = 0 };
+    setsockopt(lfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    int found = -ENOENT;
     while (!g_stop) {
         struct qrtr_ctrl_pkt resp;
         struct sockaddr_qrtr from;
         socklen_t flen = sizeof(from);
-        ssize_t n = recvfrom(fd, &resp, sizeof(resp), 0, (struct sockaddr *)&from, &flen);
-        if (n < 0) return -errno;
-        if (n >= (ssize_t)sizeof(resp.cmd) && resp.cmd == QRTR_TYPE_NEW_SERVER) {
-            if (resp.server.service == 0 && resp.server.instance == 0) return -ENOENT;
+        ssize_t n = recvfrom(lfd, &resp, sizeof(resp), 0, (struct sockaddr *)&from, &flen);
+        if (n < 0) break;
+        if (from.sq_port != QRTR_PORT_CTRL || n < 20) continue;
+        if (resp.cmd == QRTR_TYPE_NEW_SERVER) {
+            if (resp.server.service == 0 && resp.server.instance == 0) break;
             if (resp.server.service == SSGSCA_QMI_SERVICE_ID) {
                 out->sq_family = AF_QIPCRTR;
                 out->sq_node = resp.server.node;
                 out->sq_port = resp.server.port;
-                return 0;
+                found = 0;
+                break;
             }
         }
     }
-    return -EINTR;
+    close(lfd);
+    return found;
 }
 
 static void *suppl_thread(void *arg)
 {
     (void)arg;
-    const uint32_t maxp = 6;
+    const uint32_t maxp = 7; /* 1 meta + 6 callback params */
     size_t rsz = sizeof(struct tee_iocl_supp_recv_arg) + maxp * sizeof(struct tee_ioctl_param);
     size_t ssz = sizeof(struct tee_iocl_supp_send_arg) + maxp * sizeof(struct tee_ioctl_param);
     struct tee_iocl_supp_recv_arg *rv = calloc(1, rsz);
@@ -160,6 +184,9 @@ static void *suppl_thread(void *arg)
     while (!g_stop) {
         memset(rv, 0, rsz);
         rv->num_params = maxp;
+        rv->params[0].attr = TEE_PARAM_VALUE_INOUT | TEE_PARAM_ATTR_META;
+        rv->params[0].a = (uint64_t)(uintptr_t)g_cb_buf;
+        rv->params[0].b = sizeof(g_cb_buf);
         struct tee_ioctl_buf_data rbd = { .buf_ptr = (uint64_t)(uintptr_t)rv, .buf_len = rsz };
         if (ioctl(g_tee_fd, TEE_IOC_SUPPL_RECV, &rbd) < 0) {
             if (errno == EINTR || errno == EAGAIN) continue;
@@ -167,38 +194,57 @@ static void *suppl_thread(void *arg)
             fflush(stdout);
             break;
         }
-        printf("bixi-ssgtzd: CB func=0x%x num_params=%u\n", rv->func, rv->num_params);
-        for (uint32_t i = 0; i < rv->num_params && i < maxp; i++) {
-            printf("  p[%u] attr=%llu a=0x%llx b=0x%llx c=0x%llx\n", i,
-                   (unsigned long long)rv->params[i].attr,
-                   (unsigned long long)rv->params[i].a,
-                   (unsigned long long)rv->params[i].b,
-                   (unsigned long long)rv->params[i].c);
-            if (rv->params[i].attr == TEE_PARAM_UBUF_INPUT && rv->params[i].b > 0 && rv->params[i].b <= 1024) {
-                qmi_send_ssgsca((const uint8_t *)(uintptr_t)rv->params[i].a, (size_t)rv->params[i].b);
+        uint64_t obj_id = rv->params[0].a;
+        uint64_t req_id = rv->params[0].b;
+        uint32_t op = rv->func;
+        uint32_t np = (rv->num_params > 1) ? (rv->num_params - 1) : 0;
+        printf("bixi-ssgtzd: CB obj=0x%llx req=%llu op=0x%x np=%u\n",
+               (unsigned long long)obj_id, (unsigned long long)req_id, op, np);
+        if (op != QCOMTEE_OP_RELEASE) {
+            for (uint32_t i = 1; i <= np && i < maxp; i++) {
+                printf("  p[%u] attr=%llu a=0x%llx b=%llu\n", i,
+                       (unsigned long long)rv->params[i].attr,
+                       (unsigned long long)rv->params[i].a,
+                       (unsigned long long)rv->params[i].b);
+                if (rv->params[i].attr == TEE_PARAM_UBUF_INPUT && rv->params[i].b > 0 && rv->params[i].b <= 1024) {
+                    const uint8_t *d = (const uint8_t *)(uintptr_t)rv->params[i].a;
+                    printf("  hex:");
+                    for (size_t k = 0; k < (rv->params[i].b < 24 ? rv->params[i].b : 24); k++)
+                        printf(" %02x", d[k]);
+                    printf("\n");
+                    qmi_send_ssgsca(d, (size_t)rv->params[i].b);
+                }
             }
         }
         fflush(stdout);
         memset(sv, 0, ssz);
         sv->ret = 0;
-        sv->num_params = rv->num_params;
-        memcpy(sv->params, rv->params, rv->num_params * sizeof(struct tee_ioctl_param));
+        sv->num_params = 1 + np;
+        sv->params[0].attr = TEE_PARAM_VALUE_OUTPUT | TEE_PARAM_ATTR_META;
+        sv->params[0].a = req_id;
+        if (op != QCOMTEE_OP_RELEASE && np > 0) {
+            for (uint32_t i = 1; i <= np && i < maxp; i++)
+                sv->params[i] = rv->params[i];
+        }
         struct tee_ioctl_buf_data sbd = { .buf_ptr = (uint64_t)(uintptr_t)sv, .buf_len = ssz };
-        ioctl(g_tee_fd, TEE_IOC_SUPPL_SEND, &sbd);
+        if (ioctl(g_tee_fd, TEE_IOC_SUPPL_SEND, &sbd) < 0) {
+            printf("bixi-ssgtzd: SUPPL_SEND err=%d (%s)\n", errno, strerror(errno));
+            fflush(stdout);
+        }
     }
     free(rv); free(sv);
     return NULL;
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    int daemon_mode = (argc > 1 && strcmp(argv[1], "--daemon") == 0);
     signal(SIGINT, on_sig);
     signal(SIGTERM, on_sig);
 
     g_tee_fd = open(TEE_DEV, O_RDWR);
     if (g_tee_fd < 0) { printf("open %s: %s\n", TEE_DEV, strerror(errno)); return 1; }
 
-    /* 1. Get IClientEnv as uid=1000/ssgtzd */
     uint32_t uid = 1000; const char *name = "ssgtzd";
     uint8_t idbuf[32]; size_t alen = strlen(name);
     idbuf[0] = 0xa2; idbuf[1] = 1; idbuf[2] = 0x1a;
@@ -214,7 +260,6 @@ int main(void)
     }
     uint64_t env_id = rp[1].a;
 
-    /* 2. Open CAppLoader(3) and loadEmbedded('tzsc'); if already loaded (16), open via CAppClient(124) */
     uint64_t app_ctrl = TEE_OBJREF_NULL;
     uint32_t ldr_uid = UID_APPLOADER_3;
     struct tee_ioctl_param lo[2] = {
@@ -250,7 +295,6 @@ int main(void)
     }
     if (app_ctrl == TEE_OBJREF_NULL) { printf("ERROR: no tzsc app_ctrl\n"); return 3; }
 
-    /* 3. app_ctrl op=2 -> tzsc service object */
     struct tee_ioctl_param go[1] = { { .attr = TEE_PARAM_OBJREF_OUTPUT } };
     int rc = tee_invoke(g_tee_fd, app_ctrl, APPCTRL_OP_GET_APP_OBJECT, go, 1, &svc);
     printf("tzsc.getAppObject(op=2): rc=%d svc=%u(0x%x) tzsc_svc=%llu\n",
@@ -258,10 +302,9 @@ int main(void)
     if (rc < 0 || svc != 0) return 4;
     uint64_t tzsc_svc = go[0].a;
 
-    /* 4. Open QRTR and look up SSGSCA (85) */
     g_qrtr_fd = socket(AF_QIPCRTR, SOCK_DGRAM, 0);
     if (g_qrtr_fd < 0) { printf("socket(AF_QIPCRTR): %s\n", strerror(errno)); return 5; }
-    if (lookup_ssgsca(g_qrtr_fd, &g_ssgsca_addr) == 0) {
+    if (lookup_ssgsca(&g_ssgsca_addr) == 0) {
         g_have_ssgsca = 1;
         printf("SSGSCA(85) found: node=%u port=%u\n", g_ssgsca_addr.sq_node, g_ssgsca_addr.sq_port);
     } else {
@@ -269,9 +312,9 @@ int main(void)
     }
     fflush(stdout);
 
-    /* 5. Start supplicant callback thread & register CB with tzsc_svc (op=1, 1 IO) */
     pthread_t th;
     pthread_create(&th, NULL, suppl_thread, NULL);
+    usleep(50000); /* let SUPPL_RECV enter kernel before registerCB */
     struct tee_ioctl_param rcb[1] = {
         { .attr = TEE_PARAM_OBJREF_INPUT, .a = CB_USER_OBJ_ID, .b = QCOMTEE_OBJREF_FLAG_USER },
     };
@@ -280,11 +323,10 @@ int main(void)
     printf("tzsc.registerCB(op=1): rc=%d svc=%u(0x%x)\n", rc, svc, svc);
     fflush(stdout);
 
-    /* 6. Listen for QRTR packets/indications from SSGSCA (85) for 15s (diagnostic) */
     struct timeval tv = { .tv_sec = 1, .tv_usec = 0 };
     setsockopt(g_qrtr_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     int rx_cnt = 0;
-    for (int t = 0; t < 15 && !g_stop; t++) {
+    for (int t = 0; (daemon_mode || t < 15) && !g_stop; t++) {
         uint8_t buf[2048];
         struct sockaddr_qrtr from;
         socklen_t flen = sizeof(from);
@@ -295,6 +337,20 @@ int main(void)
             for (ssize_t i = 0; i < (n < 24 ? n : 24); i++) printf(" %02x", buf[i]);
             printf("\n");
             fflush(stdout);
+            /* Forward QMI indication/message TLV 0x01 payload to tzsc_svc op=3 */
+            if (n >= 14 && buf[0] == 0x04 && buf[7] == 0x01) {
+                uint32_t dlen = 0;
+                memcpy(&dlen, buf + 10, 4);
+                if (dlen > 0 && 14 + dlen <= (size_t)n) {
+                    struct tee_ioctl_param tp[1] = {
+                        { .attr = TEE_PARAM_UBUF_INPUT, .a = (uint64_t)(uintptr_t)(buf + 14), .b = dlen },
+                    };
+                    uint32_t tsvc = 0;
+                    int trc = tee_invoke(g_tee_fd, tzsc_svc, TZSC_OP_SEND_MSG, tp, 1, &tsvc);
+                    printf("tzsc.sendMsg(op=3, %uB): rc=%d svc=%u(0x%x)\n", dlen, trc, tsvc, tsvc);
+                    fflush(stdout);
+                }
+            }
         }
     }
     printf("bixi-ssgtzd: done probe (rx_cnt=%d)\n", rx_cnt);
