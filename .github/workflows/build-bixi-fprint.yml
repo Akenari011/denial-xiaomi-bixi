@@ -1,0 +1,138 @@
+name: Build bixi fprint (libfprint uff)
+
+# Native arm64 build of one libfprint-2.so.2: libfprint v1.94.100 plus the
+# phonewave UFF driver, for fprintd's private library only (not installed
+# over the system libfprint).
+# Same sources as phonewave/image/recipes/fingerprint-phonewave/PKGBUILD:
+#   libfprint 80a4b5ec612892c5c056c48dddaa561452cf37ec (v1.94.100)
+#   uff/libfprint/*.patch, uff.c -> libfprint/libfprint/drivers/uff.c,
+#   test-uff-suspend.c -> libfprint/tests/test-uff-suspend.c,
+#   libfprint-cross-build.patch.
+# Ubuntu 24.04 arm64 has meson 1.3.2 (libfprint needs >= 0.62), glib 2.80
+# (needs >= 2.68) and libgusb 0.4.8 (needs >= 0.2.0).
+# UFF_HELPER is uff.c's default: /usr/lib/phonewave-fingerprint/helper.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PHONEWAVE_COMMIT: cddfbcfffa1564c72c135c406ee2744af4eb3ffb
+  LIBFPRINT_COMMIT: 80a4b5ec612892c5c056c48dddaa561452cf37ec
+  LIBFPRINT_SHA256: edc90e02f330a7595ceaf37f2c6ec32ed43541347fe936d3273b0bb2524fd19c
+
+jobs:
+  build-bixi-fprint:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout Akenari011/phonewave at pinned commit
+        uses: actions/checkout@v4
+        with:
+          repository: Akenari011/phonewave
+          ref: cddfbcfffa1564c72c135c406ee2744af4eb3ffb
+          fetch-depth: 1
+          path: phonewave
+
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential meson ninja-build pkg-config ccache \
+            libglib2.0-dev libgudev-1.0-dev libgusb-dev libcairo2-dev
+          meson --version
+          ninja --version
+          pkg-config --modversion glib-2.0 gudev-1.0 gusb
+
+      - name: Enable ccache
+        run: |
+          echo "CC=ccache gcc" >> "$GITHUB_ENV"
+          echo "CXX=ccache g++" >> "$GITHUB_ENV"
+          ccache --max-size=500M
+          ccache --zero-stats
+
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: bixi-fprint-ccache-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
+          restore-keys: |
+            bixi-fprint-ccache-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Fetch libfprint 1.94.100
+        run: |
+          set -euo pipefail
+          url="https://gitlab.freedesktop.org/libfprint/libfprint/-/archive/${LIBFPRINT_COMMIT}/libfprint-${LIBFPRINT_COMMIT}.tar.gz"
+          # gitlab.freedesktop.org can be slow or flaky from GitHub runners.
+          curl -fSL --retry 10 --retry-delay 10 --retry-all-errors \
+            --connect-timeout 30 --max-time 600 -o libfprint.tar.gz "$url"
+          echo "${LIBFPRINT_SHA256}  libfprint.tar.gz" | sha256sum -c -
+          mkdir -p libfprint
+          tar -xzf libfprint.tar.gz -C libfprint --strip-components=1
+
+      - name: Apply phonewave UFF patches and files
+        run: |
+          set -euo pipefail
+          uff=phonewave/services/fingerprint/uff
+          for p in "$uff"/libfprint/*.patch; do
+            echo "applying $(basename "$p")"
+            patch -d libfprint -Np1 -s < "$p"
+          done
+          cp "$uff/libfprint/uff.c" libfprint/libfprint/drivers/uff.c
+          cp "$uff/libfprint/test-uff-suspend.c" libfprint/tests/test-uff-suspend.c
+          patch -d libfprint -Np1 -s < phonewave/image/recipes/fingerprint-phonewave/libfprint-cross-build.patch
+
+      - name: Configure libfprint with the uff driver
+        run: |
+          set -euo pipefail
+          meson setup libfprint-build libfprint \
+            --prefix=/usr --libexecdir=lib --buildtype=release --wrap-mode=nodownload \
+            -D drivers=uff -D introspection=false -D doc=false -D gtk-examples=false \
+            -D installed-tests=false -D udev_rules=disabled -D udev_hwdb=disabled \
+            -D c_args=-Wno-error=redundant-decls
+
+      - name: Build libfprint-2.so.2
+        run: |
+          set -euo pipefail
+          meson compile -C libfprint-build -j "$(nproc)" fprint-2 fp-enums.h
+
+      - name: Run uff-suspend test
+        run: |
+          set -euo pipefail
+          meson test -C libfprint-build --print-errorlogs uff-suspend
+
+      - name: Verify SONAME, architecture and UFF driver strings
+        run: |
+          set -euo pipefail
+          so=libfprint-build/libfprint/libfprint-2.so.2
+          ls -lh "$so" "$(readlink -f "$so")"
+          readelf -d "$so" | grep -F 'SONAME'
+          readelf -d "$so" | grep -F 'Library soname: [libfprint-2.so.2]'
+          readelf -h "$so" | grep -E 'Class: +ELF64'
+          readelf -h "$so" | grep -E 'Machine: +AArch64'
+          strings "$so" | grep -F 'goodix,gf3626'
+          strings "$so" | grep -F '/usr/lib/phonewave-fingerprint/helper'
+          readelf -d "$so" | grep -F 'NEEDED'
+
+      - name: Stage bixi-fprint artifact
+        run: |
+          set -euo pipefail
+          mkdir -p dist/bixi-fprint
+          cp -L libfprint-build/libfprint/libfprint-2.so.2 dist/bixi-fprint/libfprint-2.so.2
+          cd dist/bixi-fprint
+          sha256sum libfprint-2.so.2 | tee SHA256SUMS
+          file libfprint-2.so.2
+          ccache --show-stats
+
+      - name: Upload bixi-fprint artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bixi-fprint
+          path: |
+            dist/bixi-fprint/libfprint-2.so.2
+            dist/bixi-fprint/SHA256SUMS
+          if-no-files-found: error
