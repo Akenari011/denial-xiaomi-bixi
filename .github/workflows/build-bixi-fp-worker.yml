@@ -1,0 +1,175 @@
+name: Build bixi fp worker (gf3626-qtee-worker)
+
+# Static AArch64 gf3626-qtee-worker from phonewave's Goodix GF3626 QTEE
+# fingerprint stack. Same sources and flags as
+# phonewave/image/recipes/fingerprint-phonewave/PKGBUILD:
+#   quic-teec 736419e25a2036aac3292a10a93e394a90750ca3
+#   qcbor     a3fce5f34d7b30f12d7b9161185171c6fe137737
+#
+# <linux/tee.h>: quic-teec ships its own extended copy in
+# libqcomtee/src/linux/tee.h (TEE_GEN_CAP_OBJREF,
+# TEE_IOCTL_PARAM_ATTR_TYPE_UBUF_*/OBJREF_*, TEE_IOC_OBJECT_INVOKE).
+# Ubuntu 24.04's /usr/include/linux/tee.h lacks these, and libqcomtee
+# includes <linux/tee.h>. Unlike the PKGBUILD, do not copy the system
+# tee.h into the include directory: it would shadow quic-teec's copy.
+# Only the phonewave uff/include/linux headers are staged, and
+# -Iquic-teec/libqcomtee/src then resolves <linux/tee.h> to quic-teec's.
+
+on:
+  workflow_dispatch:
+    inputs:
+      phonewave_ref:
+        description: "Ref (branch, tag or commit) in Akenari011/phonewave to build"
+        required: true
+        default: "bixi-fingerprint"
+
+permissions:
+  contents: read
+
+env:
+  QUIC_TEEC_COMMIT: 736419e25a2036aac3292a10a93e394a90750ca3
+  QCBOR_COMMIT: a3fce5f34d7b30f12d7b9161185171c6fe137737
+
+jobs:
+  build-fp-worker:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout Akenari011/phonewave
+        uses: actions/checkout@v4
+        with:
+          repository: Akenari011/phonewave
+          ref: ${{ inputs.phonewave_ref }}
+          fetch-depth: 1
+          path: phonewave
+
+      - name: Install ccache
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ccache
+          ccache --version | head -1
+          ls -l /usr/lib/ccache/gcc
+
+      - name: Enable ccache
+        run: |
+          echo "/usr/lib/ccache" >> "$GITHUB_PATH"
+          ccache --max-size=500M
+          ccache --zero-stats
+
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: bixi-fp-worker-ccache-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
+          restore-keys: |
+            bixi-fp-worker-ccache-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Check pinned quic-teec and qcbor commits match the PKGBUILD
+        run: |
+          set -euo pipefail
+          pkgbuild=phonewave/image/recipes/fingerprint-phonewave/PKGBUILD
+          grep -E '^_(teec|qcbor)=' "$pkgbuild"
+          grep -q "^_teec=${QUIC_TEEC_COMMIT}$" "$pkgbuild"
+          grep -q "^_qcbor=${QCBOR_COMMIT}$" "$pkgbuild"
+
+      - name: Fetch quic-teec and qcbor at the pinned commits
+        run: |
+          set -euo pipefail
+          curl -fSL --retry 10 --retry-delay 5 --retry-all-errors \
+            --connect-timeout 30 --max-time 600 \
+            -o quic-teec.tar.gz "https://github.com/qualcomm/quic-teec/archive/${QUIC_TEEC_COMMIT}.tar.gz"
+          curl -fSL --retry 10 --retry-delay 5 --retry-all-errors \
+            --connect-timeout 30 --max-time 600 \
+            -o qcbor.tar.gz "https://github.com/laurencelundblade/QCBOR/archive/${QCBOR_COMMIT}.tar.gz"
+          mkdir -p quic-teec qcbor
+          tar -xzf quic-teec.tar.gz -C quic-teec --strip-components=1
+          tar -xzf qcbor.tar.gz -C qcbor --strip-components=1
+          test -f quic-teec/libqcomtee/src/qcomtee_object.c
+          test -f quic-teec/libqcomtee/src/linux/tee.h
+          test -f qcbor/src/qcbor_encode.c
+
+      - name: Check the tee.h include path
+        run: |
+          set -euo pipefail
+          include=$PWD/include
+          mkdir -p "$include/linux"
+          cp phonewave/services/fingerprint/uff/include/linux/*.h "$include/linux/"
+          grep -q TEE_IOC_OBJECT_INVOKE quic-teec/libqcomtee/src/linux/tee.h
+          grep -q TEE_IOCTL_PARAM_ATTR_TYPE_OBJREF_INPUT quic-teec/libqcomtee/src/linux/tee.h
+          resolved=$(echo '#include <linux/tee.h>' | gcc -E -H -x c - \
+            -I"$include" -Iquic-teec/libqcomtee/include -Iqcbor/inc -Iquic-teec/libqcomtee/src \
+            2>&1 >/dev/null | grep -F 'linux/tee.h' | head -1)
+          echo "resolved tee.h: $resolved"
+          case "$resolved" in
+            *quic-teec/libqcomtee/src/linux/tee.h*) ;;
+            *) echo "wrong <linux/tee.h>: $resolved" >&2; exit 1 ;;
+          esac
+
+      - name: Build gf3626-qtee-worker (static)
+        run: |
+          set -euo pipefail
+          src=phonewave/services/fingerprint
+          include=$PWD/include
+          out=$PWD/out
+          mkdir -p "$out"
+
+          cc=(gcc -std=gnu11 -D_GNU_SOURCE -fPIC -O2 -g)
+          deps=(-DUSE_QCBOR -I"$include" -Iquic-teec/libqcomtee/include -Iqcbor/inc)
+          objects=()
+          for f in libqcomtee/src/qcomtee_object.c libqcomtee/src/objects/credentials_obj.c libqcomtee/src/objects/mem_obj.c; do
+            "${cc[@]}" "${deps[@]}" -Iquic-teec/libqcomtee/src -c "quic-teec/$f" -o "$out/$(basename "$f").o"
+            objects+=("$out/$(basename "$f").o")
+          done
+          ar qcs "$out/libqcomtee.a" "${objects[@]}"
+
+          objects=()
+          for f in UsefulBuf ieee754 qcbor_encode qcbor_decode qcbor_err_to_str; do
+            "${cc[@]}" "${deps[@]}" -c "qcbor/src/$f.c" -o "$out/$f.o"
+            objects+=("$out/$f.o")
+          done
+          ar qcs "$out/libqcbor.a" "${objects[@]}"
+
+          gcc -std=gnu11 -Wall -Wextra -Werror -O2 -g -static -pthread "${deps[@]}" \
+            -Iquic-teec/libqcomtee/src \
+            "$src/gf3626/gf3626-qtee-worker.c" "$out/libqcomtee.a" "$out/libqcbor.a" \
+            -o "$out/gf3626-qtee-worker"
+          ls -lh "$out/gf3626-qtee-worker"
+
+      - name: Verify the worker is a static AArch64 ELF
+        run: |
+          set -euo pipefail
+          bin=out/gf3626-qtee-worker
+          file "$bin"
+          file "$bin" | grep -qF 'statically linked'
+          file "$bin" | grep -qi 'aarch64'
+          readelf -h "$bin" | grep -E 'Class: +ELF64'
+          readelf -h "$bin" | grep -E 'Machine: +AArch64'
+          readelf -h "$bin" | grep -E 'Type: +EXEC'
+          if readelf -l "$bin" | grep -q 'INTERP'; then
+            echo 'unexpected program interpreter' >&2
+            exit 1
+          fi
+          if readelf -d "$bin" 2>/dev/null | grep -q '(NEEDED)'; then
+            echo 'unexpected dynamic dependency' >&2
+            exit 1
+          fi
+
+      - name: Stage bixi-fp-worker artifact
+        run: |
+          set -euo pipefail
+          mkdir -p dist/bixi-fp-worker
+          cp out/gf3626-qtee-worker dist/bixi-fp-worker/gf3626-qtee-worker
+          chmod 755 dist/bixi-fp-worker/gf3626-qtee-worker
+          ls -lh dist/bixi-fp-worker/gf3626-qtee-worker
+          file dist/bixi-fp-worker/gf3626-qtee-worker
+          sha256sum dist/bixi-fp-worker/gf3626-qtee-worker
+          ccache --show-stats
+
+      - name: Upload bixi-fp-worker artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bixi-fp-worker
+          path: dist/bixi-fp-worker/gf3626-qtee-worker
+          if-no-files-found: error
