@@ -370,6 +370,48 @@ enum CellLockRat {
     Nr5g,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum NumField {
+    Arfcn,
+    Pci,
+    NrBand,
+}
+
+impl NumField {
+    fn max_len(self) -> usize {
+        match self {
+            NumField::Arfcn => 7,
+            NumField::Pci => 4,
+            NumField::NrBand => 3,
+        }
+    }
+
+    fn label(self, rat: CellLockRat) -> &'static str {
+        match (rat, self) {
+            (CellLockRat::Lte, NumField::Arfcn) => "EARFCN",
+            (CellLockRat::Nr5g, NumField::Arfcn) => "NR-ARFCN",
+            (_, NumField::Pci) => "PCI",
+            (_, NumField::NrBand) => "Band n",
+        }
+    }
+}
+
+/// Apply one key press from the built-in numeric keypad or physical keyboard.
+fn apply_keypad_action(buf: &mut String, action: &str, max_len: usize) {
+    match action {
+        "CLR" => buf.clear(),
+        "DEL" => {
+            buf.pop();
+        }
+        s if s.len() == 1 && s.as_bytes()[0].is_ascii_digit() => {
+            if buf.len() < max_len {
+                buf.push_str(s);
+            }
+        }
+        _ => {}
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AutoRefresh {
     Off,
@@ -658,6 +700,7 @@ struct QmiApp {
     lte_cell_lock: Option<nas::LteCellLockState>,
     nr_cell_lock: Option<nas::NrCellLockState>,
     pending_quick_lock: Option<(u32, u16)>,
+    active_num_field: Option<NumField>,
 
     // Raw QMI state
     raw_svc: String,
@@ -725,6 +768,7 @@ impl QmiApp {
             lte_cell_lock: None,
             nr_cell_lock: None,
             pending_quick_lock: None,
+            active_num_field: None,
             raw_svc: "0x03".to_owned(),
             raw_msg: "0x0024".to_owned(),
             raw_tlvs: String::new(),
@@ -1494,6 +1538,109 @@ impl QmiApp {
         ui.add_space(2.0);
     }
 
+    fn active_num_buf_mut(&mut self, field: NumField) -> &mut String {
+        match field {
+            NumField::Arfcn => &mut self.cell_lock_earfcn,
+            NumField::Pci => &mut self.cell_lock_pci,
+            NumField::NrBand => &mut self.cell_lock_nr_band,
+        }
+    }
+
+    fn handle_physical_keypad_input(&mut self, ui: &egui::Ui, field: NumField) {
+        let mut digits = String::new();
+        let mut backspace = false;
+        let mut close = false;
+        ui.input(|i| {
+            for ev in &i.events {
+                match ev {
+                    egui::Event::Text(t) => {
+                        for ch in t.chars() {
+                            if ch.is_ascii_digit() {
+                                digits.push(ch);
+                            }
+                        }
+                    }
+                    egui::Event::Key { key, pressed: true, .. } => match key {
+                        egui::Key::Backspace => backspace = true,
+                        egui::Key::Enter | egui::Key::Escape => close = true,
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
+        });
+        let max_len = field.max_len();
+        let buf = self.active_num_buf_mut(field);
+        for ch in digits.chars() {
+            let mut tmp = [0u8; 4];
+            apply_keypad_action(buf, ch.encode_utf8(&mut tmp), max_len);
+        }
+        if backspace {
+            apply_keypad_action(buf, "DEL", max_len);
+        }
+        if close {
+            self.active_num_field = None;
+        }
+    }
+
+    fn ui_num_keypad(&mut self, ui: &mut egui::Ui, lang: Lang, field: NumField) {
+        self.handle_physical_keypad_input(ui, field);
+        let rat = self.cell_lock_rat;
+        egui::Frame::new()
+            .fill(BG_DARK)
+            .stroke(Stroke::new(1.0_f32, ACCENT.linear_multiply(0.7)))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(egui::Margin::same(8))
+            .show(ui, |ui| {
+                // Field switcher strip so users can hop directly between ARFCN / PCI / Band.
+                ui.horizontal(|ui| {
+                    let fields: &[NumField] = match rat {
+                        CellLockRat::Lte => &[NumField::Arfcn, NumField::Pci],
+                        CellLockRat::Nr5g => &[NumField::Arfcn, NumField::Pci, NumField::NrBand],
+                    };
+                    let fw = (ui.available_width() - 6.0 * (fields.len() as f32 - 1.0)) / fields.len() as f32;
+                    for &f in fields {
+                        let label = if self.active_num_field == Some(f) {
+                            format!("[{}]", f.label(rat))
+                        } else {
+                            f.label(rat).to_owned()
+                        };
+                        if choice_button(ui, &label, self.active_num_field == Some(f), fw, 32.0) {
+                            self.active_num_field = Some(f);
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+                let bw = (ui.available_width() - 12.0) / 3.0;
+                let rows: [&[(&str, &str, Color32)]; 4] = [
+                    &[("7", "7", BTN_IDLE), ("8", "8", BTN_IDLE), ("9", "9", BTN_IDLE)],
+                    &[("4", "4", BTN_IDLE), ("5", "5", BTN_IDLE), ("6", "6", BTN_IDLE)],
+                    &[("1", "1", BTN_IDLE), ("2", "2", BTN_IDLE), ("3", "3", BTN_IDLE)],
+                    &[
+                        (tr(lang, "清空", "CLR"), "CLR", Color32::from_rgb(92, 54, 44)),
+                        ("0", "0", BTN_IDLE),
+                        (tr(lang, "退格", "DEL"), "DEL", Color32::from_rgb(56, 66, 86)),
+                    ],
+                ];
+                let max_len = field.max_len();
+                for row in rows {
+                    ui.horizontal(|ui| {
+                        for &(label, action, fill) in row {
+                            if touch_button(ui, label, fill, bw, 46.0) {
+                                let buf = self.active_num_buf_mut(field);
+                                apply_keypad_action(buf, action, max_len);
+                            }
+                        }
+                    });
+                    ui.add_space(4.0);
+                }
+                let full_w = ui.available_width();
+                if touch_button(ui, tr(lang, "完成", "Done"), ACCENT_ACTIVE, full_w, 42.0) {
+                    self.active_num_field = None;
+                }
+            });
+    }
+
     fn ui_cell_lock_card(&mut self, ui: &mut egui::Ui) {
         let lang = self.lang;
         card(ui, |ui| {
@@ -1502,41 +1649,79 @@ impl QmiApp {
                 let w = (ui.available_width() - 6.0) / 2.0;
                 if choice_button(ui, "LTE", self.cell_lock_rat == CellLockRat::Lte, w, 40.0) {
                     self.cell_lock_rat = CellLockRat::Lte;
+                    if self.active_num_field == Some(NumField::NrBand) {
+                        self.active_num_field = Some(NumField::Arfcn);
+                    }
                 }
                 if choice_button(ui, "NR5G", self.cell_lock_rat == CellLockRat::Nr5g, w, 40.0) {
                     self.cell_lock_rat = CellLockRat::Nr5g;
                 }
             });
             ui.add_space(6.0);
+            let arfcn_disp = if self.cell_lock_earfcn.is_empty() {
+                tr(lang, "点击输入", "tap").to_owned()
+            } else {
+                self.cell_lock_earfcn.clone()
+            };
+            let pci_disp = if self.cell_lock_pci.is_empty() {
+                match self.cell_lock_rat {
+                    CellLockRat::Lte => tr(lang, "点击输入", "tap").to_owned(),
+                    CellLockRat::Nr5g => tr(lang, "可空", "opt").to_owned(),
+                }
+            } else {
+                self.cell_lock_pci.clone()
+            };
             match self.cell_lock_rat {
                 CellLockRat::Lte => {
+                    let w = (ui.available_width() - 6.0) / 2.0;
                     ui.horizontal(|ui| {
-                        ui.label("EARFCN:");
-                        ui.add(egui::TextEdit::singleline(&mut self.cell_lock_earfcn).desired_width(110.0));
-                        ui.label("PCI:");
-                        ui.add(egui::TextEdit::singleline(&mut self.cell_lock_pci).desired_width(76.0));
+                        let arfcn_lbl = format!("EARFCN: {arfcn_disp}");
+                        if choice_button(ui, &arfcn_lbl, self.active_num_field == Some(NumField::Arfcn), w, 42.0) {
+                            self.active_num_field = Some(NumField::Arfcn);
+                        }
+                        let pci_lbl = format!("PCI: {pci_disp}");
+                        if choice_button(ui, &pci_lbl, self.active_num_field == Some(NumField::Pci), w, 42.0) {
+                            self.active_num_field = Some(NumField::Pci);
+                        }
                     });
                 }
                 CellLockRat::Nr5g => {
+                    let w = (ui.available_width() - 6.0) / 2.0;
                     ui.horizontal(|ui| {
-                        ui.label("ARFCN:");
-                        ui.add(egui::TextEdit::singleline(&mut self.cell_lock_earfcn).desired_width(105.0));
-                        ui.label(tr(lang, "PCI(可空):", "PCI(opt):"));
-                        ui.add(egui::TextEdit::singleline(&mut self.cell_lock_pci).desired_width(64.0));
+                        let arfcn_lbl = format!("ARFCN: {arfcn_disp}");
+                        if choice_button(ui, &arfcn_lbl, self.active_num_field == Some(NumField::Arfcn), w, 42.0) {
+                            self.active_num_field = Some(NumField::Arfcn);
+                        }
+                        let pci_lbl = format!("PCI: {pci_disp}");
+                        if choice_button(ui, &pci_lbl, self.active_num_field == Some(NumField::Pci), w, 42.0) {
+                            self.active_num_field = Some(NumField::Pci);
+                        }
                     });
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        ui.label("Band n:");
-                        ui.add(egui::TextEdit::singleline(&mut self.cell_lock_nr_band).desired_width(58.0));
+                        let band_disp = if self.cell_lock_nr_band.is_empty() {
+                            "?".to_owned()
+                        } else {
+                            format!("n{}", self.cell_lock_nr_band)
+                        };
+                        let band_lbl = format!("Band: {band_disp}");
+                        if choice_button(ui, &band_lbl, self.active_num_field == Some(NumField::NrBand), 108.0, 36.0) {
+                            self.active_num_field = Some(NumField::NrBand);
+                        }
                         ui.label("SCS:");
+                        let sw = ((ui.available_width() - 24.0) / 5.0).max(32.0);
                         for khz in [15u32, 30, 60, 120, 240] {
                             let on = self.cell_lock_nr_scs == khz;
-                            if choice_button(ui, &format!("{khz}"), on, 40.0, 32.0) {
+                            if choice_button(ui, &format!("{khz}"), on, sw, 36.0) {
                                 self.cell_lock_nr_scs = khz;
                             }
                         }
                     });
                 }
+            }
+            if let Some(active) = self.active_num_field {
+                ui.add_space(6.0);
+                self.ui_num_keypad(ui, lang, active);
             }
             ui.add_space(4.0);
             ui.label(
@@ -2037,6 +2222,22 @@ impl QmiApp {
 
         ui.add_space(8.0);
         card(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(tr(lang, "快捷服务:", "Svc:")).size(12.0).color(TEXT_DIM));
+                for (label, code) in [
+                    ("WDS", "0x01"),
+                    ("DMS", "0x02"),
+                    ("NAS", "0x03"),
+                    ("VOICE", "0x09"),
+                    ("UIM", "0x0b"),
+                ] {
+                    let on = self.raw_svc.trim().eq_ignore_ascii_case(code);
+                    if choice_button(ui, label, on, 54.0, 30.0) {
+                        self.raw_svc = code.to_owned();
+                    }
+                }
+            });
+            ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.label(tr(lang, "服务:", "Service:"));
                 ui.add(egui::TextEdit::singleline(&mut self.raw_svc).desired_width(64.0));
@@ -2274,6 +2475,21 @@ mod tests {
         let bad_ext = "/usr/share/fonts/foo.woff2\n0\nzh-cn\n";
         assert_eq!(parse_fc_match_output(bad_ext), None);
         assert_eq!(parse_fc_match_output(""), None);
+    }
+
+    #[test]
+    fn keypad_input_respects_max_len_del_and_clear() {
+        let mut buf = String::new();
+        for d in ["6", "3", "3", "9", "8", "4", "1", "9"] {
+            apply_keypad_action(&mut buf, d, NumField::Arfcn.max_len());
+        }
+        assert_eq!(buf, "6339841");
+        apply_keypad_action(&mut buf, "DEL", NumField::Arfcn.max_len());
+        assert_eq!(buf, "633984");
+        apply_keypad_action(&mut buf, "x", NumField::Arfcn.max_len());
+        assert_eq!(buf, "633984");
+        apply_keypad_action(&mut buf, "CLR", NumField::Arfcn.max_len());
+        assert!(buf.is_empty());
     }
 
     #[test]
