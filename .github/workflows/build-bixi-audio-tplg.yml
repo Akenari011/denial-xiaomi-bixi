@@ -1,0 +1,55 @@
+name: Build bixi audio tplg
+
+on:
+  workflow_dispatch:
+    inputs:
+      phonewave_branch:
+        description: "Branch in Akenari011/phonewave to build"
+        required: true
+        default: "bixi-audio-69"
+
+permissions:
+  contents: read
+
+jobs:
+  build-audio-tplg:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout Akenari011/phonewave
+        uses: actions/checkout@v4
+        with:
+          repository: Akenari011/phonewave
+          ref: ${{ inputs.phonewave_branch }}
+          fetch-depth: 1
+          path: phonewave
+
+      - name: Install m4 and alsa-utils
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y m4 alsa-utils
+
+      - name: Build audio topology
+        run: |
+          set -euo pipefail
+          m4 -I phonewave/services/audio/topology phonewave/devices/bixi/audio/Xiaomi-MIX-Flip-2.m4 > Xiaomi-MIX-Flip-2.conf
+          grep -Fq '"device40.sal1, , SECONDARY_TDM_RX_0 Audio Mixer"' Xiaomi-MIX-Flip-2.conf || {
+            echo "Expected quoted SECONDARY_TDM_RX_0 Audio Mixer line not found" >&2
+            exit 1
+          }
+          if grep -Fq '40 Audio Mixer' Xiaomi-MIX-Flip-2.conf; then
+            echo "Unexpected '40 Audio Mixer' in topology output" >&2
+            exit 1
+          fi
+          alsatplg -c Xiaomi-MIX-Flip-2.conf -o Xiaomi-MIX-Flip-2-tplg.bin
+          ls -lh Xiaomi-MIX-Flip-2.conf Xiaomi-MIX-Flip-2-tplg.bin
+          sha256sum Xiaomi-MIX-Flip-2.conf Xiaomi-MIX-Flip-2-tplg.bin
+
+      - name: Upload bixi-audio-tplg artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bixi-audio-tplg
+          path: |
+            Xiaomi-MIX-Flip-2-tplg.bin
+            Xiaomi-MIX-Flip-2.conf
+          if-no-files-found: error
