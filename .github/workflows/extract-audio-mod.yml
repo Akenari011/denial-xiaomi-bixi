@@ -1,0 +1,95 @@
+name: Extract snd-soc-sc8280xp.ko and publish
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "Actions run id that produced the bixi-kernel-devices-18 artifact"
+        required: true
+        default: "51369337512"
+      tag:
+        description: "Release tag to publish"
+        required: true
+        default: "bixi-audio-71"
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  extract-audio-mod:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Download bixi-kernel-devices-18 artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/k70
+          gh run download ${{ inputs.run_id }} -R ${{ github.repository }} -n bixi-kernel-devices-18 -D /tmp/k70
+          ls -la /tmp/k70
+
+      - name: Find and inspect snd-soc-sc8280xp.ko
+        id: find_ko
+        run: |
+          set -euo pipefail
+          command -v zstd >/dev/null 2>&1 || sudo apt-get install -y zstd
+          command -v modinfo >/dev/null 2>&1 || sudo apt-get install -y kmod
+
+          WORK=/tmp/k70-extract
+          rm -rf "$WORK"
+          mkdir -p "$WORK"
+
+          FOUND="$(find /tmp/k70 -type f \( -name 'snd-soc-sc8280xp.ko' -o -name 'snd-soc-sc8280xp.ko.zst' \) -print -quit)"
+
+          if [ -z "$FOUND" ]; then
+            echo "No loose module; scanning tar archives..."
+            while IFS= read -r -d '' ARCHIVE; do
+              echo "Archive: $ARCHIVE"
+              tar -xaf "$ARCHIVE" -C "$WORK" 2>/dev/null || tar --zstd -xf "$ARCHIVE" -C "$WORK" 2>/dev/null || true
+            done < <(find /tmp/k70 -type f \( -name '*.tar' -o -name '*.tar.gz' -o -name '*.tgz' -o -name '*.tar.xz' -o -name '*.tar.zst' \) -print0)
+            FOUND="$(find /tmp/k70 "$WORK" -type f \( -name 'snd-soc-sc8280xp.ko' -o -name 'snd-soc-sc8280xp.ko.zst' \) -print -quit)"
+          fi
+
+          if [ -z "$FOUND" ]; then
+            echo "ERROR: snd-soc-sc8280xp.ko not found" >&2
+            find /tmp/k70 -type f | head -200 >&2
+            exit 1
+          fi
+
+          case "$FOUND" in
+            *.ko.zst)
+              KO="$WORK/snd-soc-sc8280xp.ko"
+              zstd -d -f "$FOUND" -o "$KO"
+              ;;
+            *)
+              KO="$FOUND"
+              ;;
+          esac
+
+          echo "ko=$KO" >> "$GITHUB_OUTPUT"
+          echo "=== ls -lh ==="
+          ls -lh "$KO"
+          echo "=== modinfo ==="
+          modinfo "$KO" || true
+          echo "=== strings xiaomi/bixi ==="
+          strings "$KO" | grep -Ei 'xiaomi|bixi' | head -100 || true
+          echo "=== sha256sum ==="
+          sha256sum "$KO"
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${{ inputs.tag }}"
+          KO="${{ steps.find_ko.outputs.ko }}"
+          if gh release view "$TAG" -R "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$KO" -R "${{ github.repository }}" --clobber
+          else
+            gh release create "$TAG" "$KO" -R "${{ github.repository }}" \
+              --prerelease \
+              --title 'bixi-audio-71 (snd-soc-sc8280xp.ko DSP_A fix)' \
+              --notes 'Extracted directly from run ${{ inputs.run_id }}'
+          fi
