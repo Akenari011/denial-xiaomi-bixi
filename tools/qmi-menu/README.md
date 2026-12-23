@@ -7,10 +7,10 @@ Standalone pure-Rust QMI over QRTR debug tool and native Wayland touch GUI for D
 - **Pure-Rust QRTR + QMI protocol layer** (no `libqrtr` C library; supports unprivileged `AF_QIPCRTR=42` ephemeral ports):
   - `QMI_CTL (0x00)`: Allocate CID (`0x0022`) / Release CID (`0x0023`) + QMUX envelope codec
   - `DMS (0x02)`: Get Band Capabilities (`0x0045`), Get Operating Mode (`0x002D`)
-  - `NAS (0x03)`: Serving System (`0x0024`), System Info (`0x004D` distinguishing NR5G serving, NSA offered, DCNR restricted/unknown), RF Band Info (`0x0031`), Signal Info (`0x004F`), Cell Location Info (`0x0043`), Get/Set System Selection Preference (`0x0034` / `0x0033` with exact libqmi TLV IDs and `change_duration` `0x17` defaulting to `0x00` power-cycle safe mode)
+  - `NAS (0x03)`: Serving System (`0x0024`), System Info (`0x004D` distinguishing NR5G serving, NSA offered, DCNR restricted/unknown), RF Band Info (`0x0031` with multi-carrier CA summary & per-carrier BW pairing), optional LTE Cphy CA Info (`0x00AC` PCell/SCell states), Signal Info (`0x004F`), Cell Location Info (`0x0043`), Get/Set System Selection Preference (`0x0034` / `0x0033` with exact libqmi TLV IDs and `change_duration` `0x17` defaulting to `0x00` power-cycle safe mode)
   - Generic Raw QMI request / hex TLV parser and response decoder
-- **Touch GUI** (`eframe`/`egui` Wayland + glow, dark theme, large buttons, pure ASCII English labels):
-  - `Live`: Serving cell, PLMN, NR5G/DCNR status, RF bands, RSRP/RSRQ/SNR, cell location, auto-refresh, save diagnostic report to `~/qmi_diag.txt`
+- **Touch GUI** (`eframe`/`egui` Wayland + glow, dark theme, large buttons, Chinese default with auto-detected system CJK font and `EN/中文` toggle, automatic English fallback when no CJK font is installed):
+  - `Live` (`实时`): Serving cell, PLMN, NR5G/DCNR status, active carriers & CA summary (`0x0031` + optional `0x00AC`), RSRP/RSRQ/SNR, cell location, auto-refresh, save diagnostic report to `~/qmi_diag.txt`
   - `RAT/NR`: Auto / NR5G Only / NR5G+LTE / LTE Only, SA+NSA / SA / NSA, Voice Domain, Service Domain, Usage Setting, power-cycle safe default
   - `Bands`: Read hardware capabilities, LTE / NR-SA / NR-NSA toggle grids, Apply & Restore Hardware Defaults
   - `Raw QMI`: Custom service/msg/TLV sender with decoded TLV inspector

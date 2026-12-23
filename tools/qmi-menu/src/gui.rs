@@ -1,20 +1,25 @@
 //! Touch-friendly dark Wayland + glow GUI (eframe/egui) for bixi-qmi-menu.
-//! All visible labels are pure English ASCII to avoid missing-glyph boxes on Denial OS.
+//! Automatically detects a system CJK font for Chinese UI (default when found),
+//! with an EN/中文 toggle in the header and automatic English fallback to prevent tofu boxes.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, CornerRadius, RichText, Stroke, Vec2};
 
 use bixi_qmi_menu::bands::{
-    bands_to_mask_words, COMMON_LTE_BANDS, COMMON_NR_BANDS, NrMode, RatPreset,
+    bands_to_mask_words, dl_bandwidth_name, COMMON_LTE_BANDS, COMMON_NR_BANDS, NrMode, RatPreset,
 };
 use bixi_qmi_menu::dms::BandCapabilities;
 use bixi_qmi_menu::modem::{self, diag_default_path, format_snapshot, ModemSession, NetworkSnapshot};
-use bixi_qmi_menu::nas::{self, SelectionPreferences, SelectionUpdate};
+use bixi_qmi_menu::nas::{self, Nr5gState, SelectionPreferences, SelectionUpdate};
 use bixi_qmi_menu::qmi::{format_raw_response, parse_num_u16, parse_num_u32, parse_tlv_spec};
 
 const BG_DARK: Color32 = Color32::from_rgb(16, 18, 24);
@@ -27,6 +32,322 @@ const ERR_COLOR: Color32 = Color32::from_rgb(225, 82, 82);
 const OK_COLOR: Color32 = Color32::from_rgb(76, 199, 118);
 const BTN_IDLE: Color32 = Color32::from_rgb(38, 44, 58);
 const TEXT_DIM: Color32 = Color32::from_rgb(154, 164, 184);
+
+const CJK_FONT_CANDIDATES: &[&str] = &[
+    "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/noto-cjk/NotoSansCJKsc-Regular.otf",
+    "/usr/share/fonts/noto/NotoSansSC-Regular.otf",
+    "/usr/share/fonts/noto/NotoSansCJKsc-Regular.otf",
+    "/usr/share/fonts/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/adobe-source-han-sans/SourceHanSansSC-Regular.otf",
+    "/usr/share/fonts/adobe-source-han-sans/SourceHanSansCN-Regular.otf",
+    "/usr/share/fonts/wenquanyi/wqy-zenhei/wqy-zenhei.ttc",
+    "/usr/share/fonts/wenquanyi/wqy-microhei/wqy-microhei.ttc",
+    "/usr/share/fonts/TTF/NotoSansSC-Regular.otf",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-SC-Regular.otf",
+    "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+];
+
+const CJK_FONT_DIRS: &[&str] = &[
+    "/usr/share/fonts/noto-cjk",
+    "/usr/share/fonts/wenquanyi",
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lang {
+    Zh,
+    En,
+}
+
+#[inline]
+fn tr<'a>(lang: Lang, zh: &'a str, en: &'a str) -> &'a str {
+    match lang {
+        Lang::Zh => zh,
+        Lang::En => en,
+    }
+}
+
+fn is_supported_font_path(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref(),
+        Some("ttf" | "otf" | "ttc" | "otc")
+    )
+}
+
+/// Parse `fc-match -f '%{file}\n%{index}\n%{lang}' ':lang=zh'` output.
+/// Only accepts fonts whose reported `lang` list contains `zh` so Latin-only
+/// fontconfig fallbacks do not falsely enable Chinese mode.
+fn parse_fc_match_output(out: &str) -> Option<(PathBuf, u32)> {
+    let mut lines = out.lines();
+    let file = lines.next()?.trim();
+    let index_str = lines.next().unwrap_or("0").trim();
+    let lang_str = lines.next().unwrap_or("").trim().to_ascii_lowercase();
+    if file.is_empty() {
+        return None;
+    }
+    let has_zh = lang_str
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+        .any(|tok| tok == "zh" || tok.starts_with("zh-"));
+    if !has_zh {
+        return None;
+    }
+    let path = PathBuf::from(file);
+    if !is_supported_font_path(&path) {
+        return None;
+    }
+    let index = index_str.parse::<u32>().unwrap_or(0);
+    Some((path, index))
+}
+
+fn find_font_via_fc_match() -> Option<(PathBuf, u32)> {
+    for pattern in [":lang=zh-cn", ":lang=zh"] {
+        let output = Command::new("fc-match")
+            .args(["-f", "%{file}\n%{index}\n%{lang}", pattern])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        if let Some((path, index)) = parse_fc_match_output(&text) {
+            if path.is_file() {
+                return Some((path, index));
+            }
+        }
+    }
+    None
+}
+
+fn find_font_in_dir(dir: &Path, depth: u8) -> Option<PathBuf> {
+    let entries = fs::read_dir(dir).ok()?;
+    let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
+    paths.sort();
+    for p in paths {
+        if p.is_file() && is_supported_font_path(&p) {
+            return Some(p);
+        } else if p.is_dir() && depth > 0 {
+            if let Some(found) = find_font_in_dir(&p, depth - 1) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn detect_cjk_font() -> Option<(PathBuf, u32)> {
+    // Prefer fc-match first because it yields the exact SC face index for .ttc collections.
+    if let Some(found) = find_font_via_fc_match() {
+        return Some(found);
+    }
+    for cand in CJK_FONT_CANDIDATES {
+        let p = PathBuf::from(cand);
+        if p.is_file() && is_supported_font_path(&p) {
+            return Some((p, 0));
+        }
+    }
+    for dir in CJK_FONT_DIRS {
+        if let Some(p) = find_font_in_dir(Path::new(dir), 2) {
+            return Some((p, 0));
+        }
+    }
+    None
+}
+
+/// Load a detected system CJK font and append it to egui Proportional/Monospace families.
+/// Returns `Some(path)` on success, `None` when no usable CJK font exists.
+fn install_cjk_font(ctx: &egui::Context) -> Option<String> {
+    let (path, index) = detect_cjk_font()?;
+    let bytes = fs::read(&path).ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut fonts = egui::FontDefinitions::default();
+    let font_data = egui::FontData {
+        font: Cow::Owned(bytes),
+        index,
+        tweak: Default::default(),
+    };
+    fonts.font_data.insert("cjk".to_owned(), Arc::new(font_data));
+    if let Some(fam) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+        fam.push("cjk".to_owned());
+    }
+    if let Some(fam) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
+        fam.push("cjk".to_owned());
+    }
+    ctx.set_fonts(fonts);
+    Some(path.display().to_string())
+}
+
+fn tr_registration(lang: Lang, reg: u8) -> &'static str {
+    match lang {
+        Lang::Zh => match reg {
+            0 => "未注册",
+            1 => "已注册",
+            2 => "搜索中",
+            3 => "注册被拒",
+            4 => "未知",
+            _ => "其他",
+        },
+        Lang::En => nas::registration_name(reg),
+    }
+}
+
+fn tr_attach(lang: Lang, state: u8) -> &'static str {
+    match lang {
+        Lang::Zh => match state {
+            1 => "已附着",
+            2 => "未附着",
+            _ => "未知",
+        },
+        Lang::En => nas::attach_name(state),
+    }
+}
+
+fn tr_nr_short(lang: Lang, st: Nr5gState) -> &'static str {
+    match lang {
+        Lang::Zh => match st {
+            Nr5gState::Serving => "NR5G 服务中",
+            Nr5gState::NsaOfferedUnrestricted => "NSA 可用",
+            Nr5gState::NsaOfferedDcnrUnknown => "NSA (DCNR 未知)",
+            Nr5gState::NsaOfferedDcnrRestricted => "DCNR 受限",
+            Nr5gState::NotOffered => "无 NR5G",
+            Nr5gState::Unknown => "状态未知",
+        },
+        Lang::En => st.short_label(),
+    }
+}
+
+fn tr_nr_detail(lang: Lang, st: Nr5gState) -> &'static str {
+    match lang {
+        Lang::Zh => match st {
+            Nr5gState::Serving => "NR5G 活跃中 (SA 或 EN-DC)",
+            Nr5gState::NsaOfferedUnrestricted => "提供 NR5G NSA，DCNR 未受限",
+            Nr5gState::NsaOfferedDcnrUnknown => "提供 NR5G NSA，DCNR 未知",
+            Nr5gState::NsaOfferedDcnrRestricted => "提供 NR5G NSA，但 DCNR 受限",
+            Nr5gState::NotOffered => "未提供 NR5G (TLV 0x4e=0)",
+            Nr5gState::Unknown => "NR5G 状态未知 (TLV 0x4e 缺失)",
+        },
+        Lang::En => st.detail(),
+    }
+}
+
+fn tr_modem_mode(lang: Lang, mode: u8) -> &'static str {
+    match lang {
+        Lang::Zh => match mode {
+            0 => "在线",
+            1 => "飞行/低功耗",
+            2 => "工程测试",
+            3 => "离线",
+            4 => "重启中",
+            5 => "关机中",
+            6 => "持久低功耗",
+            7 => "仅模式低功耗",
+            _ => "未知",
+        },
+        Lang::En => bixi_qmi_menu::dms::operating_mode_name(mode),
+    }
+}
+
+fn tr_sim_reject(lang: Lang, v: Option<u32>) -> &'static str {
+    match lang {
+        Lang::Zh => match v {
+            Some(0) => "不可用",
+            Some(1) => "可用",
+            Some(2) => "CS 无效",
+            Some(3) => "PS 无效",
+            Some(4) => "CS+PS 均无效",
+            Some(_) => "其他",
+            None => "未知",
+        },
+        Lang::En => nas::sim_reject_name(v),
+    }
+}
+
+fn tr_rat_preset(lang: Lang, preset: RatPreset) -> &'static str {
+    match lang {
+        Lang::Zh => match preset {
+            RatPreset::Auto => "自动 (5G/4G/3G/2G)",
+            RatPreset::NrOnly => "仅 NR5G",
+            RatPreset::NrLte => "NR5G + LTE",
+            RatPreset::LteOnly => "仅 LTE",
+        },
+        Lang::En => preset.label(),
+    }
+}
+
+fn tr_voice_domain(lang: Lang, v: Option<u32>) -> &'static str {
+    match lang {
+        Lang::Zh => match v {
+            Some(nas::VOICE_CS_ONLY) => "仅 CS",
+            Some(nas::VOICE_PS_ONLY) => "仅 PS",
+            Some(nas::VOICE_CS_PREFERRED) => "CS 优先",
+            Some(nas::VOICE_PS_PREFERRED) => "PS 优先",
+            Some(_) => "未知",
+            None => "未设置",
+        },
+        Lang::En => nas::voice_domain_name(v),
+    }
+}
+
+fn tr_service_domain(lang: Lang, v: Option<u32>) -> &'static str {
+    match lang {
+        Lang::Zh => match v {
+            Some(nas::SERVICE_DOMAIN_CS_ONLY) => "仅 CS",
+            Some(nas::SERVICE_DOMAIN_PS_ONLY) => "仅 PS",
+            Some(nas::SERVICE_DOMAIN_CS_PS) => "CS + PS",
+            Some(nas::SERVICE_DOMAIN_PS_ATTACH) => "PS 附着",
+            Some(nas::SERVICE_DOMAIN_PS_DETACH) => "PS 去附着",
+            Some(_) => "未知",
+            None => "未设置",
+        },
+        Lang::En => nas::service_domain_name(v),
+    }
+}
+
+fn tr_usage(lang: Lang, v: Option<u32>) -> &'static str {
+    match lang {
+        Lang::Zh => match v {
+            Some(nas::USAGE_VOICE_CENTRIC) => "语音优先",
+            Some(nas::USAGE_DATA_CENTRIC) => "数据优先",
+            Some(nas::USAGE_UNKNOWN) => "未知",
+            Some(_) => "其他",
+            None => "未设置",
+        },
+        Lang::En => nas::usage_name(v),
+    }
+}
+
+fn tr_scell_state(lang: Lang, state: u32) -> &'static str {
+    match lang {
+        Lang::Zh => match state {
+            nas::SCELL_STATE_DECONFIGURED => "未配置",
+            nas::SCELL_STATE_DEACTIVATED => "未激活",
+            nas::SCELL_STATE_ACTIVATED => "已激活",
+            _ => "未知",
+        },
+        Lang::En => nas::scell_state_name(state),
+    }
+}
+
+fn tr_nr_mode_desc(lang: Lang, p: &SelectionPreferences) -> &'static str {
+    let raw = p.nr_mode_description();
+    match lang {
+        Lang::Zh => match raw {
+            "SA Only" => "仅 SA",
+            "NSA Only" => "仅 NSA",
+            "NR Disabled (empty masks)" => "NR 已禁用（空掩码）",
+            "Unknown" => "未知",
+            other => other,
+        },
+        Lang::En => raw,
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -59,11 +380,14 @@ impl AutoRefresh {
         }
     }
 
-    fn label(self) -> &'static str {
-        match self {
-            AutoRefresh::Off => "Auto: Off",
-            AutoRefresh::Sec2 => "Auto: 2s",
-            AutoRefresh::Sec5 => "Auto: 5s",
+    fn label(self, lang: Lang) -> &'static str {
+        match (lang, self) {
+            (Lang::Zh, AutoRefresh::Off) => "自动: 关",
+            (Lang::Zh, AutoRefresh::Sec2) => "自动: 2秒",
+            (Lang::Zh, AutoRefresh::Sec5) => "自动: 5秒",
+            (Lang::En, AutoRefresh::Off) => "Auto: Off",
+            (Lang::En, AutoRefresh::Sec2) => "Auto: 2s",
+            (Lang::En, AutoRefresh::Sec5) => "Auto: 5s",
         }
     }
 
@@ -181,6 +505,8 @@ fn spawn_worker(cmd_rx: Receiver<WorkerCmd>, ev_tx: Sender<WorkerEvent>) {
 struct QmiApp {
     cmd_tx: Sender<WorkerCmd>,
     ev_rx: Receiver<WorkerEvent>,
+    has_cjk_font: bool,
+    lang: Lang,
     tab: Tab,
     band_tab: BandTab,
     busy: bool,
@@ -219,19 +545,37 @@ struct QmiApp {
 
 impl QmiApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let cjk_font = install_cjk_font(&cc.egui_ctx);
+        let has_cjk_font = cjk_font.is_some();
+        let lang = if has_cjk_font { Lang::Zh } else { Lang::En };
         configure_theme(&cc.egui_ctx);
+
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (ev_tx, ev_rx) = mpsc::channel();
         spawn_worker(cmd_rx, ev_tx);
 
+        let status_msg = if has_cjk_font {
+            "正在通过 QRTR 连接基带...".to_owned()
+        } else {
+            "Connecting to modem via QRTR... (no CJK font found, using EN)".to_owned()
+        };
+        let raw_output = tr(
+            lang,
+            "点击“发送 Raw QMI”向基带发起请求。\nTLV 格式: 0x17:00 0x21:02000000 或原始十六进制字节。",
+            "Tap Send Raw QMI to query the modem.\nTLV format: 0x17:00 0x21:02000000 or raw hex bytes.",
+        )
+        .to_owned();
+
         let mut app = Self {
             cmd_tx,
             ev_rx,
+            has_cjk_font,
+            lang,
             tab: Tab::Live,
             band_tab: BandTab::Lte,
             busy: false,
             connected: false,
-            status_msg: "Connecting to modem via QRTR...".to_owned(),
+            status_msg,
             status_is_err: false,
             auto_refresh: AutoRefresh::Off,
             last_refresh: Instant::now(),
@@ -253,7 +597,7 @@ impl QmiApp {
             raw_msg: "0x0024".to_owned(),
             raw_tlvs: String::new(),
             raw_timeout_ms: "5000".to_owned(),
-            raw_output: "Tap Send Raw QMI to query the modem.\nTLV format: 0x17:00 0x21:02000000 or raw hex bytes.".to_owned(),
+            raw_output,
         };
         app.send_cmd(WorkerCmd::RefreshSnapshot);
         app
@@ -305,6 +649,7 @@ impl QmiApp {
     }
 
     fn drain_events(&mut self) {
+        let lang = self.lang;
         while let Ok(ev) = self.ev_rx.try_recv() {
             self.busy = false;
             match ev {
@@ -318,11 +663,14 @@ impl QmiApp {
                         self.prefs = Some(cloned);
                     }
                     self.snapshot = Some(snap);
-                    self.set_ok("Live network updated");
+                    self.set_ok(tr(lang, "实时网络已更新", "Live network updated"));
                 }
                 WorkerEvent::Snapshot(Err(e)) => {
                     self.connected = false;
-                    self.set_err(format!("Refresh failed: {e}"));
+                    self.set_err(match lang {
+                        Lang::Zh => format!("刷新失败: {e}"),
+                        Lang::En => format!("Refresh failed: {e}"),
+                    });
                 }
                 WorkerEvent::CapsAndPrefs { caps, prefs } => {
                     let mut parts = Vec::new();
@@ -330,11 +678,18 @@ impl QmiApp {
                     match caps {
                         Ok(c) => {
                             self.connected = true;
-                            parts.push(format!(
-                                "HW caps: {} LTE, {} NR",
-                                c.lte_bands.len(),
-                                c.nr5g_bands.len()
-                            ));
+                            parts.push(match lang {
+                                Lang::Zh => format!(
+                                    "硬件支持: {} LTE, {} NR",
+                                    c.lte_bands.len(),
+                                    c.nr5g_bands.len()
+                                ),
+                                Lang::En => format!(
+                                    "HW caps: {} LTE, {} NR",
+                                    c.lte_bands.len(),
+                                    c.nr5g_bands.len()
+                                ),
+                            });
                             if self.sel_lte_bands.is_empty() {
                                 self.sel_lte_bands = c.lte_bands.iter().copied().collect();
                             }
@@ -348,7 +703,10 @@ impl QmiApp {
                         }
                         Err(e) => {
                             any_err = true;
-                            parts.push(format!("Caps err: {e}"));
+                            parts.push(match lang {
+                                Lang::Zh => format!("读取频段失败: {e}"),
+                                Lang::En => format!("Caps err: {e}"),
+                            });
                         }
                     }
                     match prefs {
@@ -356,11 +714,14 @@ impl QmiApp {
                             self.connected = true;
                             self.sync_selections_from_prefs(&p);
                             self.prefs = Some(p);
-                            parts.push("prefs loaded".to_owned());
+                            parts.push(tr(lang, "已读取偏好", "prefs loaded").to_owned());
                         }
                         Err(e) => {
                             any_err = true;
-                            parts.push(format!("Prefs err: {e}"));
+                            parts.push(match lang {
+                                Lang::Zh => format!("读取偏好失败: {e}"),
+                                Lang::En => format!("Prefs err: {e}"),
+                            });
                         }
                     }
                     if any_err {
@@ -372,10 +733,16 @@ impl QmiApp {
                 WorkerEvent::Applied { label, result } => match result {
                     Ok(()) => {
                         self.connected = true;
-                        self.set_ok(format!("Applied: {label}"));
+                        self.set_ok(match lang {
+                            Lang::Zh => format!("已应用: {label}"),
+                            Lang::En => format!("Applied: {label}"),
+                        });
                         self.send_cmd(WorkerCmd::RefreshSnapshot);
                     }
-                    Err(e) => self.set_err(format!("Apply failed ({label}): {e}")),
+                    Err(e) => self.set_err(match lang {
+                        Lang::Zh => format!("应用失败 ({label}): {e}"),
+                        Lang::En => format!("Apply failed ({label}): {e}"),
+                    }),
                 },
                 WorkerEvent::Restored(Ok(c)) => {
                     self.connected = true;
@@ -388,39 +755,57 @@ impl QmiApp {
                     self.sel_nr_sa_bands = c.nr5g_bands.iter().copied().collect();
                     self.sel_nr_nsa_bands = c.nr5g_bands.iter().copied().collect();
                     self.caps = Some(c);
-                    self.set_ok("Restored hardware default bands & Auto RAT");
+                    self.set_ok(tr(
+                        lang,
+                        "已恢复硬件默认频段与自动模式",
+                        "Restored hardware default bands & Auto RAT",
+                    ));
                     self.send_cmd(WorkerCmd::RefreshSnapshot);
                 }
                 WorkerEvent::Restored(Err(e)) => {
-                    self.set_err(format!("Restore failed: {e}"));
+                    self.set_err(match lang {
+                        Lang::Zh => format!("恢复失败: {e}"),
+                        Lang::En => format!("Restore failed: {e}"),
+                    });
                 }
                 WorkerEvent::RawResult(Ok(text)) => {
                     self.connected = true;
                     self.raw_output = text;
-                    self.set_ok("Raw QMI response received");
+                    self.set_ok(tr(lang, "已收到 Raw QMI 响应", "Raw QMI response received"));
                 }
                 WorkerEvent::RawResult(Err(e)) => {
                     self.raw_output = format!("ERROR: {e}\n");
-                    self.set_err(format!("Raw QMI failed: {e}"));
+                    self.set_err(match lang {
+                        Lang::Zh => format!("Raw QMI 失败: {e}"),
+                        Lang::En => format!("Raw QMI failed: {e}"),
+                    });
                 }
             }
         }
     }
 
     fn save_diag(&mut self) {
+        let lang = self.lang;
         let Some(ref snap) = self.snapshot else {
-            self.set_err("No snapshot to save yet");
+            self.set_err(tr(lang, "暂无快照可保存", "No snapshot to save yet"));
             return;
         };
         let path = diag_default_path();
         let content = format_snapshot(snap);
         match fs::write(&path, content) {
-            Ok(()) => self.set_ok(format!("Saved diag to {}", path.display())),
-            Err(e) => self.set_err(format!("Save failed: {e}")),
+            Ok(()) => self.set_ok(match lang {
+                Lang::Zh => format!("已保存诊断到 {}", path.display()),
+                Lang::En => format!("Saved diag to {}", path.display()),
+            }),
+            Err(e) => self.set_err(match lang {
+                Lang::Zh => format!("保存失败: {e}"),
+                Lang::En => format!("Save failed: {e}"),
+            }),
         }
     }
 
     fn ui_header(&mut self, ui: &mut egui::Ui) {
+        let lang = self.lang;
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new("BIXI QMI MENU")
@@ -430,11 +815,11 @@ impl QmiApp {
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let (pill_text, pill_color) = if self.busy {
-                    ("BUSY", WARN_COLOR)
+                    (tr(lang, "忙碌", "BUSY"), WARN_COLOR)
                 } else if self.connected {
-                    ("MODEM OK", OK_COLOR)
+                    (tr(lang, "基带正常", "MODEM OK"), OK_COLOR)
                 } else {
-                    ("OFFLINE", ERR_COLOR)
+                    (tr(lang, "未连接", "OFFLINE"), ERR_COLOR)
                 };
                 egui::Frame::new()
                     .fill(pill_color.linear_multiply(0.22))
@@ -444,15 +829,38 @@ impl QmiApp {
                     .show(ui, |ui| {
                         ui.label(RichText::new(pill_text).size(12.0).strong().color(pill_color));
                     });
+
+                let toggle_label = match lang {
+                    Lang::Zh => "EN",
+                    Lang::En => if self.has_cjk_font { "中文" } else { "EN" },
+                };
+                let toggle_btn = egui::Button::new(
+                    RichText::new(toggle_label)
+                        .size(12.0)
+                        .strong()
+                        .color(if self.has_cjk_font { Color32::WHITE } else { TEXT_DIM }),
+                )
+                .fill(BTN_IDLE)
+                .stroke(Stroke::new(1.0_f32, CARD_BORDER))
+                .corner_radius(CornerRadius::same(12))
+                .min_size(Vec2::new(46.0, 24.0));
+                let resp = ui.add_enabled(self.has_cjk_font, toggle_btn);
+                if resp.clicked() {
+                    self.lang = match self.lang {
+                        Lang::Zh => Lang::En,
+                        Lang::En => Lang::Zh,
+                    };
+                }
             });
         });
         ui.add_space(6.0);
+        let lang = self.lang;
         ui.horizontal(|ui| {
             let w = (ui.available_width() - 18.0) / 4.0;
             for (tab, label) in [
-                (Tab::Live, "Live"),
-                (Tab::Mode, "RAT/NR"),
-                (Tab::Bands, "Bands"),
+                (Tab::Live, tr(lang, "实时", "Live")),
+                (Tab::Mode, tr(lang, "制式", "RAT/NR")),
+                (Tab::Bands, tr(lang, "频段", "Bands")),
                 (Tab::Raw, "Raw QMI"),
             ] {
                 let active = self.tab == tab;
@@ -477,9 +885,10 @@ impl QmiApp {
     }
 
     fn ui_live(&mut self, ui: &mut egui::Ui) {
+        let lang = self.lang;
         ui.horizontal(|ui| {
             let w = (ui.available_width() - 12.0) / 3.0;
-            if touch_button(ui, "Refresh", ACCENT_ACTIVE, w, 46.0) && !self.busy {
+            if touch_button(ui, tr(lang, "刷新", "Refresh"), ACCENT_ACTIVE, w, 46.0) && !self.busy {
                 self.send_cmd(WorkerCmd::RefreshSnapshot);
             }
             let auto_color = if self.auto_refresh == AutoRefresh::Off {
@@ -487,11 +896,11 @@ impl QmiApp {
             } else {
                 ACCENT_ACTIVE
             };
-            if touch_button(ui, self.auto_refresh.label(), auto_color, w, 46.0) {
+            if touch_button(ui, self.auto_refresh.label(lang), auto_color, w, 46.0) {
                 self.auto_refresh = self.auto_refresh.next();
                 self.last_refresh = Instant::now();
             }
-            if touch_button(ui, "Save Diag", BTN_IDLE, w, 46.0) {
+            if touch_button(ui, tr(lang, "保存诊断", "Save Diag"), BTN_IDLE, w, 46.0) {
                 self.save_diag();
             }
         });
@@ -499,11 +908,19 @@ impl QmiApp {
 
         let Some(snap) = self.snapshot.clone() else {
             card(ui, |ui| {
-                ui.label(RichText::new("No live data yet.").size(16.0).color(TEXT_DIM));
                 ui.label(
-                    RichText::new("Ensure QRTR/modem is active and tap Refresh.")
-                        .size(13.0)
+                    RichText::new(tr(lang, "暂无实时数据。", "No live data yet."))
+                        .size(16.0)
                         .color(TEXT_DIM),
+                );
+                ui.label(
+                    RichText::new(tr(
+                        lang,
+                        "请确认 QRTR/基带已就绪，然后点击刷新。",
+                        "Ensure QRTR/modem is active and tap Refresh.",
+                    ))
+                    .size(13.0)
+                    .color(TEXT_DIM),
                 );
             });
             return;
@@ -520,68 +937,159 @@ impl QmiApp {
                 );
                 ui.add_space(10.0);
                 ui.vertical(|ui| {
-                    let op = snap.serving.operator_name.as_deref().unwrap_or("No Operator");
+                    let op = snap
+                        .serving
+                        .operator_name
+                        .as_deref()
+                        .unwrap_or(tr(lang, "无运营商", "No Operator"));
                     ui.label(RichText::new(op).size(18.0).strong().color(Color32::WHITE));
                     let plmn = match (snap.serving.mcc, snap.serving.mnc) {
                         (Some(c), Some(n)) => format!("{c:03}-{n:02}"),
                         _ => "-".to_owned(),
                     };
                     ui.label(
-                        RichText::new(format!("PLMN {plmn} | {}", nr_state.short_label()))
+                        RichText::new(format!("PLMN {plmn} | {}", tr_nr_short(lang, nr_state)))
                             .size(13.0)
                             .color(ACCENT),
                     );
                 });
             });
             ui.add_space(6.0);
-            kv_row(ui, "Status", nas::registration_name(snap.serving.registration));
+            kv_row(ui, tr(lang, "注册状态", "Status"), tr_registration(lang, snap.serving.registration));
             kv_row(
                 ui,
-                "Attach",
+                tr(lang, "附着状态", "Attach"),
                 &format!(
                     "CS {} / PS {}",
-                    nas::attach_name(snap.serving.cs_attach),
-                    nas::attach_name(snap.serving.ps_attach)
+                    tr_attach(lang, snap.serving.cs_attach),
+                    tr_attach(lang, snap.serving.ps_attach)
                 ),
             );
-            kv_row(ui, "Radios", &nas::radio_names(&snap.serving.radios));
-            kv_row(ui, "NR5G / DCNR", nr_state.detail());
+            kv_row(ui, tr(lang, "无线制式", "Radios"), &nas::radio_names(&snap.serving.radios));
+            kv_row(ui, "NR5G / DCNR", tr_nr_detail(lang, nr_state));
             if let Some(m) = snap.operating_mode {
-                kv_row(ui, "Modem Mode", &format!("{} ({m})", bixi_qmi_menu::dms::operating_mode_name(m)));
+                kv_row(
+                    ui,
+                    tr(lang, "基带模式", "Modem Mode"),
+                    &format!("{} ({m})", tr_modem_mode(lang, m)),
+                );
             }
             if let Some(ref si) = snap.system_info {
-                kv_row(ui, "SIM Reject", nas::sim_reject_name(si.sim_reject_state));
+                kv_row(
+                    ui,
+                    tr(lang, "SIM 拒网", "SIM Reject"),
+                    tr_sim_reject(lang, si.sim_reject_state),
+                );
             }
             kv_row(
                 ui,
-                "Roaming",
+                tr(lang, "漫游", "Roaming"),
                 match snap.serving.roaming {
-                    Some(true) => "Yes",
-                    Some(false) => "Home",
-                    None => "Unknown",
+                    Some(true) => tr(lang, "漫游中", "Yes"),
+                    Some(false) => tr(lang, "归属网", "Home"),
+                    None => tr(lang, "未知", "Unknown"),
                 },
             );
         });
 
         ui.add_space(8.0);
         card(ui, |ui| {
-            section_title(ui, "ACTIVE RF BANDS");
-            if snap.rf_bands.is_empty() {
-                ui.label(RichText::new("No active RF band reported").color(TEXT_DIM));
+            section_title(ui, tr(lang, "活跃载波 / 载波聚合 (CA)", "ACTIVE CARRIERS / CA"));
+            let summary = nas::summarize_carriers(&snap.rf_bands);
+            let summary_text = match lang {
+                Lang::Zh => summary.format_zh(),
+                Lang::En => summary.format_en(),
+            };
+            let badge_color = if summary.is_ca() {
+                OK_COLOR
+            } else if summary.count == 1 {
+                ACCENT
             } else {
-                for b in &snap.rf_bands {
-                    kv_row(
-                        ui,
-                        &b.band_name,
-                        &format!("CH {}  |  BW {}", b.channel, b.bandwidth_name()),
+                TEXT_DIM
+            };
+            egui::Frame::new()
+                .fill(badge_color.linear_multiply(0.14))
+                .stroke(Stroke::new(1.0_f32, badge_color.linear_multiply(0.6)))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(egui::Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.label(RichText::new(summary_text).size(13.5).strong().color(badge_color));
+                });
+            ui.add_space(6.0);
+            if snap.rf_bands.is_empty() {
+                ui.label(
+                    RichText::new(tr(lang, "未上报活跃 RF 频段", "No active RF band reported"))
+                        .color(TEXT_DIM),
+                );
+            } else {
+                for (idx, b) in snap.rf_bands.iter().enumerate() {
+                    let role = if idx == 0 {
+                        "PCC".to_owned()
+                    } else {
+                        format!("SCC{idx}")
+                    };
+                    let role_color = if idx == 0 { ACCENT } else { OK_COLOR };
+                    ui.horizontal(|ui| {
+                        egui::Frame::new()
+                            .fill(role_color.linear_multiply(0.2))
+                            .stroke(Stroke::new(1.0_f32, role_color))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(egui::Margin::symmetric(6, 2))
+                            .show(ui, |ui| {
+                                ui.label(RichText::new(role).size(11.0).strong().color(role_color));
+                            });
+                        ui.label(
+                            RichText::new(format!("{} {}", nas::radio_name(b.radio), b.band_name))
+                                .size(13.0)
+                                .strong()
+                                .color(Color32::WHITE),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!("CH {}  |  {}", b.channel, b.bandwidth_name()))
+                                    .size(12.5)
+                                    .color(TEXT_DIM),
+                            );
+                        });
+                    });
+                    ui.add_space(2.0);
+                }
+            }
+
+            if let Some(ref ca) = snap.lte_ca_info {
+                if !ca.is_empty() {
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(tr(lang, "LTE CA 辅助详情 (0x00AC)", "LTE Cphy CA Info (0x00AC)"))
+                            .size(11.5)
+                            .strong()
+                            .color(TEXT_DIM),
                     );
+                    if let Some(ref p) = ca.pcell {
+                        kv_row(
+                            ui,
+                            &format!("PCell {}", p.band_name),
+                            &format!("PCI {} | CH {} | {}", p.pci, p.rx_channel, p.bandwidth_name()),
+                        );
+                    } else if let Some(bw) = ca.dl_bandwidth {
+                        kv_row(ui, "PCell DL BW", dl_bandwidth_name(bw));
+                    }
+                    for sc in &ca.scells {
+                        kv_row(
+                            ui,
+                            &format!("SCell{} {} [{}]", sc.index, sc.band_name, tr_scell_state(lang, sc.state)),
+                            &format!("PCI {} | CH {} | {}", sc.pci, sc.rx_channel, sc.bandwidth_name()),
+                        );
+                    }
                 }
             }
         });
 
         ui.add_space(8.0);
         card(ui, |ui| {
-            section_title(ui, "SIGNAL METRICS");
+            section_title(ui, tr(lang, "信号指标", "SIGNAL METRICS"));
             if let Some(ref sig) = snap.signal {
                 if let Some(pct) = sig.percent() {
                     let bar_color = if pct >= 60 {
@@ -591,9 +1099,13 @@ impl QmiApp {
                     } else {
                         ERR_COLOR
                     };
+                    let bar_text = match lang {
+                        Lang::Zh => format!("信号强度 {pct}%"),
+                        Lang::En => format!("Strength {pct}%"),
+                    };
                     ui.add(
                         egui::ProgressBar::new(pct as f32 / 100.0)
-                            .text(format!("Strength {pct}%"))
+                            .text(bar_text)
                             .fill(bar_color),
                     );
                     ui.add_space(4.0);
@@ -644,13 +1156,16 @@ impl QmiApp {
                     kv_row(ui, "GSM RSSI", &format!("{g} dBm"));
                 }
             } else {
-                ui.label(RichText::new("Signal info unavailable").color(TEXT_DIM));
+                ui.label(
+                    RichText::new(tr(lang, "信号信息不可用", "Signal info unavailable"))
+                        .color(TEXT_DIM),
+                );
             }
         });
 
         ui.add_space(8.0);
         card(ui, |ui| {
-            section_title(ui, "CELL LOCATION");
+            section_title(ui, tr(lang, "小区位置", "CELL LOCATION"));
             if let Some(ref cl) = snap.cell_location {
                 if let Some(ref nr) = cl.nr5g {
                     kv_row(ui, "NR Cell ID", &format!("{:#x}  PCI {}", nr.global_cell_id, nr.pci));
@@ -665,7 +1180,7 @@ impl QmiApp {
                 if let Some(ref l) = cl.lte {
                     kv_row(ui, "LTE Cell ID", &format!("{:#x}  PCI {}", l.global_cell_id, l.pci));
                     kv_row(ui, "LTE TAC / EARFCN", &format!("{}  /  {}", l.tac, l.earfcn));
-                    kv_row(ui, "LTE Neighbors", &l.neighbors.len().to_string());
+                    kv_row(ui, tr(lang, "LTE 邻区数", "LTE Neighbors"), &l.neighbors.len().to_string());
                 }
                 if let Some(ta) = cl.lte_timing_advance {
                     kv_row(ui, "LTE TA", &ta.to_string());
@@ -677,57 +1192,70 @@ impl QmiApp {
                     kv_row(ui, "GERAN CID / LAC", &format!("{} / {}", g.cell_id, g.lac));
                 }
             } else {
-                ui.label(RichText::new("Cell location unavailable").color(TEXT_DIM));
-            }
-        });
-    }
-
-    fn ui_duration_toggle(&mut self, ui: &mut egui::Ui) {
-        card(ui, |ui| {
-            ui.horizontal(|ui| {
-                let w = (ui.available_width() - 6.0) / 2.0;
-                if choice_button(ui, "Power-Cycle (Safe)", !self.permanent, w, 42.0) {
-                    self.permanent = false;
-                }
-                if choice_button(ui, "Permanent (NV)", self.permanent, w, 42.0) {
-                    self.permanent = true;
-                }
-            });
-            if self.permanent {
-                ui.add_space(4.0);
                 ui.label(
-                    RichText::new("WARNING: Permanent mode persists across modem restarts.")
-                        .size(12.0)
-                        .color(WARN_COLOR),
-                );
-            } else {
-                ui.label(
-                    RichText::new("Default safe mode (TLV 0x17=0x00): reverts on modem restart.")
-                        .size(12.0)
+                    RichText::new(tr(lang, "小区位置不可用", "Cell location unavailable"))
                         .color(TEXT_DIM),
                 );
             }
         });
     }
 
-    fn ui_mode(&mut self, ui: &mut egui::Ui) {
+    fn ui_duration_toggle(&mut self, ui: &mut egui::Ui) {
+        let lang = self.lang;
         card(ui, |ui| {
-            section_title(ui, "RAT PREFERENCE");
+            ui.horizontal(|ui| {
+                let w = (ui.available_width() - 6.0) / 2.0;
+                if choice_button(ui, tr(lang, "重启失效 (安全)", "Power-Cycle (Safe)"), !self.permanent, w, 42.0) {
+                    self.permanent = false;
+                }
+                if choice_button(ui, tr(lang, "永久保存 (NV)", "Permanent (NV)"), self.permanent, w, 42.0) {
+                    self.permanent = true;
+                }
+            });
+            if self.permanent {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(tr(
+                        lang,
+                        "警告: 永久模式将在基带重启后仍然生效。",
+                        "WARNING: Permanent mode persists across modem restarts.",
+                    ))
+                    .size(12.0)
+                    .color(WARN_COLOR),
+                );
+            } else {
+                ui.label(
+                    RichText::new(tr(
+                        lang,
+                        "默认安全模式 (TLV 0x17=0x00): 重启基带后自动还原。",
+                        "Default safe mode (TLV 0x17=0x00): reverts on modem restart.",
+                    ))
+                    .size(12.0)
+                    .color(TEXT_DIM),
+                );
+            }
+        });
+    }
+
+    fn ui_mode(&mut self, ui: &mut egui::Ui) {
+        let lang = self.lang;
+        card(ui, |ui| {
+            section_title(ui, tr(lang, "网络制式偏好 (RAT)", "RAT PREFERENCE"));
             let w = (ui.available_width() - 6.0) / 2.0;
             ui.horizontal(|ui| {
-                if choice_button(ui, RatPreset::Auto.label(), self.sel_rat == RatPreset::Auto, w, 48.0) {
+                if choice_button(ui, tr_rat_preset(lang, RatPreset::Auto), self.sel_rat == RatPreset::Auto, w, 48.0) {
                     self.sel_rat = RatPreset::Auto;
                 }
-                if choice_button(ui, RatPreset::NrOnly.label(), self.sel_rat == RatPreset::NrOnly, w, 48.0) {
+                if choice_button(ui, tr_rat_preset(lang, RatPreset::NrOnly), self.sel_rat == RatPreset::NrOnly, w, 48.0) {
                     self.sel_rat = RatPreset::NrOnly;
                 }
             });
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                if choice_button(ui, RatPreset::NrLte.label(), self.sel_rat == RatPreset::NrLte, w, 48.0) {
+                if choice_button(ui, tr_rat_preset(lang, RatPreset::NrLte), self.sel_rat == RatPreset::NrLte, w, 48.0) {
                     self.sel_rat = RatPreset::NrLte;
                 }
-                if choice_button(ui, RatPreset::LteOnly.label(), self.sel_rat == RatPreset::LteOnly, w, 48.0) {
+                if choice_button(ui, tr_rat_preset(lang, RatPreset::LteOnly), self.sel_rat == RatPreset::LteOnly, w, 48.0) {
                     self.sel_rat = RatPreset::LteOnly;
                 }
             });
@@ -735,19 +1263,19 @@ impl QmiApp {
 
         ui.add_space(8.0);
         card(ui, |ui| {
-            section_title(ui, "NR5G MODE (SA / NSA)");
+            section_title(ui, tr(lang, "NR5G 模式 (SA / NSA)", "NR5G MODE (SA / NSA)"));
             let w = (ui.available_width() - 18.0) / 4.0;
             ui.horizontal(|ui| {
                 if choice_button(ui, "SA+NSA", self.sel_nr == Some(NrMode::SaAndNsa), w, 44.0) {
                     self.sel_nr = Some(NrMode::SaAndNsa);
                 }
-                if choice_button(ui, "SA Only", self.sel_nr == Some(NrMode::SaOnly), w, 44.0) {
+                if choice_button(ui, tr(lang, "仅 SA", "SA Only"), self.sel_nr == Some(NrMode::SaOnly), w, 44.0) {
                     self.sel_nr = Some(NrMode::SaOnly);
                 }
-                if choice_button(ui, "NSA Only", self.sel_nr == Some(NrMode::NsaOnly), w, 44.0) {
+                if choice_button(ui, tr(lang, "仅 NSA", "NSA Only"), self.sel_nr == Some(NrMode::NsaOnly), w, 44.0) {
                     self.sel_nr = Some(NrMode::NsaOnly);
                 }
-                if choice_button(ui, "Unchanged", self.sel_nr.is_none(), w, 44.0) {
+                if choice_button(ui, tr(lang, "不改动", "Unchanged"), self.sel_nr.is_none(), w, 44.0) {
                     self.sel_nr = None;
                 }
             });
@@ -755,42 +1283,42 @@ impl QmiApp {
 
         ui.add_space(8.0);
         card(ui, |ui| {
-            section_title(ui, "VOICE DOMAIN");
+            section_title(ui, tr(lang, "语音域偏好", "VOICE DOMAIN"));
             let w = (ui.available_width() - 18.0) / 4.0;
             ui.horizontal(|ui| {
-                for (val, label) in [
-                    (nas::VOICE_PS_PREFERRED, "PS Pref"),
-                    (nas::VOICE_PS_ONLY, "PS Only"),
-                    (nas::VOICE_CS_PREFERRED, "CS Pref"),
-                    (nas::VOICE_CS_ONLY, "CS Only"),
+                for (val, zh, en) in [
+                    (nas::VOICE_PS_PREFERRED, "PS 优先", "PS Pref"),
+                    (nas::VOICE_PS_ONLY, "仅 PS", "PS Only"),
+                    (nas::VOICE_CS_PREFERRED, "CS 优先", "CS Pref"),
+                    (nas::VOICE_CS_ONLY, "仅 CS", "CS Only"),
                 ] {
-                    if choice_button(ui, label, self.sel_voice == val, w, 44.0) {
+                    if choice_button(ui, tr(lang, zh, en), self.sel_voice == val, w, 44.0) {
                         self.sel_voice = val;
                     }
                 }
             });
             ui.add_space(6.0);
-            section_title(ui, "SERVICE DOMAIN");
+            section_title(ui, tr(lang, "服务域偏好", "SERVICE DOMAIN"));
             let w3 = (ui.available_width() - 12.0) / 3.0;
             ui.horizontal(|ui| {
-                for (val, label) in [
-                    (nas::SERVICE_DOMAIN_CS_PS, "CS + PS"),
-                    (nas::SERVICE_DOMAIN_PS_ONLY, "PS Only"),
-                    (nas::SERVICE_DOMAIN_CS_ONLY, "CS Only"),
+                for (val, zh, en) in [
+                    (nas::SERVICE_DOMAIN_CS_PS, "CS + PS", "CS + PS"),
+                    (nas::SERVICE_DOMAIN_PS_ONLY, "仅 PS", "PS Only"),
+                    (nas::SERVICE_DOMAIN_CS_ONLY, "仅 CS", "CS Only"),
                 ] {
-                    if choice_button(ui, label, self.sel_domain == val, w3, 44.0) {
+                    if choice_button(ui, tr(lang, zh, en), self.sel_domain == val, w3, 44.0) {
                         self.sel_domain = val;
                     }
                 }
             });
             ui.add_space(6.0);
-            section_title(ui, "USAGE SETTING");
+            section_title(ui, tr(lang, "使用倾向", "USAGE SETTING"));
             let w2 = (ui.available_width() - 6.0) / 2.0;
             ui.horizontal(|ui| {
-                if choice_button(ui, "Data Centric", self.sel_usage == nas::USAGE_DATA_CENTRIC, w2, 44.0) {
+                if choice_button(ui, tr(lang, "数据优先", "Data Centric"), self.sel_usage == nas::USAGE_DATA_CENTRIC, w2, 44.0) {
                     self.sel_usage = nas::USAGE_DATA_CENTRIC;
                 }
-                if choice_button(ui, "Voice Centric", self.sel_usage == nas::USAGE_VOICE_CENTRIC, w2, 44.0) {
+                if choice_button(ui, tr(lang, "语音优先", "Voice Centric"), self.sel_usage == nas::USAGE_VOICE_CENTRIC, w2, 44.0) {
                     self.sel_usage = nas::USAGE_VOICE_CENTRIC;
                 }
             });
@@ -801,7 +1329,14 @@ impl QmiApp {
         ui.add_space(8.0);
 
         let full_w = ui.available_width();
-        if touch_button(ui, "APPLY RAT / NR / DOMAIN SETTINGS", ACCENT_ACTIVE, full_w, 52.0) && !self.busy {
+        if touch_button(
+            ui,
+            tr(lang, "应用制式 / NR / 域设置", "APPLY RAT / NR / DOMAIN SETTINGS"),
+            ACCENT_ACTIVE,
+            full_w,
+            52.0,
+        ) && !self.busy
+        {
             let mut update = SelectionUpdate {
                 mode_pref: Some(self.sel_rat.mode_mask()),
                 voice_domain: Some(self.sel_voice),
@@ -847,7 +1382,7 @@ impl QmiApp {
                 }
             }
             self.send_cmd(WorkerCmd::ApplyUpdate {
-                label: self.sel_rat.label().to_owned(),
+                label: tr_rat_preset(lang, self.sel_rat).to_owned(),
                 update,
             });
         }
@@ -855,23 +1390,31 @@ impl QmiApp {
         if let Some(ref p) = self.prefs {
             ui.add_space(8.0);
             card(ui, |ui| {
-                section_title(ui, "CURRENT MODEM PREFERENCES");
-                kv_row(ui, "Mode Pref", &p.mode_description());
-                kv_row(ui, "NR Mode", p.nr_mode_description());
-                kv_row(ui, "Voice Domain", nas::voice_domain_name(p.voice_domain));
-                kv_row(ui, "Service Domain", nas::service_domain_name(p.service_domain));
-                kv_row(ui, "Usage Setting", nas::usage_name(p.usage_setting));
+                section_title(ui, tr(lang, "当前基带偏好", "CURRENT MODEM PREFERENCES"));
+                kv_row(ui, tr(lang, "制式偏好", "Mode Pref"), &p.mode_description());
+                kv_row(ui, tr(lang, "NR 模式", "NR Mode"), tr_nr_mode_desc(lang, p));
+                kv_row(ui, tr(lang, "语音域", "Voice Domain"), tr_voice_domain(lang, p.voice_domain));
+                kv_row(ui, tr(lang, "服务域", "Service Domain"), tr_service_domain(lang, p.service_domain));
+                kv_row(ui, tr(lang, "使用倾向", "Usage Setting"), tr_usage(lang, p.usage_setting));
             });
         }
     }
 
     fn ui_bands(&mut self, ui: &mut egui::Ui) {
+        let lang = self.lang;
         ui.horizontal(|ui| {
             let w = (ui.available_width() - 6.0) / 2.0;
-            if touch_button(ui, "Read HW Caps", ACCENT_ACTIVE, w, 46.0) && !self.busy {
+            if touch_button(ui, tr(lang, "读取硬件频段", "Read HW Caps"), ACCENT_ACTIVE, w, 46.0) && !self.busy {
                 self.send_cmd(WorkerCmd::LoadCapsAndPrefs);
             }
-            if touch_button(ui, "Restore HW Defaults", Color32::from_rgb(108, 72, 32), w, 46.0) && !self.busy {
+            if touch_button(
+                ui,
+                tr(lang, "恢复硬件默认", "Restore HW Defaults"),
+                Color32::from_rgb(108, 72, 32),
+                w,
+                46.0,
+            ) && !self.busy
+            {
                 self.confirm_empty_band_lock = false;
                 self.send_cmd(WorkerCmd::RestoreDefaults {
                     permanent: self.permanent,
@@ -912,17 +1455,17 @@ impl QmiApp {
 
         card(ui, |ui| {
             ui.horizontal(|ui| {
-                if ui.button("Select All").clicked() {
+                if ui.button(tr(lang, "全选", "Select All")).clicked() {
                     let set = self.active_band_set_mut();
                     for &b in &available {
                         set.insert(b);
                     }
                     self.confirm_empty_band_lock = false;
                 }
-                if ui.button("Clear").clicked() {
+                if ui.button(tr(lang, "清空", "Clear")).clicked() {
                     self.active_band_set_mut().clear();
                 }
-                ui.checkbox(&mut self.show_common_bands, "Show Common List");
+                ui.checkbox(&mut self.show_common_bands, tr(lang, "显示常用列表", "Show Common List"));
             });
             ui.add_space(6.0);
             let cols = ((ui.available_width() / 76.0).floor() as usize).max(3);
@@ -956,13 +1499,17 @@ impl QmiApp {
             && self.sel_nr_nsa_bands.is_empty();
         if all_empty && self.confirm_empty_band_lock {
             ui.label(
-                RichText::new("All LTE/NR bands are empty! Tap Apply again to confirm.")
-                    .color(ERR_COLOR),
+                RichText::new(tr(
+                    lang,
+                    "所有 LTE/NR 频段均为空！再次点击“应用”以确认。",
+                    "All LTE/NR bands are empty! Tap Apply again to confirm.",
+                ))
+                .color(ERR_COLOR),
             );
         }
 
         let full_w = ui.available_width();
-        if touch_button(ui, "APPLY BAND LOCK", ACCENT_ACTIVE, full_w, 52.0) && !self.busy {
+        if touch_button(ui, tr(lang, "应用锁频", "APPLY BAND LOCK"), ACCENT_ACTIVE, full_w, 52.0) && !self.busy {
             if all_empty && !self.confirm_empty_band_lock {
                 self.confirm_empty_band_lock = true;
                 return;
@@ -978,10 +1525,11 @@ impl QmiApp {
                 permanent: self.permanent,
                 ..SelectionUpdate::default()
             };
-            self.send_cmd(WorkerCmd::ApplyUpdate {
-                label: format!("Band lock ({} LTE, {} SA, {} NSA)", lte.len(), sa.len(), nsa.len()),
-                update,
-            });
+            let label = match lang {
+                Lang::Zh => format!("锁频 ({} LTE, {} SA, {} NSA)", lte.len(), sa.len(), nsa.len()),
+                Lang::En => format!("Band lock ({} LTE, {} SA, {} NSA)", lte.len(), sa.len(), nsa.len()),
+            };
+            self.send_cmd(WorkerCmd::ApplyUpdate { label, update });
         }
     }
 
@@ -1002,13 +1550,15 @@ impl QmiApp {
     }
 
     fn ui_raw(&mut self, ui: &mut egui::Ui) {
+        let lang = self.lang;
         card(ui, |ui| {
-            section_title(ui, "QUICK PRESETS");
+            section_title(ui, tr(lang, "快捷指令预设", "QUICK PRESETS"));
             ui.horizontal_wrapped(|ui| {
                 for (label, svc, msg, tlvs) in [
                     ("Serving", "0x03", "0x0024", ""),
                     ("SysInfo", "0x03", "0x004d", ""),
                     ("RFBand", "0x03", "0x0031", ""),
+                    ("CA Info", "0x03", "0x00ac", ""),
                     ("Signal", "0x03", "0x004f", ""),
                     ("CellLoc", "0x03", "0x0043", ""),
                     ("GetSSP", "0x03", "0x0034", ""),
@@ -1027,15 +1577,23 @@ impl QmiApp {
         ui.add_space(8.0);
         card(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label("Service:");
-                ui.add(egui::TextEdit::singleline(&mut self.raw_svc).desired_width(70.0));
-                ui.label("Msg ID:");
-                ui.add(egui::TextEdit::singleline(&mut self.raw_msg).desired_width(86.0));
-                ui.label("Timeout ms:");
-                ui.add(egui::TextEdit::singleline(&mut self.raw_timeout_ms).desired_width(70.0));
+                ui.label(tr(lang, "服务:", "Service:"));
+                ui.add(egui::TextEdit::singleline(&mut self.raw_svc).desired_width(64.0));
+                ui.label(tr(lang, "消息:", "Msg ID:"));
+                ui.add(egui::TextEdit::singleline(&mut self.raw_msg).desired_width(80.0));
+                ui.label(tr(lang, "超时ms:", "Timeout ms:"));
+                ui.add(egui::TextEdit::singleline(&mut self.raw_timeout_ms).desired_width(64.0));
             });
             ui.add_space(6.0);
-            ui.label(RichText::new("TLVs (tag:hex pairs or raw wire hex):").size(12.0).color(TEXT_DIM));
+            ui.label(
+                RichText::new(tr(
+                    lang,
+                    "TLV 参数 (tag:hex 或原始 wire 十六进制):",
+                    "TLVs (tag:hex pairs or raw wire hex):",
+                ))
+                .size(12.0)
+                .color(TEXT_DIM),
+            );
             ui.add(
                 egui::TextEdit::multiline(&mut self.raw_tlvs)
                     .desired_rows(2)
@@ -1044,7 +1602,7 @@ impl QmiApp {
             );
             ui.add_space(6.0);
             let w = ui.available_width();
-            if touch_button(ui, "SEND RAW QMI", ACCENT_ACTIVE, w, 48.0) && !self.busy {
+            if touch_button(ui, tr(lang, "发送 Raw QMI", "SEND RAW QMI"), ACCENT_ACTIVE, w, 48.0) && !self.busy {
                 let parsed = (|| -> Result<(u32, u16, Vec<(u8, Vec<u8>)>, u64), String> {
                     let svc = parse_num_u32(&self.raw_svc).map_err(|e| e.to_string())?;
                     let msg = parse_num_u16(&self.raw_msg).map_err(|e| e.to_string())?;
@@ -1065,14 +1623,17 @@ impl QmiApp {
                             timeout_ms,
                         });
                     }
-                    Err(e) => self.set_err(format!("Input error: {e}")),
+                    Err(e) => self.set_err(match lang {
+                        Lang::Zh => format!("输入错误: {e}"),
+                        Lang::En => format!("Input error: {e}"),
+                    }),
                 }
             }
         });
 
         ui.add_space(8.0);
         card(ui, |ui| {
-            section_title(ui, "DECODED RESPONSE");
+            section_title(ui, tr(lang, "解码响应", "DECODED RESPONSE"));
             egui::ScrollArea::horizontal().show(ui, |ui| {
                 ui.add(
                     egui::TextEdit::multiline(&mut self.raw_output)
@@ -1191,7 +1752,10 @@ fn touch_button(ui: &mut egui::Ui, label: &str, fill: Color32, w: f32, h: f32) -
 
 fn choice_button(ui: &mut egui::Ui, label: &str, selected: bool, w: f32, h: f32) -> bool {
     let fill = if selected { ACCENT_ACTIVE } else { BTN_IDLE };
-    let stroke = Stroke::new(if selected { 2.0_f32 } else { 1.0_f32 }, if selected { ACCENT } else { CARD_BORDER });
+    let stroke = Stroke::new(
+        if selected { 2.0_f32 } else { 1.0_f32 },
+        if selected { ACCENT } else { CARD_BORDER },
+    );
     ui.add(
         egui::Button::new(
             RichText::new(label)
@@ -1221,4 +1785,41 @@ pub fn run() -> Result<(), eframe::Error> {
         options,
         Box::new(|cc| Ok(Box::new(QmiApp::new(cc)))),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_fc_match_output_and_rejects_non_zh_fallback() {
+        let ok = "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc\n2\nen|ja|ko|zh-cn|zh-tw\n";
+        assert_eq!(
+            parse_fc_match_output(ok),
+            Some((PathBuf::from("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc"), 2))
+        );
+
+        let ok_zh = "/usr/share/fonts/noto/NotoSansSC-Regular.otf\n0\nzh\n";
+        assert_eq!(
+            parse_fc_match_output(ok_zh),
+            Some((PathBuf::from("/usr/share/fonts/noto/NotoSansSC-Regular.otf"), 0))
+        );
+
+        // Latin-only fallback must NOT enable Chinese mode.
+        let fallback = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf\n0\nen|fr|de\n";
+        assert_eq!(parse_fc_match_output(fallback), None);
+
+        // Unsupported extension or empty file must be rejected.
+        let bad_ext = "/usr/share/fonts/foo.woff2\n0\nzh-cn\n";
+        assert_eq!(parse_fc_match_output(bad_ext), None);
+        assert_eq!(parse_fc_match_output(""), None);
+    }
+
+    #[test]
+    fn translation_helpers_switch_cleanly() {
+        assert_eq!(tr(Lang::Zh, "实时", "Live"), "实时");
+        assert_eq!(tr(Lang::En, "实时", "Live"), "Live");
+        assert_eq!(tr_scell_state(Lang::Zh, nas::SCELL_STATE_ACTIVATED), "已激活");
+        assert_eq!(tr_scell_state(Lang::En, nas::SCELL_STATE_ACTIVATED), "Activated");
+    }
 }

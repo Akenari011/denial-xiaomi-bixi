@@ -421,6 +421,47 @@ pub fn dl_bandwidth_name(bw: u32) -> &'static str {
     }
 }
 
+/// Numeric downlink bandwidth in MHz for exact libqmi `QmiNasDLBandwidth` values.
+pub fn dl_bandwidth_mhz(bw: u32) -> Option<f32> {
+    match bw {
+        0 => Some(1.4),
+        1 => Some(3.0),
+        2 => Some(5.0),
+        3 => Some(10.0),
+        4 => Some(15.0),
+        5 => Some(20.0),
+        6 => Some(5.0),
+        7 => Some(10.0),
+        8 => Some(15.0),
+        9 => Some(20.0),
+        10 => Some(25.0),
+        11 => Some(30.0),
+        12 => Some(40.0),
+        13 => Some(50.0),
+        14 => Some(60.0),
+        15 => Some(80.0),
+        16 => Some(90.0),
+        17 => Some(100.0),
+        18 => Some(200.0),
+        19 => Some(400.0),
+        20 => Some(0.2),
+        21 => Some(1.6),
+        22 => Some(5.0),
+        23 => Some(10.0),
+        24 => Some(70.0),
+        _ => None,
+    }
+}
+
+/// Format bandwidth in MHz without trailing `.0` for integer values.
+pub fn format_mhz(mhz: f32) -> String {
+    if (mhz - mhz.round()).abs() < 0.05 {
+        format!("{} MHz", mhz.round() as u32)
+    } else {
+        format!("{mhz:.1} MHz")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -490,5 +531,10 @@ mod tests {
         assert_eq!(NrMode::detect(&[1, 0, 0, 0, 0, 0, 0, 0], &[0; 8]), "SA Only");
         assert_eq!(NrMode::detect(&[0; 8], &[1, 0, 0, 0, 0, 0, 0, 0]), "NSA Only");
         assert_eq!(dl_bandwidth_name(17), "NR 100 MHz");
+        assert_eq!(dl_bandwidth_mhz(17), Some(100.0));
+        assert_eq!(dl_bandwidth_mhz(0), Some(1.4));
+        assert_eq!(dl_bandwidth_mhz(0xff), None);
+        assert_eq!(format_mhz(120.0), "120 MHz");
+        assert_eq!(format_mhz(1.4), "1.4 MHz");
     }
 }

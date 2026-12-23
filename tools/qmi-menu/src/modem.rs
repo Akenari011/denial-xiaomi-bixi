@@ -6,8 +6,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::bands::{format_band_list, rat_mode, RatPreset};
 use crate::dms::{self, BandCapabilities};
 use crate::nas::{
-    self, CellLocationInfo, Nr5gState, RfBandEntry, SelectionPreferences, SelectionUpdate,
-    ServingSystem, SignalInfo, SystemInfo, Technology,
+    self, CellLocationInfo, LteCaInfo, Nr5gState, RfBandEntry, SelectionPreferences,
+    SelectionUpdate, ServingSystem, SignalInfo, SystemInfo, Technology,
 };
 use crate::qmi::{service, Client, Error, Message};
 
@@ -21,6 +21,7 @@ pub struct NetworkSnapshot {
     pub serving: ServingSystem,
     pub system_info: Option<SystemInfo>,
     pub rf_bands: Vec<RfBandEntry>,
+    pub lte_ca_info: Option<LteCaInfo>,
     pub signal: Option<SignalInfo>,
     pub cell_location: Option<CellLocationInfo>,
     pub prefs: Option<SelectionPreferences>,
@@ -99,19 +100,58 @@ pub fn format_snapshot(snap: &NetworkSnapshot) -> String {
         ));
     }
 
-    s.push_str("\n--- Active RF Bands ---\n");
+    s.push_str("\n--- Active RF Bands (0x0031) ---\n");
+    let ca_summary = nas::summarize_carriers(&snap.rf_bands);
+    s.push_str(&format!("  Summary         : {}\n", ca_summary.format_en()));
     if snap.rf_bands.is_empty() {
         s.push_str("  (none reported)\n");
     } else {
-        for b in &snap.rf_bands {
+        for (idx, b) in snap.rf_bands.iter().enumerate() {
+            let role = if idx == 0 {
+                "PCC".to_owned()
+            } else {
+                format!("SCC{idx}")
+            };
             s.push_str(&format!(
-                "  {}  {} (enum {})  CH={}  BW={}\n",
+                "  [{role:<4}] {}  {} (enum {})  CH={}  BW={}\n",
                 nas::radio_name(b.radio),
                 b.band_name,
                 b.band_enum,
                 b.channel,
                 b.bandwidth_name()
             ));
+        }
+    }
+    if let Some(ca) = &snap.lte_ca_info {
+        if !ca.is_empty() {
+            s.push_str("\n--- LTE Cphy CA Info (0x00AC) ---\n");
+            if let Some(p) = &ca.pcell {
+                s.push_str(&format!(
+                    "  [PCell ] {} (enum {})  PCI={}  CH={}  BW={}\n",
+                    p.band_name,
+                    p.band_enum,
+                    p.pci,
+                    p.rx_channel,
+                    p.bandwidth_name()
+                ));
+            } else if let Some(bw) = ca.dl_bandwidth {
+                s.push_str(&format!(
+                    "  PCell DL BW     : {}\n",
+                    crate::bands::dl_bandwidth_name(bw)
+                ));
+            }
+            for sc in &ca.scells {
+                s.push_str(&format!(
+                    "  [SCell{}] {} (enum {})  PCI={}  CH={}  BW={}  State={}\n",
+                    sc.index,
+                    sc.band_name,
+                    sc.band_enum,
+                    sc.pci,
+                    sc.rx_channel,
+                    sc.bandwidth_name(),
+                    nas::scell_state_name(sc.state)
+                ));
+            }
         }
     }
 
@@ -278,6 +318,13 @@ impl ModemSession {
                 Vec::new()
             }
         };
+        let lte_ca_info = match nas::get_lte_cphy_ca_info(&self.nas) {
+            Ok(ca) => ca,
+            Err(e) => {
+                warnings.push(format!("NAS LTE CA info: {e}"));
+                None
+            }
+        };
         let signal = match nas::get_signal_info(&self.nas) {
             Ok(sig) => sig,
             Err(e) => {
@@ -306,6 +353,7 @@ impl ModemSession {
             serving,
             system_info,
             rf_bands,
+            lte_ca_info,
             signal,
             cell_location,
             prefs,
@@ -405,13 +453,41 @@ mod tests {
                 dcnr_restricted: Some(0),
                 sim_reject_state: Some(1),
             }),
-            rf_bands: vec![RfBandEntry {
-                radio: nas::RADIO_5GNR,
-                band_enum: 269,
-                band_name: "NR n78".to_owned(),
-                channel: 633984,
-                bandwidth: Some(17),
-            }],
+            rf_bands: vec![
+                RfBandEntry {
+                    radio: nas::RADIO_5GNR,
+                    band_enum: 269,
+                    band_name: "NR n78".to_owned(),
+                    channel: 633984,
+                    bandwidth: Some(17),
+                },
+                RfBandEntry {
+                    radio: nas::RADIO_5GNR,
+                    band_enum: 257,
+                    band_name: "NR n28".to_owned(),
+                    channel: 155570,
+                    bandwidth: Some(9),
+                },
+            ],
+            lte_ca_info: Some(LteCaInfo {
+                dl_bandwidth: Some(5),
+                pcell: Some(nas::LteCaPCell {
+                    pci: 321,
+                    rx_channel: 1650,
+                    bandwidth: 5,
+                    band_enum: 122,
+                    band_name: "LTE B3".to_owned(),
+                }),
+                scells: vec![nas::LteCaSCell {
+                    index: 1,
+                    pci: 322,
+                    rx_channel: 100,
+                    bandwidth: 4,
+                    band_enum: 120,
+                    band_name: "LTE B1".to_owned(),
+                    state: nas::SCELL_STATE_ACTIVATED,
+                }],
+            }),
             signal: Some(SignalInfo {
                 nr_rsrp_dbm: Some(-90),
                 nr_rsrq_db: Some(-10),
@@ -436,6 +512,13 @@ mod tests {
         assert!(text.contains("China Telecom"));
         assert!(text.contains("NR n78"));
         assert!(text.contains("NR 100 MHz"));
+        assert!(text.contains("NR n28"));
+        assert!(text.contains("CA: 2 carriers, total 120 MHz"));
+        assert!(text.contains("[PCC ]"));
+        assert!(text.contains("[SCC1]"));
+        assert!(text.contains("LTE Cphy CA Info (0x00AC)"));
+        assert!(text.contains("[SCell1]"));
+        assert!(text.contains("Activated"));
         assert!(text.contains("SA + NSA"));
         assert!(text.contains("PS Preferred"));
     }

@@ -5,10 +5,10 @@
 use std::time::Duration;
 
 use crate::bands::{
-    active_band_name, bands_to_mask_words, decode_mask_le, dl_bandwidth_name, encode_mask_le,
-    mask64_to_bands, mask_words_to_bands, rat_mode, NrMode,
+    active_band_name, bands_to_mask_words, decode_mask_le, dl_bandwidth_mhz, dl_bandwidth_name,
+    encode_mask_le, format_mhz, mask64_to_bands, mask_words_to_bands, rat_mode, NrMode,
 };
-use crate::qmi::{Client, Error, Message, ERR_INFO_UNAVAILABLE};
+use crate::qmi::{Client, Error, Message, ERR_INFO_UNAVAILABLE, ERR_NOT_SUPPORTED};
 
 pub const GET_RF_BAND_INFO: u16 = 0x0031;
 pub const SET_SYSTEM_SELECTION_PREFERENCE: u16 = 0x0033;
@@ -17,6 +17,7 @@ pub const GET_CELL_LOCATION_INFO: u16 = 0x0043;
 pub const GET_SERVING_SYSTEM: u16 = 0x0024;
 pub const GET_SYSTEM_INFO: u16 = 0x004d;
 pub const GET_SIGNAL_INFO: u16 = 0x004f;
+pub const GET_LTE_CPHY_CA_INFO: u16 = 0x00ac;
 
 const TIMEOUT: Duration = Duration::from_secs(8);
 
@@ -424,10 +425,129 @@ impl RfBandEntry {
     pub fn bandwidth_name(&self) -> &'static str {
         self.bandwidth.map(dl_bandwidth_name).unwrap_or("-")
     }
+
+    pub fn bandwidth_mhz(&self) -> Option<f32> {
+        self.bandwidth.and_then(dl_bandwidth_mhz)
+    }
+}
+
+/// Aggregate carrier count and total downlink bandwidth summary.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CarrierSummary {
+    pub count: usize,
+    pub total_mhz: f32,
+    pub known_bw_count: usize,
+    pub unknown_bw_count: usize,
+}
+
+impl CarrierSummary {
+    pub fn is_ca(&self) -> bool {
+        self.count >= 2
+    }
+
+    pub fn format_en(&self) -> String {
+        match self.count {
+            0 => "No active carriers".to_owned(),
+            1 => {
+                if self.known_bw_count == 1 {
+                    format!("Single carrier, {}", format_mhz(self.total_mhz))
+                } else {
+                    "Single carrier".to_owned()
+                }
+            }
+            n => {
+                if self.unknown_bw_count == 0 {
+                    format!("CA: {n} carriers, total {}", format_mhz(self.total_mhz))
+                } else if self.known_bw_count > 0 {
+                    format!(
+                        "CA: {n} carriers, {} known ({} unknown)",
+                        format_mhz(self.total_mhz),
+                        self.unknown_bw_count
+                    )
+                } else {
+                    format!("CA: {n} carriers")
+                }
+            }
+        }
+    }
+
+    pub fn format_zh(&self) -> String {
+        match self.count {
+            0 => "无活跃载波".to_owned(),
+            1 => {
+                if self.known_bw_count == 1 {
+                    format!("单载波，{}", format_mhz(self.total_mhz))
+                } else {
+                    "单载波".to_owned()
+                }
+            }
+            n => {
+                if self.unknown_bw_count == 0 {
+                    format!("CA 聚合：{n} 载波，总带宽 {}", format_mhz(self.total_mhz))
+                } else if self.known_bw_count > 0 {
+                    format!(
+                        "CA 聚合：{n} 载波，已知 {}（{} 个带宽未知）",
+                        format_mhz(self.total_mhz),
+                        self.unknown_bw_count
+                    )
+                } else {
+                    format!("CA 聚合：{n} 载波")
+                }
+            }
+        }
+    }
+}
+
+pub fn summarize_carriers(bands: &[RfBandEntry]) -> CarrierSummary {
+    let mut total_mhz = 0.0_f32;
+    let mut known_bw_count = 0usize;
+    let mut unknown_bw_count = 0usize;
+    for b in bands {
+        if let Some(mhz) = b.bandwidth_mhz() {
+            total_mhz += mhz;
+            known_bw_count += 1;
+        } else {
+            unknown_bw_count += 1;
+        }
+    }
+    CarrierSummary {
+        count: bands.len(),
+        total_mhz,
+        known_bw_count,
+        unknown_bw_count,
+    }
+}
+
+/// Pair each active carrier with its bandwidth from TLV 0x12.
+/// Uses 1:1 pairing when counts and radios match; otherwise consumes entries
+/// FIFO per radio interface so same-RAT CA never duplicates the first carrier BW.
+fn assign_bandwidths(entries: &mut [RfBandEntry], bw_list: &[(u8, u32)]) {
+    let exact_order = bw_list.len() == entries.len()
+        && bw_list
+            .iter()
+            .zip(entries.iter())
+            .all(|((r, _), e)| *r == e.radio);
+    if exact_order {
+        for (entry, (_, bw)) in entries.iter_mut().zip(bw_list.iter()) {
+            entry.bandwidth = Some(*bw);
+        }
+        return;
+    }
+    let mut used = vec![false; bw_list.len()];
+    for entry in entries.iter_mut() {
+        if let Some((idx, (_, bw))) = bw_list
+            .iter()
+            .enumerate()
+            .find(|(i, (r, _))| !used[*i] && *r == entry.radio)
+        {
+            used[idx] = true;
+            entry.bandwidth = Some(*bw);
+        }
+    }
 }
 
 pub fn parse_rf_band_info(msg: &Message) -> Result<Vec<RfBandEntry>, Error> {
-    let mut bw_map: Vec<(u8, u32)> = Vec::new();
+    let mut bw_list: Vec<(u8, u32)> = Vec::new();
     if let Some(bwl) = msg.tlv(0x12) {
         if !bwl.is_empty() {
             let count = bwl[0] as usize;
@@ -438,7 +558,7 @@ pub fn parse_rf_band_info(msg: &Message) -> Result<Vec<RfBandEntry>, Error> {
                 let off = 1 + i * 5;
                 let radio = bwl[off];
                 let bw = u32::from_le_bytes(bwl[off + 1..off + 5].try_into().unwrap());
-                bw_map.push((radio, bw));
+                bw_list.push((radio, bw));
             }
         }
     }
@@ -457,15 +577,15 @@ pub fn parse_rf_band_info(msg: &Message) -> Result<Vec<RfBandEntry>, Error> {
             let radio = ext[off];
             let band_enum = u16::from_le_bytes([ext[off + 1], ext[off + 2]]);
             let channel = u32::from_le_bytes(ext[off + 3..off + 7].try_into().unwrap());
-            let bandwidth = bw_map.iter().find(|(r, _)| *r == radio).map(|(_, bw)| *bw);
             entries.push(RfBandEntry {
                 radio,
                 band_enum,
                 band_name: active_band_name(band_enum),
                 channel,
-                bandwidth,
+                bandwidth: None,
             });
         }
+        assign_bandwidths(&mut entries, &bw_list);
         return Ok(entries);
     }
 
@@ -482,15 +602,15 @@ pub fn parse_rf_band_info(msg: &Message) -> Result<Vec<RfBandEntry>, Error> {
             let radio = list[off];
             let band_enum = u16::from_le_bytes([list[off + 1], list[off + 2]]);
             let channel = u16::from_le_bytes([list[off + 3], list[off + 4]]) as u32;
-            let bandwidth = bw_map.iter().find(|(r, _)| *r == radio).map(|(_, bw)| *bw);
             entries.push(RfBandEntry {
                 radio,
                 band_enum,
                 band_name: active_band_name(band_enum),
                 channel,
-                bandwidth,
+                bandwidth: None,
             });
         }
+        assign_bandwidths(&mut entries, &bw_list);
     }
     Ok(entries)
 }
@@ -499,6 +619,169 @@ pub fn get_rf_band_info(nas: &Client) -> Result<Vec<RfBandEntry>, Error> {
     match nas.call(Message::request(GET_RF_BAND_INFO), TIMEOUT) {
         Ok(reply) => parse_rf_band_info(&reply),
         Err(Error::Qmi(ERR_INFO_UNAVAILABLE)) => Ok(Vec::new()),
+        Err(e) => Err(e),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Get LTE Cphy CA Info (0x00AC) - optional auxiliary LTE carrier aggregation
+// ---------------------------------------------------------------------------
+
+pub const SCELL_STATE_DECONFIGURED: u32 = 0;
+pub const SCELL_STATE_DEACTIVATED: u32 = 1;
+pub const SCELL_STATE_ACTIVATED: u32 = 2;
+
+pub fn scell_state_name(state: u32) -> &'static str {
+    match state {
+        SCELL_STATE_DECONFIGURED => "Deconfigured",
+        SCELL_STATE_DEACTIVATED => "Deactivated",
+        SCELL_STATE_ACTIVATED => "Activated",
+        _ => "Unknown",
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LteCaPCell {
+    pub pci: u16,
+    pub rx_channel: u16,
+    pub bandwidth: u32,
+    pub band_enum: u16,
+    pub band_name: String,
+}
+
+impl LteCaPCell {
+    pub fn bandwidth_name(&self) -> &'static str {
+        dl_bandwidth_name(self.bandwidth)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LteCaSCell {
+    pub index: u8,
+    pub pci: u16,
+    pub rx_channel: u16,
+    pub bandwidth: u32,
+    pub band_enum: u16,
+    pub band_name: String,
+    pub state: u32,
+}
+
+impl LteCaSCell {
+    pub fn bandwidth_name(&self) -> &'static str {
+        dl_bandwidth_name(self.bandwidth)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LteCaInfo {
+    /// TLV 0x11: Primary cell DL bandwidth enum (optional fallback).
+    pub dl_bandwidth: Option<u32>,
+    /// TLV 0x13: Phy CA Agg PCell Info.
+    pub pcell: Option<LteCaPCell>,
+    /// TLV 0x15 (preferred multi-SCell array) or TLV 0x12 (+ optional 0x14 index).
+    pub scells: Vec<LteCaSCell>,
+}
+
+impl LteCaInfo {
+    pub fn is_empty(&self) -> bool {
+        self.dl_bandwidth.is_none() && self.pcell.is_none() && self.scells.is_empty()
+    }
+}
+
+pub fn parse_lte_cphy_ca_info(msg: &Message) -> Result<LteCaInfo, Error> {
+    let dl_bandwidth = match msg.tlv(0x11) {
+        Some(b) if b.len() == 4 => Some(u32::from_le_bytes(b.try_into().unwrap())),
+        _ => None,
+    };
+
+    let pcell = match msg.tlv(0x13) {
+        Some(b) if b.len() >= 10 => {
+            let pci = u16::from_le_bytes([b[0], b[1]]);
+            let rx_channel = u16::from_le_bytes([b[2], b[3]]);
+            let bandwidth = u32::from_le_bytes(b[4..8].try_into().unwrap());
+            let band_enum = u16::from_le_bytes([b[8], b[9]]);
+            Some(LteCaPCell {
+                pci,
+                rx_channel,
+                bandwidth,
+                band_enum,
+                band_name: active_band_name(band_enum),
+            })
+        }
+        Some(_) => return Err(Error::Malformed("truncated LTE CA PCell TLV 0x13")),
+        None => None,
+    };
+
+    let mut scells = Vec::new();
+    if let Some(arr) = msg.tlv(0x15) {
+        if !arr.is_empty() {
+            let count = arr[0] as usize;
+            if arr.len() < 1 + count * 15 {
+                return Err(Error::Malformed("truncated LTE CA SCells TLV 0x15"));
+            }
+            for i in 0..count {
+                let off = 1 + i * 15;
+                let pci = u16::from_le_bytes([arr[off], arr[off + 1]]);
+                let rx_channel = u16::from_le_bytes([arr[off + 2], arr[off + 3]]);
+                let bandwidth = u32::from_le_bytes(arr[off + 4..off + 8].try_into().unwrap());
+                let band_enum = u16::from_le_bytes([arr[off + 8], arr[off + 9]]);
+                let state = u32::from_le_bytes(arr[off + 10..off + 14].try_into().unwrap());
+                let index = arr[off + 14];
+                scells.push(LteCaSCell {
+                    index,
+                    pci,
+                    rx_channel,
+                    bandwidth,
+                    band_enum,
+                    band_name: active_band_name(band_enum),
+                    state,
+                });
+            }
+        }
+    } else if let Some(s) = msg.tlv(0x12) {
+        if s.len() < 14 {
+            return Err(Error::Malformed("truncated LTE CA SCell TLV 0x12"));
+        }
+        let pci = u16::from_le_bytes([s[0], s[1]]);
+        let rx_channel = u16::from_le_bytes([s[2], s[3]]);
+        let bandwidth = u32::from_le_bytes(s[4..8].try_into().unwrap());
+        let band_enum = u16::from_le_bytes([s[8], s[9]]);
+        let state = u32::from_le_bytes(s[10..14].try_into().unwrap());
+        let index = match msg.tlv(0x14) {
+            Some(&[idx]) => idx,
+            _ => 1,
+        };
+        scells.push(LteCaSCell {
+            index,
+            pci,
+            rx_channel,
+            bandwidth,
+            band_enum,
+            band_name: active_band_name(band_enum),
+            state,
+        });
+    }
+
+    Ok(LteCaInfo {
+        dl_bandwidth,
+        pcell,
+        scells,
+    })
+}
+
+/// Optional query for LTE carrier aggregation details (0x00AC).
+/// Returns `Ok(None)` when unavailable or unsupported (e.g. NR5G SA-only).
+pub fn get_lte_cphy_ca_info(nas: &Client) -> Result<Option<LteCaInfo>, Error> {
+    match nas.call(Message::request(GET_LTE_CPHY_CA_INFO), TIMEOUT) {
+        Ok(reply) => {
+            let info = parse_lte_cphy_ca_info(&reply)?;
+            if info.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(info))
+            }
+        }
+        Err(Error::Qmi(ERR_INFO_UNAVAILABLE | ERR_NOT_SUPPORTED)) => Ok(None),
         Err(e) => Err(e),
     }
 }
@@ -1234,5 +1517,131 @@ mod tests {
 
         let perm = SelectionUpdate { permanent: true, ..upd };
         assert_eq!(perm.to_message().tlv(0x17), Some(&[CHANGE_PERMANENT][..]));
+    }
+
+    #[test]
+    fn parses_same_rat_ca_bandwidths_without_duplication() {
+        let mut ext = vec![2u8];
+        ext.push(RADIO_5GNR);
+        ext.extend_from_slice(&269u16.to_le_bytes()); // n78
+        ext.extend_from_slice(&633984u32.to_le_bytes());
+        ext.push(RADIO_5GNR);
+        ext.extend_from_slice(&257u16.to_le_bytes()); // n28
+        ext.extend_from_slice(&155570u32.to_le_bytes());
+
+        let mut bwl = vec![2u8];
+        bwl.push(RADIO_5GNR);
+        bwl.extend_from_slice(&17u32.to_le_bytes()); // NR 100 MHz
+        bwl.push(RADIO_5GNR);
+        bwl.extend_from_slice(&9u32.to_le_bytes()); // NR 20 MHz
+
+        let msg = Message::response(1, GET_RF_BAND_INFO)
+            .with_ok_result()
+            .with(0x11, ext)
+            .with(0x12, bwl);
+        let bands = parse_rf_band_info(&msg).unwrap();
+        assert_eq!(bands.len(), 2);
+        assert_eq!(bands[0].bandwidth_name(), "NR 100 MHz");
+        assert_eq!(bands[1].bandwidth_name(), "NR 20 MHz");
+
+        let summary = summarize_carriers(&bands);
+        assert!(summary.is_ca());
+        assert_eq!(summary.count, 2);
+        assert!((summary.total_mhz - 120.0).abs() < 0.01);
+        assert_eq!(summary.format_en(), "CA: 2 carriers, total 120 MHz");
+        assert!(summary.format_zh().contains("120 MHz"));
+        assert!(summary.format_zh().contains("2"));
+
+        // Single BW entry for 2 same-RAT carriers must NOT double-count.
+        let mut ext2 = vec![2u8];
+        ext2.push(RADIO_5GNR);
+        ext2.extend_from_slice(&269u16.to_le_bytes());
+        ext2.extend_from_slice(&633984u32.to_le_bytes());
+        ext2.push(RADIO_5GNR);
+        ext2.extend_from_slice(&257u16.to_le_bytes());
+        ext2.extend_from_slice(&155570u32.to_le_bytes());
+        let mut bwl1 = vec![1u8];
+        bwl1.push(RADIO_5GNR);
+        bwl1.extend_from_slice(&17u32.to_le_bytes());
+        let msg_partial = Message::response(2, GET_RF_BAND_INFO)
+            .with_ok_result()
+            .with(0x11, ext2)
+            .with(0x12, bwl1);
+        let bands_partial = parse_rf_band_info(&msg_partial).unwrap();
+        assert_eq!(bands_partial[0].bandwidth_mhz(), Some(100.0));
+        assert_eq!(bands_partial[1].bandwidth_mhz(), None);
+        let sum_partial = summarize_carriers(&bands_partial);
+        assert_eq!(sum_partial.format_en(), "CA: 2 carriers, 100 MHz known (1 unknown)");
+
+        // Single carrier summary.
+        let single = summarize_carriers(&bands_partial[..1]);
+        assert!(!single.is_ca());
+        assert_eq!(single.format_en(), "Single carrier, 100 MHz");
+        assert_eq!(summarize_carriers(&[]).format_en(), "No active carriers");
+    }
+
+    #[test]
+    fn parses_lte_cphy_ca_info_multi_and_legacy() {
+        let mut pcell = Vec::new();
+        pcell.extend_from_slice(&321u16.to_le_bytes()); // PCI
+        pcell.extend_from_slice(&1650u16.to_le_bytes()); // RX CH
+        pcell.extend_from_slice(&5u32.to_le_bytes()); // 20 MHz
+        pcell.extend_from_slice(&122u16.to_le_bytes()); // LTE B3
+
+        let mut scells = vec![2u8];
+        // SCell #1: LTE B1, 15 MHz, Activated
+        scells.extend_from_slice(&100u16.to_le_bytes());
+        scells.extend_from_slice(&100u16.to_le_bytes());
+        scells.extend_from_slice(&4u32.to_le_bytes());
+        scells.extend_from_slice(&120u16.to_le_bytes());
+        scells.extend_from_slice(&SCELL_STATE_ACTIVATED.to_le_bytes());
+        scells.push(1);
+        // SCell #2: LTE B41, 20 MHz, Deactivated
+        scells.extend_from_slice(&202u16.to_le_bytes());
+        scells.extend_from_slice(&40620u16.to_le_bytes());
+        scells.extend_from_slice(&5u32.to_le_bytes());
+        scells.extend_from_slice(&149u16.to_le_bytes());
+        scells.extend_from_slice(&SCELL_STATE_DEACTIVATED.to_le_bytes());
+        scells.push(2);
+
+        let msg = Message::response(1, GET_LTE_CPHY_CA_INFO)
+            .with_ok_result()
+            .with(0x11, 5u32.to_le_bytes())
+            .with(0x13, pcell)
+            .with(0x15, scells);
+        let ca = parse_lte_cphy_ca_info(&msg).unwrap();
+        assert_eq!(ca.dl_bandwidth, Some(5));
+        let p = ca.pcell.unwrap();
+        assert_eq!(p.band_name, "LTE B3");
+        assert_eq!(p.pci, 321);
+        assert_eq!(p.bandwidth_name(), "20 MHz");
+        assert_eq!(ca.scells.len(), 2);
+        assert_eq!(ca.scells[0].band_name, "LTE B1");
+        assert_eq!(scell_state_name(ca.scells[0].state), "Activated");
+        assert_eq!(ca.scells[1].index, 2);
+        assert_eq!(scell_state_name(ca.scells[1].state), "Deactivated");
+
+        // Legacy TLV 0x12 + 0x14 fallback.
+        let mut s1 = Vec::new();
+        s1.extend_from_slice(&55u16.to_le_bytes());
+        s1.extend_from_slice(&300u16.to_le_bytes());
+        s1.extend_from_slice(&3u32.to_le_bytes()); // 10 MHz
+        s1.extend_from_slice(&126u16.to_le_bytes()); // LTE B7
+        s1.extend_from_slice(&SCELL_STATE_DECONFIGURED.to_le_bytes());
+        let leg = Message::response(2, GET_LTE_CPHY_CA_INFO)
+            .with_ok_result()
+            .with(0x12, s1)
+            .with(0x14, [3u8]);
+        let ca_leg = parse_lte_cphy_ca_info(&leg).unwrap();
+        assert_eq!(ca_leg.scells.len(), 1);
+        assert_eq!(ca_leg.scells[0].index, 3);
+        assert_eq!(ca_leg.scells[0].band_name, "LTE B7");
+        assert_eq!(ca_leg.scells[0].bandwidth_name(), "10 MHz");
+
+        // Truncated TLV 0x13 must fail cleanly.
+        let bad = Message::response(3, GET_LTE_CPHY_CA_INFO)
+            .with_ok_result()
+            .with(0x13, [1, 2, 3]);
+        assert!(matches!(parse_lte_cphy_ca_info(&bad), Err(Error::Malformed(_))));
     }
 }
