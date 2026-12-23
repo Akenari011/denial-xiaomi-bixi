@@ -1,13 +1,19 @@
 #!/system/bin/sh
-# fingerprint-diag.sh - bixi fingerprint journal diagnostic (read-only, redacted).
+# fingerprint-diag.sh - bixi fingerprint journal diagnostic (FPDiag79, read-only, redacted).
 #
 # Runs as root on the bixi stock slot (slot _b). Mounts the Denial rootfs
 # (/dev/block/by-name/denial) read-only (ext4 ro,noload) in a private mktemp
-# directory and collects only the last two boots (-b 0 and -b -1) of the
-# fprintd and gf3626-qtee-resident systemd units:
-#   journalctl -D /var/log/journal -b N -u UNIT -n 250 -o short-monotonic
-# No dmesg, no pstore, no live probe. Nothing is written to the rootfs, and
-# only the mount created here is ever unmounted.
+# directory, mounts /proc and /sys read-only for chroot journalctl (as
+# diag66.sh does), and reads the offline systemd journal with journalctl -D.
+# The offline journal has no usable boot index (journalctl boot selectors
+# fail with "No journal boot entry found"), so no boot selector is used.
+#   primary: journalctl -D /var/log/journal --system --no-pager \
+#            -o short-precise -n 300 -u fprintd.service -u gf3626-qtee-resident.service
+#   fallback if primary fails or has no valid lines: journalctl -D /var/log/journal
+#            --no-pager -o short-precise -n 35000; then a local
+#            fprintd/gf3626/fingerprint filter; last 500 lines only.
+# Every journalctl call has timeout 20. No dmesg, no pstore, no live probe.
+# Nothing is written to the rootfs; only mounts created here are unmounted.
 # Test hooks: FP_DIAG_TMP_BASE, FP_DIAG_DENIAL_DEV, FP_DIAG_MOUNTS_FILE,
 # FP_DIAG_OUT, FP_DIAG_JOURNALCTL_TIMEOUT.
 set -eu
@@ -15,22 +21,22 @@ umask 077
 LC_ALL=C
 export LC_ALL
 
+FP_DIAG_VERSION=FPDiag79
 TMP_BASE=${FP_DIAG_TMP_BASE:-/data/local/tmp}
 DENIAL_DEV=${FP_DIAG_DENIAL_DEV:-/dev/block/by-name/denial}
 MOUNTS_FILE=${FP_DIAG_MOUNTS_FILE:-/proc/mounts}
 OUT_BASE=${FP_DIAG_OUT:-/sdcard/Download/bixi_fingerprint_diag_$(date +%Y%m%d_%H%M%S).txt}
 JC_TIMEOUT=${FP_DIAG_JOURNALCTL_TIMEOUT:-20}
-UNITS='fprintd gf3626-qtee-resident'
-BOOTS='0 -1'
-N_LINES=250
-PAT_FP='fprintd|fingerprint|gf3626|qtee|qcomtee|tee[-_]?fp|gfbixi|mitee|stock-firmware|detect_sensor|init_finished|set_active_group|invoke cmd|load gfbixi|QSEEComCompat|systemd|error|fail|timeout|denied|warn|status|started|starting|stopped|stopping|exited|restart|signal|killed|segfault|panic|abort|permission|not found|unable'
+PRIMARY_N=300
+FALLBACK_N=35000
+FALLBACK_MAX=500
+PAT_FP='fprintd|fingerprint|gf3626|qtee|qcomtee|tee[-_]?fp|gfbixi|mitee|stock-firmware|detect_sensor|init_finished|set_active_group|invoke cmd|load gfbixi|QSEEComCompat'
 
 ROOT=
 WORK=
 OUT=
 OUT_TMP=
-OWN_MOUNT_SIG=
-MOUNTED=0
+OWN_MOUNTS=
 DEV_REAL=
 
 fail() { echo "ABORT: $*" >&2; exit 1; }
@@ -102,26 +108,67 @@ redact() {
     -e 's/[0-9A-Fa-f]{32}/[REDACTED-ID]/g'
 }
 
+add_own_mount() {
+  _am_sig=$(mount_sig_for "$1" 2>/dev/null || true)
+  printf '%s|%s\n' "$1" "$_am_sig" >> "$OWN_MOUNTS"
+}
+
+mount_pseudo_ro() {
+  _type=$1
+  _src=$2
+  _dst=$3
+  if [ ! -d "$_dst" ]; then
+    echo "WARN: $_dst missing in rootfs; skipping $_type mount" >&2
+    return 0
+  fi
+  if is_mountpoint "$_dst"; then
+    echo "WARN: $_dst is already a mountpoint; skipping $_type mount" >&2
+    return 0
+  fi
+  if ! mount -t "$_type" -o ro "$_src" "$_dst"; then
+    echo "WARN: mount -t $_type -o ro $_dst failed" >&2
+    return 0
+  fi
+  add_own_mount "$_dst"
+  if ! mount_is_ro "$_dst"; then
+    echo "WARN: $_dst did not mount read-only; unmounting it" >&2
+    umount "$_dst" 2>/dev/null || true
+  fi
+  return 0
+}
+
 cleanup() {
   _cl_st=$?
   _cl_fail=0
   set +e
-  if [ "$MOUNTED" = 1 ] && [ -n "$ROOT" ] && is_mountpoint "$ROOT"; then
-    _cl_cur=$(mount_sig_for "$ROOT" 2>/dev/null || true)
-    if [ -n "$OWN_MOUNT_SIG" ] && [ "$_cl_cur" != "$OWN_MOUNT_SIG" ]; then
-      echo "WARN: $ROOT is now a different mount (not ours); leaving it" >&2
-      _cl_fail=1
-    else
-      umount "$ROOT" 2>/dev/null
-      if is_mountpoint "$ROOT"; then
-        sleep 1
-        umount "$ROOT" 2>/dev/null
+  if [ -n "$OWN_MOUNTS" ] && [ -f "$OWN_MOUNTS" ] && [ -n "$WORK" ] && [ -d "$WORK" ]; then
+    _cl_rev=""
+    while IFS= read -r _cl_line; do
+      _cl_rev="$_cl_line
+$_cl_rev"
+    done < "$OWN_MOUNTS"
+    while IFS='|' read -r _cl_mp _cl_src _cl_fstype; do
+      [ -n "$_cl_mp" ] || continue
+      is_mountpoint "$_cl_mp" || continue
+      _cl_cur=$(mount_sig_for "$_cl_mp" 2>/dev/null || true)
+      if [ -n "$_cl_src" ] && [ "$_cl_cur" != "$_cl_src|$_cl_fstype" ]; then
+        echo "WARN: $_cl_mp is now a different mount (not ours); leaving it" >&2
+        continue
       fi
-      if is_mountpoint "$ROOT"; then
-        echo "ERROR: own mount still present after umount: $ROOT" >&2
+      if ! umount "$_cl_mp" 2>/dev/null; then
+        sleep 1
+        if ! umount "$_cl_mp" 2>/dev/null; then
+          echo "ERROR: failed to unmount own mount $_cl_mp after retry" >&2
+          _cl_fail=1
+        fi
+      fi
+      if is_mountpoint "$_cl_mp"; then
+        echo "ERROR: own mount still present after umount: $_cl_mp" >&2
         _cl_fail=1
       fi
-    fi
+    done <<EOF
+$_cl_rev
+EOF
   fi
   if [ -n "$OUT_TMP" ]; then rm -f "$OUT_TMP" 2>/dev/null; fi
   if [ -n "$WORK" ] && [ -d "$WORK" ]; then
@@ -153,62 +200,93 @@ main() {
   WORK=$(mktemp -d "$TMP_BASE/fpdiag.XXXXXXXX") || fail "NO_PRIVATE_DIR $TMP_BASE"
   chmod 700 "$WORK" 2>/dev/null || true
   ROOT=$WORK/root
+  OWN_MOUNTS=$WORK/ownmounts
+  : > "$OWN_MOUNTS"
   mkdir "$ROOT" || fail "NO_PRIVATE_ROOT $ROOT"
   [ "$(readlink -f "$ROOT" 2>/dev/null || true)" = "$ROOT" ] || fail "PATH_ESCAPE $ROOT"
   if is_mountpoint "$ROOT"; then fail "ROOT_ALREADY_MOUNTED $ROOT"; fi
 
-  echo "[fpdiag] 3/6 mount $DENIAL_DEV -> $ROOT (ext4 ro,noload)"
+  echo "[fpdiag] 3/6 mount $DENIAL_DEV -> $ROOT (ext4 ro,noload) + ro proc/sysfs"
   if ! mount -t ext4 -o ro,noload "$DENIAL_DEV" "$ROOT"; then fail "MOUNT_FAILED $DENIAL_DEV $ROOT"; fi
-  MOUNTED=1
-  OWN_MOUNT_SIG=$(mount_sig_for "$ROOT" 2>/dev/null || true)
+  add_own_mount "$ROOT"
   if ! mount_is_ro "$ROOT"; then fail "NOT_RO $ROOT"; fi
   [ -x "$ROOT/usr/bin/journalctl" ] || fail "NO_JOURNALCTL $ROOT/usr/bin/journalctl"
+  mount_pseudo_ro proc proc "$ROOT/proc"
+  mount_pseudo_ro sysfs sysfs "$ROOT/sys"
 
-  echo "[fpdiag] 4/6 collect journal: -b 0/-1, units fprintd/gf3626-qtee-resident, -n 250 -o short-monotonic"
-  for _boot in $BOOTS; do
-    for _unit in $UNITS; do
-      _raw=$WORK/j-b${_boot}-${_unit}.raw
-      _err=$WORK/j-b${_boot}-${_unit}.err
-      _st=0
-      timeout "$JC_TIMEOUT" chroot "$ROOT" /usr/bin/journalctl -D /var/log/journal -b "$_boot" -u "$_unit" -n "$N_LINES" -o short-monotonic --no-pager > "$_raw" 2> "$_err" || _st=$?
-      echo "$_st" > "$WORK/j-b${_boot}-${_unit}.status"
-      grep -iE "$PAT_FP" "$_raw" > "$WORK/j-b${_boot}-${_unit}.match" 2>/dev/null || true
-      echo "[fpdiag]   -b $_boot -u $_unit: journalctl_status=$_st raw_lines=$(line_count "$_raw") matched_lines=$(line_count "$WORK/j-b${_boot}-${_unit}.match")"
-    done
-  done
+  echo "[fpdiag] 4/6 primary journal query: --system -n $PRIMARY_N -u fprintd.service -u gf3626-qtee-resident.service"
+  PR_RAW=$WORK/primary.raw
+  PR_ERR=$WORK/primary.err
+  PR_ST=0
+  timeout "$JC_TIMEOUT" chroot "$ROOT" /usr/bin/journalctl -D /var/log/journal --system --no-pager -o short-precise -n "$PRIMARY_N" -u fprintd.service -u gf3626-qtee-resident.service > "$PR_RAW" 2> "$PR_ERR" || PR_ST=$?
+  grep -iE "$PAT_FP" "$PR_RAW" > "$WORK/primary.match" 2>/dev/null || true
+  PR_RAW_N=$(line_count "$PR_RAW")
+  PR_MATCH_N=$(line_count "$WORK/primary.match")
+  echo "[fpdiag]   primary: journalctl_status=$PR_ST raw_lines=$PR_RAW_N matched_lines=$PR_MATCH_N"
+
+  USED=primary
+  FB_RAN=0
+  FB_ST=0
+  FB_RAW_N=0
+  FB_MATCH_N=0
+  FB_SHOWN_N=0
+  if [ "$PR_ST" -ne 0 ] || [ "$PR_MATCH_N" -eq 0 ]; then
+    echo "WARN: primary journal query failed or returned no valid lines (status=$PR_ST matched=$PR_MATCH_N); trying fallback" >&2
+    USED=fallback
+    FB_RAN=1
+    FB_RAW=$WORK/fallback.raw
+    FB_ERR=$WORK/fallback.err
+    timeout "$JC_TIMEOUT" chroot "$ROOT" /usr/bin/journalctl -D /var/log/journal --no-pager -o short-precise -n "$FALLBACK_N" > "$FB_RAW" 2> "$FB_ERR" || FB_ST=$?
+    grep -iE "$PAT_FP" "$FB_RAW" > "$WORK/fallback.match" 2>/dev/null || true
+    tail -n "$FALLBACK_MAX" "$WORK/fallback.match" > "$WORK/fallback.shown" 2>/dev/null || true
+    FB_RAW_N=$(line_count "$FB_RAW")
+    FB_MATCH_N=$(line_count "$WORK/fallback.match")
+    FB_SHOWN_N=$(line_count "$WORK/fallback.shown")
+    echo "[fpdiag]   fallback: journalctl_status=$FB_ST raw_lines=$FB_RAW_N matched_lines=$FB_MATCH_N shown_lines=$FB_SHOWN_N"
+    if [ "$FB_ST" -ne 0 ] || [ "$FB_MATCH_N" -eq 0 ]; then
+      echo "WARN: fallback journal query also returned no valid fingerprint lines (status=$FB_ST matched=$FB_MATCH_N)" >&2
+      USED=none
+    fi
+  fi
 
   echo "[fpdiag] 5/6 build and redact report"
   {
-    echo "=== bixi fingerprint diagnostic (read-only, redacted) ==="
+    echo "=== bixi fingerprint diagnostic ($FP_DIAG_VERSION, read-only, redacted) ==="
     echo "date_utc=$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || echo unknown)"
     echo "device=bixi slot=_b"
-    echo "scope=journalctl -D /var/log/journal; boots: -b 0 -b -1; units: fprintd gf3626-qtee-resident; -n 250 -o short-monotonic"
-    echo "read_only=ext4 ro,noload; no dmesg; no pstore; no probe"
+    echo "version=$FP_DIAG_VERSION"
+    echo "scope=journalctl -D /var/log/journal; no boot selector; --system --no-pager -o short-precise -n 300 -u fprintd.service -u gf3626-qtee-resident.service"
+    echo "fallback=journalctl -D /var/log/journal --no-pager -o short-precise -n 35000; local fprintd/gf3626/fingerprint filter; last 500 lines"
+    echo "read_only=ext4 ro,noload; proc/sysfs ro; no dmesg; no pstore; no probe"
     echo "redaction=[REDACTED-*] applied"
     echo
     echo "=== summary ==="
-    for _boot in $BOOTS; do
-      for _unit in $UNITS; do
-        echo "journal_boot${_boot}_${_unit}_status=$(cat "$WORK/j-b${_boot}-${_unit}.status" 2>/dev/null || echo '?')"
-        echo "journal_boot${_boot}_${_unit}_raw_lines=$(line_count "$WORK/j-b${_boot}-${_unit}.raw")"
-        echo "journal_boot${_boot}_${_unit}_matched_lines=$(line_count "$WORK/j-b${_boot}-${_unit}.match")"
-      done
-    done
+    echo "result=$USED"
+    echo "primary_status=$PR_ST"
+    echo "primary_raw_lines=$PR_RAW_N"
+    echo "primary_matched_lines=$PR_MATCH_N"
+    echo "primary_stderr_lines=$(line_count "$PR_ERR")"
+    echo "fallback_ran=$FB_RAN"
+    echo "fallback_status=$FB_ST"
+    echo "fallback_raw_lines=$FB_RAW_N"
+    echo "fallback_matched_lines=$FB_MATCH_N"
+    echo "fallback_shown_lines=$FB_SHOWN_N"
+    echo "fallback_limited=$(if [ "$FB_MATCH_N" -gt "$FB_SHOWN_N" ]; then echo yes; else echo no; fi)"
     echo
-    for _boot in $BOOTS; do
-      for _unit in $UNITS; do
-        echo "=== journal -b $_boot -u $_unit (status=$(cat "$WORK/j-b${_boot}-${_unit}.status" 2>/dev/null || echo '?'), matched=$(line_count "$WORK/j-b${_boot}-${_unit}.match")) ==="
-        if [ -s "$WORK/j-b${_boot}-${_unit}.match" ]; then
-          cat "$WORK/j-b${_boot}-${_unit}.match"
-        else
-          echo "(no matched lines)"
-        fi
-        echo
-        echo "=== journalctl stderr -b $_boot -u $_unit (lines=$(line_count "$WORK/j-b${_boot}-${_unit}.err")) ==="
-        cat "$WORK/j-b${_boot}-${_unit}.err"
-        echo
-      done
-    done
+    echo "=== primary journal (status=$PR_ST, raw_lines=$PR_RAW_N, matched_lines=$PR_MATCH_N) ==="
+    if [ "$PR_MATCH_N" -gt 0 ]; then cat "$WORK/primary.match"; else echo "(no matched lines)"; fi
+    echo
+    echo "=== primary journalctl stderr (lines=$(line_count "$PR_ERR")) ==="
+    cat "$PR_ERR"
+    echo
+    if [ "$FB_RAN" = 1 ]; then
+      echo "=== fallback fingerprint lines (shown=$FB_SHOWN_N matched=$FB_MATCH_N status=$FB_ST) ==="
+      if [ "$FB_SHOWN_N" -gt 0 ]; then cat "$WORK/fallback.shown"; else echo "(no matched lines)"; fi
+      echo
+      echo "=== fallback journalctl stderr (lines=$(line_count "$FB_ERR")) ==="
+      cat "$FB_ERR"
+      echo
+    fi
     echo "=== end ==="
   } > "$WORK/report.raw"
 
@@ -232,6 +310,12 @@ main() {
   OUT_TMP=
   echo "PATH=$OUT"
   echo "WROTE $OUT"
+  if [ "$USED" = none ]; then
+    echo "WARN: no fingerprint journal lines from any query; diagnostic kept at $OUT" >&2
+    echo "WARN: no fingerprint journal lines from any query; diagnostic kept at $OUT"
+    exit 2
+  fi
+  exit 0
 }
 
 main "$@"
