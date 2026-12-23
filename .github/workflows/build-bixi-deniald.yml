@@ -37,10 +37,14 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p /tmp/engine
-          curl -fL "https://packages.denialwm.org/arch/aarch64/denial-flutter-engine-1%3A0.7.5-1-aarch64.pkg.tar.zst" -o /tmp/engine.pkg.tar.zst
-          tar --zstd -xf /tmp/engine.pkg.tar.zst -C /tmp/engine usr/lib/denial/flutter/lib/libflutter_engine.so
-          install -m 755 /tmp/engine/usr/lib/denial/flutter/lib/libflutter_engine.so \
-            denial/prebuilt/flutter-engine/linux-arm64-release/libflutter_engine.so
+          if curl -fL "https://github.com/Akenari011/denial-xiaomi-bixi/releases/download/bixi-flutter-engine-075/libflutter_engine.so" -o denial/prebuilt/flutter-engine/linux-arm64-release/libflutter_engine.so; then
+            chmod 755 denial/prebuilt/flutter-engine/linux-arm64-release/libflutter_engine.so
+          else
+            curl -fL "https://packages.denialwm.org/arch/aarch64/denial-flutter-engine-1%3A0.7.5-1-aarch64.pkg.tar.zst" -o /tmp/engine.pkg.tar.zst
+            tar --zstd -xf /tmp/engine.pkg.tar.zst -C /tmp/engine usr/lib/denial/flutter/lib/libflutter_engine.so
+            install -m 755 /tmp/engine/usr/lib/denial/flutter/lib/libflutter_engine.so \
+              denial/prebuilt/flutter-engine/linux-arm64-release/libflutter_engine.so
+          fi
           echo "6a0bb2cc6e83f5472a35ac84f27ee334d21ea323b4587719ec96dc3f2e330cd2  denial/prebuilt/flutter-engine/linux-arm64-release/libflutter_engine.so" | sha256sum -c -
 
       - name: Build deniald
