@@ -22,6 +22,7 @@ pub const GET_LTE_CELL_LOCK: u16 = 0x00d7;
 pub const SET_LTE_CELL_LOCK: u16 = 0x00d8;
 pub const SET_NR_CELL_LOCK: u16 = 0x010e;
 pub const GET_NR_CELL_LOCK: u16 = 0x010f;
+pub const GET_ARFCN_LIST: u16 = 0x00d2;
 
 pub const NRCELL_TYPE_PCI: u32 = 0;
 pub const NRCELL_TYPE_ARFCN: u32 = 1;
@@ -789,6 +790,115 @@ pub fn get_lte_cphy_ca_info(nas: &Client) -> Result<Option<LteCaInfo>, Error> {
                 Ok(None)
             } else {
                 Ok(Some(info))
+            }
+        }
+        Err(Error::Qmi(ERR_INFO_UNAVAILABLE | ERR_NOT_SUPPORTED)) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Get ARFCN List (0x00D2) - NR-CA serving frequencies, NR RRC, NR neighbors
+// Wire layout verified against Fronsipswu/qcom-band-menu NasDecode.kt.
+// ---------------------------------------------------------------------------
+
+pub fn nr_rrc_state_name(state: i32) -> &'static str {
+    match state {
+        0 => "Idle",
+        1 => "Connected",
+        2 => "Inactive",
+        _ => "Unknown",
+    }
+}
+
+pub fn lte_rrc_state_name(state: i32) -> &'static str {
+    match state {
+        0 => "Null",
+        1 => "Idle (any cell)",
+        2 => "Idle",
+        3 => "Connecting",
+        4 => "Connected",
+        5 => "Releasing",
+        6 => "Inactive",
+        7 => "Idle (not camped)",
+        8 => "Suspended",
+        9 => "IRAT to LTE",
+        _ => "Unknown",
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ArfcnList {
+    /// TLV 0x19: LTE RRC state.
+    pub lte_rrc: Option<i32>,
+    /// TLV 0x1B: NR5G RRC state (0 Idle, 1 Connected, 2 Inactive).
+    pub nr_rrc: Option<i32>,
+    /// TLV 0x1C: Serving NR5G ARFCNs; len >= 2 indicates NR-CA.
+    pub nr_serving: Option<Vec<u32>>,
+    /// TLV 0x1D: Neighbor NR5G ARFCNs (frequency only, no PCI/RSRP).
+    pub nr_neighbor: Option<Vec<u32>>,
+}
+
+impl ArfcnList {
+    pub fn is_empty(&self) -> bool {
+        self.lte_rrc.is_none()
+            && self.nr_rrc.is_none()
+            && self.nr_serving.as_ref().map_or(true, |v| v.is_empty())
+            && self.nr_neighbor.as_ref().map_or(true, |v| v.is_empty())
+    }
+
+    pub fn nr_ca_count(&self) -> usize {
+        self.nr_serving.as_ref().map_or(0, |v| v.len())
+    }
+}
+
+fn parse_u32_list_tlv(buf: &[u8]) -> Result<Vec<u32>, Error> {
+    if buf.is_empty() {
+        return Ok(Vec::new());
+    }
+    let count = buf[0] as usize;
+    if buf.len() < 1 + count * 4 {
+        return Err(Error::Malformed("truncated ARFCN list TLV"));
+    }
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let off = 1 + i * 4;
+        out.push(u32::from_le_bytes(buf[off..off + 4].try_into().unwrap()));
+    }
+    Ok(out)
+}
+
+pub fn parse_arfcn_list(msg: &Message) -> Result<ArfcnList, Error> {
+    let i32_tlv = |t: u8| match msg.tlv(t) {
+        Some(b) if b.len() == 4 => Some(i32::from_le_bytes(b.try_into().unwrap())),
+        _ => None,
+    };
+    let nr_serving = match msg.tlv(0x1c) {
+        Some(b) => Some(parse_u32_list_tlv(b)?),
+        None => None,
+    };
+    let nr_neighbor = match msg.tlv(0x1d) {
+        Some(b) => Some(parse_u32_list_tlv(b)?),
+        None => None,
+    };
+    Ok(ArfcnList {
+        lte_rrc: i32_tlv(0x19),
+        nr_rrc: i32_tlv(0x1b),
+        nr_serving,
+        nr_neighbor,
+    })
+}
+
+/// Optional query for NR/LTE ARFCN list and RRC states (0x00D2).
+/// Returns `Ok(None)` when unavailable or unsupported.
+pub fn get_arfcn_list(nas: &Client) -> Result<Option<ArfcnList>, Error> {
+    match nas.call(Message::request(GET_ARFCN_LIST), TIMEOUT) {
+        Ok(reply) => {
+            let list = parse_arfcn_list(&reply)?;
+            if list.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(list))
             }
         }
         Err(Error::Qmi(ERR_INFO_UNAVAILABLE | ERR_NOT_SUPPORTED)) => Ok(None),
@@ -2049,6 +2159,37 @@ mod tests {
         assert!(nr_cell_lock_pci_request(633984, 100, 25, 78).is_err());
         assert!(nr_cell_lock_pci_request(633984, 100, 30, 0).is_err());
         assert!(nr_cell_lock_arfcn_request(633984, 99).is_err());
+    }
+
+    #[test]
+    fn parses_arfcn_list_nr_ca_rrc_and_neighbors() {
+        let mut serving = vec![2u8];
+        serving.extend_from_slice(&633984u32.to_le_bytes()); // n78 CC0
+        serving.extend_from_slice(&627264u32.to_le_bytes()); // n78 CC1 (NR-CA)
+        let mut neighbor = vec![2u8];
+        neighbor.extend_from_slice(&155570u32.to_le_bytes()); // n28
+        neighbor.extend_from_slice(&504990u32.to_le_bytes()); // n41
+
+        let msg = Message::response(1, GET_ARFCN_LIST)
+            .with_ok_result()
+            .with(0x19, 4i32.to_le_bytes()) // LTE Connected
+            .with(0x1b, 1i32.to_le_bytes()) // NR Connected
+            .with(0x1c, serving)
+            .with(0x1d, neighbor);
+        let list = parse_arfcn_list(&msg).unwrap();
+        assert_eq!(list.lte_rrc, Some(4));
+        assert_eq!(lte_rrc_state_name(4), "Connected");
+        assert_eq!(list.nr_rrc, Some(1));
+        assert_eq!(nr_rrc_state_name(1), "Connected");
+        assert_eq!(list.nr_ca_count(), 2);
+        assert_eq!(list.nr_serving.as_deref(), Some(&[633984u32, 627264u32][..]));
+        assert_eq!(list.nr_neighbor.as_deref(), Some(&[155570u32, 504990u32][..]));
+
+        // Truncated 0x1c must fail cleanly.
+        let bad = Message::response(2, GET_ARFCN_LIST)
+            .with_ok_result()
+            .with(0x1c, [2u8, 1, 2, 3]);
+        assert!(matches!(parse_arfcn_list(&bad), Err(Error::Malformed(_))));
     }
 
     #[test]

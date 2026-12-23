@@ -6,10 +6,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::bands::{format_band_list, rat_mode, RatPreset};
 use crate::dms::{self, BandCapabilities};
 use crate::nas::{
-    self, CellLocationInfo, LteCaInfo, Nr5gState, RfBandEntry, SelectionPreferences,
+    self, ArfcnList, CellLocationInfo, LteCaInfo, Nr5gState, RfBandEntry, SelectionPreferences,
     SelectionUpdate, ServingSystem, SignalInfo, SystemInfo, Technology,
 };
 use crate::qmi::{service, Client, Error, Message};
+use crate::wds::{self, WdsSessionInfo};
 
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -22,6 +23,8 @@ pub struct NetworkSnapshot {
     pub system_info: Option<SystemInfo>,
     pub rf_bands: Vec<RfBandEntry>,
     pub lte_ca_info: Option<LteCaInfo>,
+    pub arfcn_list: Option<ArfcnList>,
+    pub wds_info: Option<WdsSessionInfo>,
     pub signal: Option<SignalInfo>,
     pub cell_location: Option<CellLocationInfo>,
     pub prefs: Option<SelectionPreferences>,
@@ -152,6 +155,67 @@ pub fn format_snapshot(snap: &NetworkSnapshot) -> String {
                     nas::scell_state_name(sc.state)
                 ));
             }
+        }
+    }
+
+    if let Some(ar) = &snap.arfcn_list {
+        if !ar.is_empty() {
+            s.push_str("\n--- NR ARFCN List (0x00D2) ---\n");
+            if let Some(rrc) = ar.nr_rrc {
+                s.push_str(&format!("  NR RRC          : {} ({rrc})\n", nas::nr_rrc_state_name(rrc)));
+            }
+            if let Some(rrc) = ar.lte_rrc {
+                s.push_str(&format!("  LTE RRC         : {} ({rrc})\n", nas::lte_rrc_state_name(rrc)));
+            }
+            if let Some(ref srv) = ar.nr_serving {
+                if srv.len() >= 2 {
+                    s.push_str(&format!("  NR-CA           : {} carriers\n", srv.len()));
+                }
+                let joined = srv.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(", ");
+                s.push_str(&format!("  NR Serving      : {joined}\n"));
+            }
+            if let Some(ref nb) = ar.nr_neighbor {
+                let joined = if nb.is_empty() {
+                    "none".to_owned()
+                } else {
+                    nb.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(", ")
+                };
+                s.push_str(&format!("  NR Neighbors    : {joined}\n"));
+            }
+        }
+    }
+
+    if let Some(w) = &snap.wds_info {
+        s.push_str("\n--- WDS Session & Rates (0x002D / 0x0023) ---\n");
+        if let Some(ref apn) = w.apn {
+            s.push_str(&format!("  APN             : {apn}\n"));
+        }
+        if let Some(mtu) = w.mtu {
+            s.push_str(&format!("  MTU             : {mtu}\n"));
+        }
+        if let Some(ref r) = w.channel_rates {
+            s.push_str(&format!(
+                "  Channel Max     : DL={}  UL={}\n",
+                wds::format_bps(r.max_rx_bps),
+                wds::format_bps(r.max_tx_bps)
+            ));
+            s.push_str(&format!(
+                "  Channel Current : DL={}  UL={}\n",
+                wds::format_bps(r.rx_bps),
+                wds::format_bps(r.tx_bps)
+            ));
+        }
+        if let Some(ref q) = w.granted_qos {
+            s.push_str(&format!(
+                "  Granted QoS Max : DL={}  UL={} (class {})\n",
+                wds::format_bps(q.max_dl_bps),
+                wds::format_bps(q.max_ul_bps),
+                q.traffic_class
+            ));
+        }
+        s.push_str("  QCI / 5QI / AMBR: N/A via QMI WDS/QOS (requires DIAG 0xB800/0xB0E2)\n");
+        if let Some(ref note) = w.note {
+            s.push_str(&format!("  Note            : {note}\n"));
         }
     }
 
@@ -339,6 +403,14 @@ impl ModemSession {
                 None
             }
         };
+        let arfcn_list = match nas::get_arfcn_list(&self.nas) {
+            Ok(list) => list,
+            Err(e) => {
+                warnings.push(format!("NAS ARFCN list: {e}"));
+                None
+            }
+        };
+        let wds_info = Some(wds::query_session_info());
         let signal = match nas::get_signal_info(&self.nas) {
             Ok(sig) => sig,
             Err(e) => {
@@ -368,6 +440,8 @@ impl ModemSession {
             system_info,
             rf_bands,
             lte_ca_info,
+            arfcn_list,
+            wds_info,
             signal,
             cell_location,
             prefs,
@@ -530,6 +604,25 @@ mod tests {
                     state: nas::SCELL_STATE_ACTIVATED,
                 }],
             }),
+            arfcn_list: Some(ArfcnList {
+                lte_rrc: Some(4),
+                nr_rrc: Some(1),
+                nr_serving: Some(vec![633984, 627264]),
+                nr_neighbor: Some(vec![155570, 504990]),
+            }),
+            wds_info: Some(WdsSessionInfo {
+                apn: Some("ctnet".to_owned()),
+                mtu: Some(1492),
+                channel_rates: Some(wds::ChannelRates {
+                    tx_bps: 20_000_000,
+                    rx_bps: 350_000_000,
+                    max_tx_bps: 150_000_000,
+                    max_rx_bps: 1_200_000_000,
+                }),
+                granted_qos: None,
+                bound: true,
+                note: None,
+            }),
             signal: Some(SignalInfo {
                 nr_rsrp_dbm: Some(-90),
                 nr_rsrq_db: Some(-10),
@@ -590,6 +683,12 @@ mod tests {
         assert!(text.contains("[LTE Intra] EARFCN=1650  PCI=322"));
         assert!(text.contains("-98.0 dBm"));
         assert!(text.contains("[LTE Inter] EARFCN=68586  PCI=501"));
+        assert!(text.contains("NR ARFCN List (0x00D2)"));
+        assert!(text.contains("NR-CA           : 2 carriers"));
+        assert!(text.contains("633984, 627264"));
+        assert!(text.contains("NR Neighbors    : 155570, 504990"));
+        assert!(text.contains("1200.0 Mbps"));
+        assert!(text.contains("QCI / 5QI / AMBR: N/A via QMI WDS/QOS"));
         assert!(text.contains("SA + NSA"));
         assert!(text.contains("PS Preferred"));
     }

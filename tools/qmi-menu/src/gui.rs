@@ -21,6 +21,7 @@ use bixi_qmi_menu::dms::BandCapabilities;
 use bixi_qmi_menu::modem::{self, diag_default_path, format_snapshot, ModemSession, NetworkSnapshot};
 use bixi_qmi_menu::nas::{self, Nr5gState, SelectionPreferences, SelectionUpdate};
 use bixi_qmi_menu::qmi::{format_raw_response, parse_num_u16, parse_num_u32, parse_tlv_spec};
+use bixi_qmi_menu::wds;
 
 const BG_DARK: Color32 = Color32::from_rgb(16, 18, 24);
 const CARD_BG: Color32 = Color32::from_rgb(26, 30, 40);
@@ -332,6 +333,18 @@ fn tr_scell_state(lang: Lang, state: u32) -> &'static str {
             _ => "未知",
         },
         Lang::En => nas::scell_state_name(state),
+    }
+}
+
+fn tr_nr_rrc(lang: Lang, state: i32) -> &'static str {
+    match lang {
+        Lang::Zh => match state {
+            0 => "空闲 (Idle)",
+            1 => "已连接 (Connected)",
+            2 => "非激活 (Inactive)",
+            _ => "未知",
+        },
+        Lang::En => nas::nr_rrc_state_name(state),
     }
 }
 
@@ -1285,6 +1298,60 @@ impl QmiApp {
                 }
             }
 
+            if let Some(ref ar) = snap.arfcn_list {
+                if ar.nr_rrc.is_some() || ar.nr_serving.as_ref().map_or(false, |v| !v.is_empty()) {
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+                    if let Some(ref srv) = ar.nr_serving {
+                        if srv.len() >= 2 {
+                            let nr_badge = match lang {
+                                Lang::Zh => format!("NR-CA: {} 载波 (0x00D2)", srv.len()),
+                                Lang::En => format!("NR-CA: {} carriers (0x00D2)", srv.len()),
+                            };
+                            egui::Frame::new()
+                                .fill(OK_COLOR.linear_multiply(0.16))
+                                .stroke(Stroke::new(1.0_f32, OK_COLOR))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(egui::Margin::symmetric(8, 4))
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new(nr_badge).size(12.5).strong().color(OK_COLOR));
+                                });
+                            ui.add_space(4.0);
+                        } else if !srv.is_empty() {
+                            ui.label(
+                                RichText::new(tr(lang, "NR 服务频点 (0x00D2)", "NR Serving ARFCN (0x00D2)"))
+                                    .size(11.5)
+                                    .strong()
+                                    .color(TEXT_DIM),
+                            );
+                        }
+                        for (i, ch) in srv.iter().enumerate() {
+                            let role = if i == 0 {
+                                "NR PCell".to_owned()
+                            } else {
+                                format!("NR SCell{i}")
+                            };
+                            kv_row(ui, &role, &format!("ARFCN {ch}"));
+                        }
+                    }
+                    if let Some(rrc) = ar.nr_rrc {
+                        kv_row(ui, "NR RRC", tr_nr_rrc(lang, rrc));
+                    }
+                    if ar.nr_serving.as_ref().map_or(false, |v| v.len() >= 2) {
+                        ui.label(
+                            RichText::new(tr(
+                                lang,
+                                "提示: 纯 QMI 对 NR SCell 仅上报频点，不含带宽/PCI。",
+                                "Note: QMI reports frequency only for NR SCells.",
+                            ))
+                            .size(11.0)
+                            .color(TEXT_DIM),
+                        );
+                    }
+                }
+            }
+
             if let Some(ref ca) = snap.lte_ca_info {
                 if !ca.is_empty() {
                     ui.add_space(6.0);
@@ -1492,6 +1559,83 @@ impl QmiApp {
             } else {
                 ui.label(
                     RichText::new(tr(lang, "小区位置不可用", "Cell location unavailable"))
+                        .color(TEXT_DIM),
+                );
+            }
+
+            if let Some(ref ar) = snap.arfcn_list {
+                if let Some(ref nbs) = ar.nr_neighbor {
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+                    let joined = if nbs.is_empty() {
+                        tr(lang, "无", "None").to_owned()
+                    } else {
+                        nbs.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(", ")
+                    };
+                    ui.label(
+                        RichText::new(match lang {
+                            Lang::Zh => format!("NR 邻区频点 ({}) (0x00D2)", nbs.len()),
+                            Lang::En => format!("NR Neighbor ARFCNs ({}) (0x00D2)", nbs.len()),
+                        })
+                        .size(12.0)
+                        .strong()
+                        .color(ACCENT),
+                    );
+                    ui.label(RichText::new(joined).size(12.0).monospace().color(Color32::WHITE));
+                }
+            }
+        });
+
+        ui.add_space(8.0);
+        card(ui, |ui| {
+            section_title(ui, tr(lang, "数据会话与速率 (WDS)", "DATA SESSION & RATES (WDS)"));
+            if let Some(ref w) = snap.wds_info {
+                if let Some(ref apn) = w.apn {
+                    kv_row(ui, "APN", apn);
+                }
+                if let Some(mtu) = w.mtu {
+                    kv_row(ui, "MTU", &mtu.to_string());
+                }
+                if let Some(ref r) = w.channel_rates {
+                    kv_row(
+                        ui,
+                        tr(lang, "最大速率 (0x0023)", "Max Rate (0x0023)"),
+                        &format!("DL {} / UL {}", wds::format_bps(r.max_rx_bps), wds::format_bps(r.max_tx_bps)),
+                    );
+                    kv_row(
+                        ui,
+                        tr(lang, "当前速率 (0x0023)", "Cur Rate (0x0023)"),
+                        &format!("DL {} / UL {}", wds::format_bps(r.rx_bps), wds::format_bps(r.tx_bps)),
+                    );
+                }
+                if let Some(ref q) = w.granted_qos {
+                    kv_row(
+                        ui,
+                        tr(lang, "授予 QoS (0x002D)", "Granted QoS (0x002D)"),
+                        &format!("DL {} / UL {}", wds::format_bps(q.max_dl_bps), wds::format_bps(q.max_ul_bps)),
+                    );
+                }
+                kv_row(
+                    ui,
+                    "QCI / 5QI / AMBR",
+                    tr(
+                        lang,
+                        "未上报 (QMI 无此字段，需 DIAG)",
+                        "N/A (DIAG 0xB800/0xB0E2 only)",
+                    ),
+                );
+                if let Some(ref note) = w.note {
+                    let note_disp = if lang == Lang::Zh && note.starts_with("Not reported") {
+                        "未上报 / 需活跃绑定会话"
+                    } else {
+                        note.as_str()
+                    };
+                    ui.label(RichText::new(note_disp).size(11.5).color(TEXT_DIM));
+                }
+            } else {
+                ui.label(
+                    RichText::new(tr(lang, "未上报 / 需会话绑定", "Not reported / requires bound session"))
                         .color(TEXT_DIM),
                 );
             }
@@ -2203,6 +2347,9 @@ impl QmiApp {
                     ("SysInfo", "0x03", "0x004d", ""),
                     ("RFBand", "0x03", "0x0031", ""),
                     ("CA Info", "0x03", "0x00ac", ""),
+                    ("NR ARFCN", "0x03", "0x00d2", ""),
+                    ("WDS Set", "0x01", "0x002d", ""),
+                    ("WDS Rate", "0x01", "0x0023", ""),
                     ("Signal", "0x03", "0x004f", ""),
                     ("CellLoc", "0x03", "0x0043", ""),
                     ("LTE Lock?", "0x03", "0x00d7", ""),

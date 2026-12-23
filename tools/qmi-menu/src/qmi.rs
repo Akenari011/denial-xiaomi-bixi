@@ -53,6 +53,7 @@ pub const ERR_ABORTED: u16 = 0x0004;
 pub const ERR_CLIENT_IDS_EXHAUSTED: u16 = 0x0005;
 pub const ERR_INVALID_CLIENT_ID: u16 = 0x0007;
 pub const ERR_NO_NETWORK_FOUND: u16 = 0x000e;
+pub const ERR_OUT_OF_CALL: u16 = 0x000f;
 pub const ERR_NO_EFFECT: u16 = 0x001a;
 pub const ERR_MISSING_ARG: u16 = 0x0011;
 pub const ERR_INVALID_ARG: u16 = 0x0030;
@@ -71,6 +72,7 @@ pub fn error_name(code: u16) -> &'static str {
         ERR_CLIENT_IDS_EXHAUSTED => "ClientIdsExhausted",
         ERR_INVALID_CLIENT_ID => "InvalidClientId",
         ERR_NO_NETWORK_FOUND => "NoNetworkFound",
+        ERR_OUT_OF_CALL => "OutOfCall",
         ERR_MISSING_ARG => "MissingArgument",
         ERR_NO_EFFECT => "NoEffect",
         ERR_UIM_UNINITIALIZED => "UimUninitialized",
