@@ -1,0 +1,52 @@
+name: Build bixi qmi-menu
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-qmi-menu:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - name: Checkout Akenari011/denial-xiaomi-bixi
+        uses: actions/checkout@v4
+        with:
+          repository: Akenari011/denial-xiaomi-bixi
+          fetch-depth: 1
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwayland-dev libxkbcommon-dev libegl1-mesa-dev libgl1-mesa-dev
+
+      - name: Install Rust 1.88.0
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.88.0
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tools/qmi-menu -> target
+
+      - name: Test and build bixi-qmi-menu
+        working-directory: tools/qmi-menu
+        run: |
+          set -euo pipefail
+          cargo test --locked
+          cargo build --release --locked
+          ls -lh target/release/bixi-qmi-menu
+          ldd target/release/bixi-qmi-menu
+          sha256sum target/release/bixi-qmi-menu
+
+      - name: Upload bixi-qmi-menu artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bixi-qmi-menu
+          path: |
+            tools/qmi-menu/target/release/bixi-qmi-menu
+            tools/qmi-menu/packaging/bixi-qmi-menu.desktop
+          if-no-files-found: error

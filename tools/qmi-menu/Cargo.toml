@@ -1,0 +1,19 @@
+[package]
+name = "bixi-qmi-menu"
+version = "0.1.0"
+edition = "2021"
+description = "Native Wayland touch QMI debug app and CLI for Denial OS (Qualcomm QRTR)"
+license = "MIT"
+
+[features]
+default = ["gui"]
+gui = ["dep:eframe", "dep:egui"]
+
+[dependencies]
+libc = "0.2"
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "wayland"], optional = true }
+egui = { version = "0.31", optional = true }
+
+[profile.release]
+lto = "thin"
+strip = true

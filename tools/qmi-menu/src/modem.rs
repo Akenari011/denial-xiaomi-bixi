@@ -1,0 +1,442 @@
+//! High-level QRTR+QMI modem session, diagnostic snapshot, and report formatting.
+
+use std::path::PathBuf;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use crate::bands::{format_band_list, rat_mode, RatPreset};
+use crate::dms::{self, BandCapabilities};
+use crate::nas::{
+    self, CellLocationInfo, Nr5gState, RfBandEntry, SelectionPreferences, SelectionUpdate,
+    ServingSystem, SignalInfo, SystemInfo, Technology,
+};
+use crate::qmi::{service, Client, Error, Message};
+
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Complete live network diagnostic snapshot.
+#[derive(Clone, Debug)]
+pub struct NetworkSnapshot {
+    pub timestamp_unix: u64,
+    pub operating_mode: Option<u8>,
+    pub serving: ServingSystem,
+    pub system_info: Option<SystemInfo>,
+    pub rf_bands: Vec<RfBandEntry>,
+    pub signal: Option<SignalInfo>,
+    pub cell_location: Option<CellLocationInfo>,
+    pub prefs: Option<SelectionPreferences>,
+    pub warnings: Vec<String>,
+}
+
+impl NetworkSnapshot {
+    pub fn effective_tech(&self) -> (Technology, Nr5gState) {
+        match &self.system_info {
+            Some(si) => si.effective_nr5g(&self.serving),
+            None => {
+                let t = self.serving.technology();
+                let nr = match t {
+                    Technology::G5 => Nr5gState::Serving,
+                    Technology::G4 => Nr5gState::Unknown,
+                    _ => Nr5gState::NotOffered,
+                };
+                (t, nr)
+            }
+        }
+    }
+}
+
+pub fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub fn diag_default_path() -> PathBuf {
+    if let Ok(home) = std::env::var("HOME") {
+        PathBuf::from(home).join("qmi_diag.txt")
+    } else {
+        PathBuf::from("qmi_diag.txt")
+    }
+}
+
+/// Format a pure-ASCII diagnostic report suitable for terminal output and `~/qmi_diag.txt`.
+pub fn format_snapshot(snap: &NetworkSnapshot) -> String {
+    let (shown_tech, nr_state) = snap.effective_tech();
+    let mut s = String::new();
+    s.push_str("=== BIXI QMI DIAGNOSTIC REPORT ===\n");
+    s.push_str(&format!("Timestamp (unix): {}\n", snap.timestamp_unix));
+    if let Some(m) = snap.operating_mode {
+        s.push_str(&format!("Modem Mode      : {} ({m})\n", dms::operating_mode_name(m)));
+    }
+    s.push_str(&format!(
+        "Registration    : {} ({})  CS={}  PS={}  Roaming={}\n",
+        nas::registration_name(snap.serving.registration),
+        snap.serving.registration,
+        nas::attach_name(snap.serving.cs_attach),
+        nas::attach_name(snap.serving.ps_attach),
+        match snap.serving.roaming {
+            Some(true) => "Yes",
+            Some(false) => "No",
+            None => "Unknown",
+        }
+    ));
+    if let (Some(mcc), Some(mnc)) = (snap.serving.mcc, snap.serving.mnc) {
+        let name = snap.serving.operator_name.as_deref().unwrap_or("-");
+        s.push_str(&format!("PLMN            : {mcc:03}-{mnc:02} ({name})\n"));
+    }
+    s.push_str(&format!(
+        "Technology      : {} (radios: {})\n",
+        shown_tech.as_str(),
+        nas::radio_names(&snap.serving.radios)
+    ));
+    s.push_str(&format!("NR5G / DCNR     : {}\n", nr_state.detail()));
+    if let Some(si) = &snap.system_info {
+        s.push_str(&format!(
+            "System Info     : nr5g_avail={:?} dcnr_restricted={:?} sim_reject={}\n",
+            si.nr5g_avail,
+            si.dcnr_restricted,
+            nas::sim_reject_name(si.sim_reject_state)
+        ));
+    }
+
+    s.push_str("\n--- Active RF Bands ---\n");
+    if snap.rf_bands.is_empty() {
+        s.push_str("  (none reported)\n");
+    } else {
+        for b in &snap.rf_bands {
+            s.push_str(&format!(
+                "  {}  {} (enum {})  CH={}  BW={}\n",
+                nas::radio_name(b.radio),
+                b.band_name,
+                b.band_enum,
+                b.channel,
+                b.bandwidth_name()
+            ));
+        }
+    }
+
+    s.push_str("\n--- Signal ---\n");
+    match &snap.signal {
+        Some(sig) => {
+            if let Some(p) = sig.percent() {
+                s.push_str(&format!("  Strength        : {p}%\n"));
+            }
+            if sig.nr_rsrp_dbm.is_some() || sig.nr_rsrq_db.is_some() || sig.nr_snr_db.is_some() {
+                s.push_str(&format!(
+                    "  NR5G            : RSRP={}  RSRQ={}  SNR={}\n",
+                    sig.nr_rsrp_dbm.map_or("-".into(), |v| format!("{v} dBm")),
+                    sig.nr_rsrq_db.map_or("-".into(), |v| format!("{v} dB")),
+                    sig.nr_snr_db.map_or("-".into(), |v| format!("{v:.1} dB")),
+                ));
+            }
+            if sig.lte_rsrp_dbm.is_some() || sig.lte_rsrq_db.is_some() || sig.lte_snr_db.is_some() {
+                s.push_str(&format!(
+                    "  LTE             : RSRP={}  RSRQ={}  SNR={}  RSSI={}\n",
+                    sig.lte_rsrp_dbm.map_or("-".into(), |v| format!("{v} dBm")),
+                    sig.lte_rsrq_db.map_or("-".into(), |v| format!("{v} dB")),
+                    sig.lte_snr_db.map_or("-".into(), |v| format!("{v:.1} dB")),
+                    sig.lte_rssi_dbm.map_or("-".into(), |v| format!("{v} dBm")),
+                ));
+            }
+            if sig.wcdma_rssi_dbm.is_some() || sig.wcdma_rscp_dbm.is_some() {
+                s.push_str(&format!(
+                    "  WCDMA           : RSSI={}  RSCP={}  ECIO={}\n",
+                    sig.wcdma_rssi_dbm.map_or("-".into(), |v| format!("{v} dBm")),
+                    sig.wcdma_rscp_dbm.map_or("-".into(), |v| format!("{v} dBm")),
+                    sig.wcdma_ecio_db.map_or("-".into(), |v| format!("{v:.1} dB")),
+                ));
+            }
+            if let Some(g) = sig.gsm_rssi_dbm {
+                s.push_str(&format!("  GSM             : RSSI={g} dBm\n"));
+            }
+        }
+        None => s.push_str("  (unavailable)\n"),
+    }
+
+    s.push_str("\n--- Cell Location ---\n");
+    match &snap.cell_location {
+        Some(cl) => {
+            if let Some(nr) = &cl.nr5g {
+                s.push_str(&format!(
+                    "  NR5G Cell       : PLMN={}-{}  TAC={}  GCI={:#x}  PCI={}  ARFCN={}  RSRP_raw={}  RSRQ_raw={}  SNR_raw={}\n",
+                    nr.mcc,
+                    nr.mnc,
+                    nr.tac,
+                    nr.global_cell_id,
+                    nr.pci,
+                    nr.arfcn.map_or("-".into(), |a| a.to_string()),
+                    nr.rsrp_raw,
+                    nr.rsrq_raw,
+                    nr.snr_raw
+                ));
+            } else if let Some(arfcn) = cl.nr5g_arfcn {
+                s.push_str(&format!("  NR5G ARFCN      : {arfcn}\n"));
+            }
+            if let Some(lte) = &cl.lte {
+                s.push_str(&format!(
+                    "  LTE Cell        : PLMN={}-{}  TAC={}  GCI={:#x}  EARFCN={}  PCI={}  Idle={}  Neighbors={}\n",
+                    lte.mcc, lte.mnc, lte.tac, lte.global_cell_id, lte.earfcn, lte.pci, lte.idle, lte.neighbors.len()
+                ));
+            }
+            if let Some(ta) = cl.lte_timing_advance {
+                s.push_str(&format!("  LTE TA          : {ta}\n"));
+            }
+            if let Some(u) = &cl.umts {
+                s.push_str(&format!(
+                    "  UMTS Cell       : PLMN={}-{}  LAC={}  CID={}  UARFCN={}  PSC={}  RSCP={}  ECIO={}\n",
+                    u.mcc, u.mnc, u.lac, u.cell_id, u.uarfcn, u.psc, u.rscp, u.ecio
+                ));
+            }
+            if let Some(g) = &cl.geran {
+                s.push_str(&format!(
+                    "  GERAN Cell      : PLMN={}-{}  LAC={}  CID={}  ARFCN={}  BSIC={}  RX={}\n",
+                    g.mcc, g.mnc, g.lac, g.cell_id, g.arfcn, g.bsic, g.rx_level
+                ));
+            }
+        }
+        None => s.push_str("  (unavailable)\n"),
+    }
+
+    if let Some(p) = &snap.prefs {
+        s.push_str("\n--- System Selection Preferences ---\n");
+        s.push_str(&format_prefs(p));
+    }
+
+    if !snap.warnings.is_empty() {
+        s.push_str("\n--- Warnings ---\n");
+        for w in &snap.warnings {
+            s.push_str(&format!("  ! {w}\n"));
+        }
+    }
+    s
+}
+
+pub fn format_prefs(p: &SelectionPreferences) -> String {
+    let mut s = String::new();
+    s.push_str(&format!(
+        "  Mode Pref       : {} ({})\n",
+        p.mode_description(),
+        p.mode_pref.map_or("-".into(), |m| format!("{m:#06x}"))
+    ));
+    if let Some(dm) = p.disabled_modes {
+        s.push_str(&format!("  Disabled Modes  : {} ({dm:#06x})\n", rat_mode::describe(dm)));
+    }
+    s.push_str(&format!("  NR Mode         : {}\n", p.nr_mode_description()));
+    s.push_str(&format!("  Service Domain  : {}\n", nas::service_domain_name(p.service_domain)));
+    s.push_str(&format!("  Usage Setting   : {}\n", nas::usage_name(p.usage_setting)));
+    s.push_str(&format!("  Voice Domain    : {}\n", nas::voice_domain_name(p.voice_domain)));
+    s.push_str(&format!("  LTE Bands       : {}\n", format_band_list("B", &p.lte_bands())));
+    s.push_str(&format!("  NR5G SA Bands   : {}\n", format_band_list("n", &p.nr5g_sa_bands())));
+    s.push_str(&format!("  NR5G NSA Bands  : {}\n", format_band_list("n", &p.nr5g_nsa_bands())));
+    if let Some(bp) = p.band_pref {
+        s.push_str(&format!("  Legacy BandMask : {bp:#018x}\n"));
+    }
+    s
+}
+
+/// Live QRTR connection holding DMS and NAS service clients.
+pub struct ModemSession {
+    nas: Client,
+    dms: Option<Client>,
+}
+
+impl ModemSession {
+    pub fn connect() -> Result<Self, Error> {
+        let nas = Client::connect(service::NAS, LOOKUP_TIMEOUT)?;
+        let dms = Client::connect(service::DMS, LOOKUP_TIMEOUT).ok();
+        Ok(Self { nas, dms })
+    }
+
+    pub fn query_snapshot(&self) -> Result<NetworkSnapshot, Error> {
+        let mut warnings = Vec::new();
+        let operating_mode = match &self.dms {
+            Some(d) => match dms::get_operating_mode(d) {
+                Ok(m) => m,
+                Err(e) => {
+                    warnings.push(format!("DMS operating mode: {e}"));
+                    None
+                }
+            },
+            None => {
+                warnings.push("DMS service unavailable".to_owned());
+                None
+            }
+        };
+
+        let serving = nas::get_serving_system(&self.nas)?;
+        let system_info = match nas::get_system_info(&self.nas) {
+            Ok(si) => Some(si),
+            Err(e) => {
+                warnings.push(format!("NAS system info: {e}"));
+                None
+            }
+        };
+        let rf_bands = match nas::get_rf_band_info(&self.nas) {
+            Ok(b) => b,
+            Err(e) => {
+                warnings.push(format!("NAS RF band info: {e}"));
+                Vec::new()
+            }
+        };
+        let signal = match nas::get_signal_info(&self.nas) {
+            Ok(sig) => sig,
+            Err(e) => {
+                warnings.push(format!("NAS signal info: {e}"));
+                None
+            }
+        };
+        let cell_location = match nas::get_cell_location_info(&self.nas) {
+            Ok(cl) => cl,
+            Err(e) => {
+                warnings.push(format!("NAS cell location: {e}"));
+                None
+            }
+        };
+        let prefs = match nas::get_selection_preferences(&self.nas) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                warnings.push(format!("NAS selection prefs: {e}"));
+                None
+            }
+        };
+
+        Ok(NetworkSnapshot {
+            timestamp_unix: unix_now(),
+            operating_mode,
+            serving,
+            system_info,
+            rf_bands,
+            signal,
+            cell_location,
+            prefs,
+            warnings,
+        })
+    }
+
+    pub fn query_band_caps(&self) -> Result<BandCapabilities, Error> {
+        let dms = match &self.dms {
+            Some(d) => d,
+            None => return Err(Error::ServiceNotFound(service::DMS)),
+        };
+        dms::get_band_capabilities(dms)
+    }
+
+    pub fn query_prefs(&self) -> Result<SelectionPreferences, Error> {
+        nas::get_selection_preferences(&self.nas)
+    }
+
+    pub fn apply_update(&self, update: &SelectionUpdate) -> Result<(), Error> {
+        nas::set_selection_preferences(&self.nas, update)
+    }
+
+    /// Restore RAT Auto and hardware-default LTE / NR-SA / NR-NSA / legacy band masks.
+    pub fn restore_defaults(&self, permanent: bool) -> Result<BandCapabilities, Error> {
+        let caps = self.query_band_caps()?;
+        let update = SelectionUpdate {
+            mode_pref: Some(RatPreset::Auto.mode_mask()),
+            band_pref: if caps.legacy_mask != 0 {
+                Some(caps.legacy_mask)
+            } else {
+                None
+            },
+            ext_lte_band_pref: if !caps.lte_bands.is_empty() {
+                Some(caps.lte_ext_mask())
+            } else {
+                None
+            },
+            nr5g_sa_band_pref: if !caps.nr5g_bands.is_empty() {
+                Some(caps.nr5g_mask())
+            } else {
+                None
+            },
+            nr5g_nsa_band_pref: if !caps.nr5g_bands.is_empty() {
+                Some(caps.nr5g_mask())
+            } else {
+                None
+            },
+            service_domain: Some(nas::SERVICE_DOMAIN_CS_PS),
+            usage_setting: Some(nas::USAGE_DATA_CENTRIC),
+            voice_domain: Some(nas::VOICE_PS_PREFERRED),
+            permanent,
+        };
+        self.apply_update(&update)?;
+        Ok(caps)
+    }
+}
+
+/// Send an arbitrary raw QMI request to any QRTR service ID.
+pub fn send_raw(
+    service_id: u32,
+    msg_id: u16,
+    tlvs: Vec<(u8, Vec<u8>)>,
+    timeout: Duration,
+) -> Result<Message, Error> {
+    let client = Client::connect(service_id, LOOKUP_TIMEOUT)?;
+    let mut msg = Message::request(msg_id);
+    for (tag, val) in tlvs {
+        msg = msg.with(tag, val);
+    }
+    client.request(msg, timeout)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bands::bands_to_mask_words;
+
+    #[test]
+    fn formatted_diag_is_pure_ascii() {
+        let snap = NetworkSnapshot {
+            timestamp_unix: 1_766_000_000,
+            operating_mode: Some(0),
+            serving: ServingSystem {
+                registration: 1,
+                cs_attach: 1,
+                ps_attach: 1,
+                selected_network: 2,
+                radios: vec![nas::RADIO_5GNR],
+                roaming: Some(false),
+                mcc: Some(460),
+                mnc: Some(11),
+                operator_name: Some("China Telecom".to_owned()),
+            },
+            system_info: Some(SystemInfo {
+                nr5g_avail: Some(1),
+                dcnr_restricted: Some(0),
+                sim_reject_state: Some(1),
+            }),
+            rf_bands: vec![RfBandEntry {
+                radio: nas::RADIO_5GNR,
+                band_enum: 269,
+                band_name: "NR n78".to_owned(),
+                channel: 633984,
+                bandwidth: Some(17),
+            }],
+            signal: Some(SignalInfo {
+                nr_rsrp_dbm: Some(-90),
+                nr_rsrq_db: Some(-10),
+                nr_snr_db: Some(20.5),
+                ..SignalInfo::default()
+            }),
+            cell_location: Some(CellLocationInfo::default()),
+            prefs: Some(SelectionPreferences {
+                mode_pref: Some(rat_mode::AUTO_ALL),
+                ext_lte_band_pref: Some(bands_to_mask_words::<4>(&[1, 3, 41])),
+                nr5g_sa_band_pref: Some(bands_to_mask_words::<8>(&[1, 78])),
+                nr5g_nsa_band_pref: Some(bands_to_mask_words::<8>(&[78])),
+                service_domain: Some(nas::SERVICE_DOMAIN_CS_PS),
+                usage_setting: Some(nas::USAGE_DATA_CENTRIC),
+                voice_domain: Some(nas::VOICE_PS_PREFERRED),
+                ..SelectionPreferences::default()
+            }),
+            warnings: Vec::new(),
+        };
+        let text = format_snapshot(&snap);
+        assert!(text.is_ascii(), "diag report must be pure ASCII");
+        assert!(text.contains("China Telecom"));
+        assert!(text.contains("NR n78"));
+        assert!(text.contains("NR 100 MHz"));
+        assert!(text.contains("SA + NSA"));
+        assert!(text.contains("PS Preferred"));
+    }
+}

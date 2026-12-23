@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Bixi QMI Menu
+Comment=Native QMI over QRTR modem debug, RAT/NR mode, and band lock tool
+Exec=bixi-qmi-menu
+Icon=network-cellular-signal-excellent
+Terminal=false
+Categories=Utility;Network;System;
+Keywords=QMI;QRTR;5G;NR;LTE;Band;Modem;Denial;
+StartupWMClass=bixi-qmi-menu
