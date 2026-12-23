@@ -25,6 +25,21 @@ pub enum Command {
     Restore {
         permanent: bool,
     },
+    LockLte {
+        earfcn: u32,
+        pci: u16,
+    },
+    LockNr {
+        arfcn: u32,
+        pci: Option<u16>,
+        scs_khz: u32,
+        band: Option<u16>,
+    },
+    UnlockCell {
+        lte: bool,
+        nr: bool,
+    },
+    CellLockStatus,
     Raw {
         service_id: u32,
         msg_id: u16,
@@ -49,6 +64,11 @@ USAGE:
       --usage <data|voice>
       --permanent                        Persist across reboot (default: power-cycle)
   bixi-qmi-menu restore [--permanent]    Restore Auto RAT and HW default band masks
+  bixi-qmi-menu cell-lock-status         Show active LTE/NR5G cell lock state
+  bixi-qmi-menu lock-lte <earfcn> <pci>  Lock modem to one LTE cell
+  bixi-qmi-menu lock-nr <arfcn> [pci] --scs <15|30|60|120|240> [--band <1..512>]
+      (when <pci> is given, --band is required; without <pci>, locks ARFCN+SCS)
+  bixi-qmi-menu unlock-cell [lte|nr|all] Clear LTE and/or NR5G cell lock (default: all)
   bixi-qmi-menu raw <svc> <msg> [tlv...] [--timeout-ms N]
       example: bixi-qmi-menu raw 0x03 0x0024
       example: bixi-qmi-menu raw 0x03 0x0033 0x17:00 0x21:02000000
@@ -94,6 +114,78 @@ pub fn parse_args(args: &[String]) -> Result<Command, Error> {
         "-V" | "--version" => Ok(Command::Version),
         "status" => Ok(Command::Status),
         "prefs" => Ok(Command::Prefs),
+        "cell-lock-status" => Ok(Command::CellLockStatus),
+        "lock-lte" => {
+            let earfcn_s = args.get(1).ok_or_else(|| Error::InvalidInput("lock-lte requires <earfcn> <pci>".to_owned()))?;
+            let pci_s = args.get(2).ok_or_else(|| Error::InvalidInput("lock-lte requires <earfcn> <pci>".to_owned()))?;
+            let earfcn = earfcn_s.parse::<u32>().map_err(|_| Error::InvalidInput(format!("invalid EARFCN '{earfcn_s}'")))?;
+            let pci = pci_s.parse::<u16>().map_err(|_| Error::InvalidInput(format!("invalid PCI '{pci_s}'")))?;
+            if pci > 503 {
+                return Err(Error::InvalidInput("LTE PCI must be 0..=503".to_owned()));
+            }
+            Ok(Command::LockLte { earfcn, pci })
+        }
+        "lock-nr" => {
+            let arfcn_s = args.get(1).ok_or_else(|| Error::InvalidInput("lock-nr requires <arfcn> [pci] --scs <kHz> [--band <n>]".to_owned()))?;
+            let arfcn = arfcn_s.parse::<u32>().map_err(|_| Error::InvalidInput(format!("invalid NR ARFCN '{arfcn_s}'")))?;
+            let mut i = 2;
+            let mut pci = None;
+            if let Some(tok) = args.get(i) {
+                if !tok.starts_with('-') {
+                    let p = tok.parse::<u16>().map_err(|_| Error::InvalidInput(format!("invalid NR PCI '{tok}'")))?;
+                    if p > 1007 {
+                        return Err(Error::InvalidInput("NR PCI must be 0..=1007".to_owned()));
+                    }
+                    pci = Some(p);
+                    i += 1;
+                }
+            }
+            let mut scs_khz = None;
+            let mut band = None;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--scs" => {
+                        let v = args.get(i + 1).ok_or_else(|| Error::InvalidInput("missing --scs value".to_owned()))?;
+                        let k = v.parse::<u32>().map_err(|_| Error::InvalidInput(format!("invalid --scs '{v}'")))?;
+                        if nas::scs_enum_from_khz(k).is_none() {
+                            return Err(Error::InvalidInput("SCS must be one of 15, 30, 60, 120, 240".to_owned()));
+                        }
+                        scs_khz = Some(k);
+                        i += 2;
+                    }
+                    "--band" => {
+                        let v = args.get(i + 1).ok_or_else(|| Error::InvalidInput("missing --band value".to_owned()))?;
+                        let stripped = v.strip_prefix('n').or_else(|| v.strip_prefix('N')).unwrap_or(v);
+                        let b = stripped.parse::<u16>().map_err(|_| Error::InvalidInput(format!("invalid --band '{v}'")))?;
+                        if !(1..=512).contains(&b) {
+                            return Err(Error::InvalidInput("NR band must be 1..=512".to_owned()));
+                        }
+                        band = Some(b);
+                        i += 2;
+                    }
+                    other => return Err(Error::InvalidInput(format!("unknown flag '{other}'"))),
+                }
+            }
+            let scs_khz = scs_khz.ok_or_else(|| Error::InvalidInput("lock-nr requires --scs <15|30|60|120|240>".to_owned()))?;
+            if pci.is_some() && band.is_none() {
+                return Err(Error::InvalidInput("lock-nr with PCI requires --band <1..512>".to_owned()));
+            }
+            Ok(Command::LockNr {
+                arfcn,
+                pci,
+                scs_khz,
+                band,
+            })
+        }
+        "unlock-cell" => {
+            let target = args.get(1).map(|s| s.to_ascii_lowercase()).unwrap_or_else(|| "all".to_owned());
+            match target.as_str() {
+                "all" => Ok(Command::UnlockCell { lte: true, nr: true }),
+                "lte" => Ok(Command::UnlockCell { lte: true, nr: false }),
+                "nr" | "nr5g" | "5g" => Ok(Command::UnlockCell { lte: false, nr: true }),
+                other => Err(Error::InvalidInput(format!("unknown unlock-cell target '{other}' (use lte|nr|all)"))),
+            }
+        }
         "restore" => {
             let mut permanent = false;
             for a in &args[1..] {
@@ -265,6 +357,75 @@ pub fn run_command(cmd: Command) -> Result<(), Error> {
             );
             Ok(())
         }
+        Command::CellLockStatus => {
+            let session = ModemSession::connect()?;
+            match session.query_lte_cell_lock() {
+                Ok(lte) if lte.entries.is_empty() => println!("LTE Cell Lock : unlocked"),
+                Ok(lte) => {
+                    println!("LTE Cell Lock : {} cell(s)", lte.entries.len());
+                    for e in lte.entries {
+                        println!("  EARFCN={} (u16)  PCI={}", e.earfcn, e.pci);
+                    }
+                }
+                Err(e) => println!("LTE Cell Lock : error ({e})"),
+            }
+            match session.query_nr_cell_lock() {
+                Ok(nr) => {
+                    println!("NR Cell Lock  : {}", nas::nr_cell_lock_type_name(nr.lock_type));
+                    if let Some(p) = nr.pci {
+                        println!(
+                            "  ARFCN={}  PCI={}  SCS={} kHz  Bands={:?}",
+                            p.arfcn,
+                            p.pci,
+                            p.scs_khz.map_or("?".into(), |v| v.to_string()),
+                            p.bands
+                        );
+                    }
+                    for a in nr.arfcns {
+                        println!(
+                            "  ARFCN={}  SCS={} kHz",
+                            a.arfcn,
+                            a.scs_khz.map_or("?".into(), |v| v.to_string())
+                        );
+                    }
+                }
+                Err(e) => println!("NR Cell Lock  : error ({e})"),
+            }
+            Ok(())
+        }
+        Command::LockLte { earfcn, pci } => {
+            let session = ModemSession::connect()?;
+            session.lock_lte_cell(earfcn, pci)?;
+            println!("Locked LTE cell: EARFCN={earfcn} PCI={pci}");
+            Ok(())
+        }
+        Command::LockNr { arfcn, pci, scs_khz, band } => {
+            let session = ModemSession::connect()?;
+            if let (Some(p), Some(b)) = (pci, band) {
+                session.lock_nr_cell_pci(arfcn, p, scs_khz, b)?;
+                println!("Locked NR cell: ARFCN={arfcn} PCI={p} SCS={scs_khz}kHz Band=n{b}");
+            } else {
+                session.lock_nr_cell_arfcn(arfcn, scs_khz)?;
+                println!("Locked NR frequency: ARFCN={arfcn} SCS={scs_khz}kHz");
+            }
+            Ok(())
+        }
+        Command::UnlockCell { lte, nr } => {
+            let session = ModemSession::connect()?;
+            if lte {
+                session.clear_lte_cell_lock()?;
+                println!("LTE cell lock cleared.");
+            }
+            if nr {
+                let sent = session.clear_nr_cell_lock()?;
+                if sent {
+                    println!("NR cell lock cleared.");
+                } else {
+                    println!("NR cell lock was already clear.");
+                }
+            }
+            Ok(())
+        }
         Command::Raw {
             service_id,
             msg_id,
@@ -316,5 +477,25 @@ mod tests {
         assert!(parse_args(&s(&["bogus"])).is_err());
         assert!(parse_args(&s(&["set-mode"])).is_err());
         assert!(parse_args(&s(&["raw", "0x03"])).is_err());
+        assert_eq!(parse_args(&s(&["cell-lock-status"])).unwrap(), Command::CellLockStatus);
+        assert_eq!(
+            parse_args(&s(&["lock-lte", "1650", "321"])).unwrap(),
+            Command::LockLte { earfcn: 1650, pci: 321 }
+        );
+        assert!(parse_args(&s(&["lock-lte", "1650", "504"])).is_err());
+        assert_eq!(
+            parse_args(&s(&["lock-nr", "633984", "444", "--scs", "30", "--band", "n78"])).unwrap(),
+            Command::LockNr { arfcn: 633984, pci: Some(444), scs_khz: 30, band: Some(78) }
+        );
+        assert_eq!(
+            parse_args(&s(&["lock-nr", "633984", "--scs", "30"])).unwrap(),
+            Command::LockNr { arfcn: 633984, pci: None, scs_khz: 30, band: None }
+        );
+        assert!(parse_args(&s(&["lock-nr", "633984", "444", "--scs", "30"])).is_err());
+        assert!(parse_args(&s(&["lock-nr", "633984", "--scs", "25"])).is_err());
+        assert_eq!(parse_args(&s(&["unlock-cell"])).unwrap(), Command::UnlockCell { lte: true, nr: true });
+        assert_eq!(parse_args(&s(&["unlock-cell", "lte"])).unwrap(), Command::UnlockCell { lte: true, nr: false });
+        assert_eq!(parse_args(&s(&["unlock-cell", "nr"])).unwrap(), Command::UnlockCell { lte: false, nr: true });
+        assert!(parse_args(&s(&["unlock-cell", "gsm"])).is_err());
     }
 }

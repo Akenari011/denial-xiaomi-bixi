@@ -198,25 +198,39 @@ pub fn format_snapshot(snap: &NetworkSnapshot) -> String {
         Some(cl) => {
             if let Some(nr) = &cl.nr5g {
                 s.push_str(&format!(
-                    "  NR5G Cell       : PLMN={}-{}  TAC={}  GCI={:#x}  PCI={}  ARFCN={}  RSRP_raw={}  RSRQ_raw={}  SNR_raw={}\n",
+                    "  NR5G Cell       : PLMN={}-{}  TAC={}  GCI={:#x}  PCI={}  ARFCN={}  RSRP={:.1} dBm  RSRQ={:.1} dB  SNR={:.1} dB\n",
                     nr.mcc,
                     nr.mnc,
                     nr.tac,
                     nr.global_cell_id,
                     nr.pci,
                     nr.arfcn.map_or("-".into(), |a| a.to_string()),
-                    nr.rsrp_raw,
-                    nr.rsrq_raw,
-                    nr.snr_raw
+                    nr.rsrp_dbm(),
+                    nr.rsrq_db(),
+                    nr.snr_db()
                 ));
             } else if let Some(arfcn) = cl.nr5g_arfcn {
                 s.push_str(&format!("  NR5G ARFCN      : {arfcn}\n"));
             }
             if let Some(lte) = &cl.lte {
                 s.push_str(&format!(
-                    "  LTE Cell        : PLMN={}-{}  TAC={}  GCI={:#x}  EARFCN={}  PCI={}  Idle={}  Neighbors={}\n",
+                    "  LTE Cell        : PLMN={}-{}  TAC={}  GCI={:#x}  EARFCN={}  PCI={}  Idle={}  IntraNeighbors={}\n",
                     lte.mcc, lte.mnc, lte.tac, lte.global_cell_id, lte.earfcn, lte.pci, lte.idle, lte.neighbors.len()
                 ));
+                for nb in &lte.neighbors {
+                    s.push_str(&format!(
+                        "    [LTE Intra] EARFCN={}  PCI={:<3}  RSRP={:.1} dBm  RSRQ={:.1} dB  RSSI={:.1} dBm\n",
+                        lte.earfcn, nb.pci, nb.rsrp_dbm(), nb.rsrq_db(), nb.rssi_dbm()
+                    ));
+                }
+            }
+            for grp in &cl.lte_inter_freq {
+                for nb in &grp.cells {
+                    s.push_str(&format!(
+                        "    [LTE Inter] EARFCN={}  PCI={:<3}  RSRP={:.1} dBm  RSRQ={:.1} dB  RSSI={:.1} dBm\n",
+                        grp.earfcn, nb.pci, nb.rsrp_dbm(), nb.rsrq_db(), nb.rssi_dbm()
+                    ));
+                }
             }
             if let Some(ta) = cl.lte_timing_advance {
                 s.push_str(&format!("  LTE TA          : {ta}\n"));
@@ -377,6 +391,34 @@ impl ModemSession {
         nas::set_selection_preferences(&self.nas, update)
     }
 
+    pub fn query_lte_cell_lock(&self) -> Result<nas::LteCellLockState, Error> {
+        nas::get_lte_cell_lock(&self.nas)
+    }
+
+    pub fn query_nr_cell_lock(&self) -> Result<nas::NrCellLockState, Error> {
+        nas::get_nr_cell_lock(&self.nas)
+    }
+
+    pub fn lock_lte_cell(&self, earfcn: u32, pci: u16) -> Result<(), Error> {
+        nas::set_lte_cell_lock(&self.nas, earfcn, pci)
+    }
+
+    pub fn clear_lte_cell_lock(&self) -> Result<(), Error> {
+        nas::clear_lte_cell_lock(&self.nas)
+    }
+
+    pub fn lock_nr_cell_pci(&self, arfcn: u32, pci: u16, scs_khz: u32, band: u16) -> Result<(), Error> {
+        nas::set_nr_cell_lock_pci(&self.nas, arfcn, pci, scs_khz, band)
+    }
+
+    pub fn lock_nr_cell_arfcn(&self, arfcn: u32, scs_khz: u32) -> Result<(), Error> {
+        nas::set_nr_cell_lock_arfcn(&self.nas, arfcn, scs_khz)
+    }
+
+    pub fn clear_nr_cell_lock(&self) -> Result<bool, Error> {
+        nas::clear_nr_cell_lock(&self.nas)
+    }
+
     /// Restore RAT Auto and hardware-default LTE / NR-SA / NR-NSA / legacy band masks.
     pub fn restore_defaults(&self, permanent: bool) -> Result<BandCapabilities, Error> {
         let caps = self.query_band_caps()?;
@@ -494,7 +536,33 @@ mod tests {
                 nr_snr_db: Some(20.5),
                 ..SignalInfo::default()
             }),
-            cell_location: Some(CellLocationInfo::default()),
+            cell_location: Some(CellLocationInfo {
+                lte: Some(nas::LteCellInfo {
+                    idle: false,
+                    mcc: "460".to_owned(),
+                    mnc: "11".to_owned(),
+                    tac: 12345,
+                    global_cell_id: 0x123456,
+                    earfcn: 1650,
+                    pci: 321,
+                    neighbors: vec![nas::LteNeighborCell {
+                        pci: 322,
+                        rsrq_raw: -115,
+                        rsrp_raw: -980,
+                        rssi_raw: -700,
+                    }],
+                }),
+                lte_inter_freq: vec![nas::LteInterFreqGroup {
+                    earfcn: 68586,
+                    cells: vec![nas::LteNeighborCell {
+                        pci: 501,
+                        rsrq_raw: -125,
+                        rsrp_raw: -1045,
+                        rssi_raw: -780,
+                    }],
+                }],
+                ..CellLocationInfo::default()
+            }),
             prefs: Some(SelectionPreferences {
                 mode_pref: Some(rat_mode::AUTO_ALL),
                 ext_lte_band_pref: Some(bands_to_mask_words::<4>(&[1, 3, 41])),
@@ -519,6 +587,9 @@ mod tests {
         assert!(text.contains("LTE Cphy CA Info (0x00AC)"));
         assert!(text.contains("[SCell1]"));
         assert!(text.contains("Activated"));
+        assert!(text.contains("[LTE Intra] EARFCN=1650  PCI=322"));
+        assert!(text.contains("-98.0 dBm"));
+        assert!(text.contains("[LTE Inter] EARFCN=68586  PCI=501"));
         assert!(text.contains("SA + NSA"));
         assert!(text.contains("PS Preferred"));
     }

@@ -365,6 +365,12 @@ enum BandTab {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum CellLockRat {
+    Lte,
+    Nr5g,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum AutoRefresh {
     Off,
     Sec2,
@@ -410,6 +416,25 @@ enum WorkerCmd {
     RestoreDefaults {
         permanent: bool,
     },
+    QueryCellLocks,
+    LockLteCell {
+        earfcn: u32,
+        pci: u16,
+    },
+    LockNrCellPci {
+        arfcn: u32,
+        pci: u16,
+        scs_khz: u32,
+        band: u16,
+    },
+    LockNrCellArfcn {
+        arfcn: u32,
+        scs_khz: u32,
+    },
+    UnlockCells {
+        lte: bool,
+        nr: bool,
+    },
     SendRaw {
         service_id: u32,
         msg_id: u16,
@@ -429,6 +454,14 @@ enum WorkerEvent {
         result: Result<(), String>,
     },
     Restored(Result<BandCapabilities, String>),
+    CellLockStatus {
+        lte: Result<nas::LteCellLockState, String>,
+        nr: Result<nas::NrCellLockState, String>,
+    },
+    CellLockDone {
+        label: String,
+        result: Result<String, String>,
+    },
     RawResult(Result<String, String>),
 }
 
@@ -480,6 +513,87 @@ fn spawn_worker(cmd_rx: Receiver<WorkerCmd>, ev_tx: Sender<WorkerEvent>) {
                         session = None;
                     }
                     let _ = ev_tx.send(WorkerEvent::Restored(result));
+                }
+                WorkerCmd::QueryCellLocks => {
+                    let (lte, nr) = match ensure_session(&mut session) {
+                        Ok(s) => (
+                            s.query_lte_cell_lock().map_err(|e| e.to_string()),
+                            s.query_nr_cell_lock().map_err(|e| e.to_string()),
+                        ),
+                        Err(e) => {
+                            session = None;
+                            (Err(e.clone()), Err(e))
+                        }
+                    };
+                    let _ = ev_tx.send(WorkerEvent::CellLockStatus { lte, nr });
+                }
+                WorkerCmd::LockLteCell { earfcn, pci } => {
+                    let result = ensure_session(&mut session).and_then(|s| {
+                        s.lock_lte_cell(earfcn, pci)
+                            .map(|()| format!("EARFCN={earfcn} PCI={pci}"))
+                            .map_err(|e| e.to_string())
+                    });
+                    if result.is_err() {
+                        session = None;
+                    }
+                    let _ = ev_tx.send(WorkerEvent::CellLockDone {
+                        label: "LTE".to_owned(),
+                        result,
+                    });
+                }
+                WorkerCmd::LockNrCellPci {
+                    arfcn,
+                    pci,
+                    scs_khz,
+                    band,
+                } => {
+                    let result = ensure_session(&mut session).and_then(|s| {
+                        s.lock_nr_cell_pci(arfcn, pci, scs_khz, band)
+                            .map(|()| format!("ARFCN={arfcn} PCI={pci} SCS={scs_khz}kHz n{band}"))
+                            .map_err(|e| e.to_string())
+                    });
+                    if result.is_err() {
+                        session = None;
+                    }
+                    let _ = ev_tx.send(WorkerEvent::CellLockDone {
+                        label: "NR".to_owned(),
+                        result,
+                    });
+                }
+                WorkerCmd::LockNrCellArfcn { arfcn, scs_khz } => {
+                    let result = ensure_session(&mut session).and_then(|s| {
+                        s.lock_nr_cell_arfcn(arfcn, scs_khz)
+                            .map(|()| format!("ARFCN={arfcn} SCS={scs_khz}kHz"))
+                            .map_err(|e| e.to_string())
+                    });
+                    if result.is_err() {
+                        session = None;
+                    }
+                    let _ = ev_tx.send(WorkerEvent::CellLockDone {
+                        label: "NR".to_owned(),
+                        result,
+                    });
+                }
+                WorkerCmd::UnlockCells { lte, nr } => {
+                    let result = ensure_session(&mut session).and_then(|s| {
+                        let mut msgs = Vec::new();
+                        if lte {
+                            s.clear_lte_cell_lock().map_err(|e| e.to_string())?;
+                            msgs.push("LTE cleared");
+                        }
+                        if nr {
+                            let sent = s.clear_nr_cell_lock().map_err(|e| e.to_string())?;
+                            msgs.push(if sent { "NR cleared" } else { "NR already clear" });
+                        }
+                        Ok(msgs.join(", "))
+                    });
+                    if result.is_err() {
+                        session = None;
+                    }
+                    let _ = ev_tx.send(WorkerEvent::CellLockDone {
+                        label: "Unlock".to_owned(),
+                        result,
+                    });
                 }
                 WorkerCmd::SendRaw {
                     service_id,
@@ -534,6 +648,16 @@ struct QmiApp {
     sel_nr_sa_bands: BTreeSet<u16>,
     sel_nr_nsa_bands: BTreeSet<u16>,
     confirm_empty_band_lock: bool,
+
+    // Cell lock state
+    cell_lock_rat: CellLockRat,
+    cell_lock_earfcn: String,
+    cell_lock_pci: String,
+    cell_lock_nr_scs: u32,
+    cell_lock_nr_band: String,
+    lte_cell_lock: Option<nas::LteCellLockState>,
+    nr_cell_lock: Option<nas::NrCellLockState>,
+    pending_quick_lock: Option<(u32, u16)>,
 
     // Raw QMI state
     raw_svc: String,
@@ -593,6 +717,14 @@ impl QmiApp {
             sel_nr_sa_bands: BTreeSet::new(),
             sel_nr_nsa_bands: BTreeSet::new(),
             confirm_empty_band_lock: false,
+            cell_lock_rat: CellLockRat::Lte,
+            cell_lock_earfcn: String::new(),
+            cell_lock_pci: String::new(),
+            cell_lock_nr_scs: 30,
+            cell_lock_nr_band: "78".to_owned(),
+            lte_cell_lock: None,
+            nr_cell_lock: None,
+            pending_quick_lock: None,
             raw_svc: "0x03".to_owned(),
             raw_msg: "0x0024".to_owned(),
             raw_tlvs: String::new(),
@@ -768,6 +900,55 @@ impl QmiApp {
                         Lang::En => format!("Restore failed: {e}"),
                     });
                 }
+                WorkerEvent::CellLockStatus { lte, nr } => {
+                    let mut parts = Vec::new();
+                    let mut any_err = false;
+                    match lte {
+                        Ok(s) => {
+                            self.connected = true;
+                            parts.push(match lang {
+                                Lang::Zh => format!("LTE 锁: {}", s.entries.len()),
+                                Lang::En => format!("LTE lock: {}", s.entries.len()),
+                            });
+                            self.lte_cell_lock = Some(s);
+                        }
+                        Err(e) => {
+                            any_err = true;
+                            parts.push(format!("LTE err: {e}"));
+                        }
+                    }
+                    match nr {
+                        Ok(s) => {
+                            self.connected = true;
+                            parts.push(format!("NR: {}", nas::nr_cell_lock_type_name(s.lock_type)));
+                            self.nr_cell_lock = Some(s);
+                        }
+                        Err(e) => {
+                            any_err = true;
+                            parts.push(format!("NR err: {e}"));
+                        }
+                    }
+                    if any_err {
+                        self.set_err(parts.join(" | "));
+                    } else {
+                        self.set_ok(parts.join(" | "));
+                    }
+                }
+                WorkerEvent::CellLockDone { label, result } => match result {
+                    Ok(detail) => {
+                        self.connected = true;
+                        self.pending_quick_lock = None;
+                        self.set_ok(match lang {
+                            Lang::Zh => format!("小区锁完成 ({label}): {detail}"),
+                            Lang::En => format!("Cell lock done ({label}): {detail}"),
+                        });
+                        self.send_cmd(WorkerCmd::QueryCellLocks);
+                    }
+                    Err(e) => self.set_err(match lang {
+                        Lang::Zh => format!("小区锁失败 ({label}): {e}"),
+                        Lang::En => format!("Cell lock failed ({label}): {e}"),
+                    }),
+                },
                 WorkerEvent::RawResult(Ok(text)) => {
                     self.connected = true;
                     self.raw_output = text;
@@ -876,8 +1057,12 @@ impl QmiApp {
                 .min_size(Vec2::new(w, 44.0));
                 if ui.add(btn).clicked() {
                     self.tab = tab;
-                    if tab == Tab::Bands && self.caps.is_none() && !self.busy {
-                        self.send_cmd(WorkerCmd::LoadCapsAndPrefs);
+                    if tab == Tab::Bands && !self.busy {
+                        if self.caps.is_none() {
+                            self.send_cmd(WorkerCmd::LoadCapsAndPrefs);
+                        } else if self.lte_cell_lock.is_none() && self.nr_cell_lock.is_none() {
+                            self.send_cmd(WorkerCmd::QueryCellLocks);
+                        }
                     }
                 }
             }
@@ -1174,13 +1359,22 @@ impl QmiApp {
                         "NR TAC / ARFCN",
                         &format!("{}  /  {}", nr.tac, nr.arfcn.map_or("-".into(), |a| a.to_string())),
                     );
+                    kv_row(
+                        ui,
+                        tr(lang, "NR 小区信号", "NR Cell Signal"),
+                        &format!(
+                            "RSRP {:.1} | RSRQ {:.1} | SNR {:.1}",
+                            nr.rsrp_dbm(),
+                            nr.rsrq_db(),
+                            nr.snr_db()
+                        ),
+                    );
                 } else if let Some(a) = cl.nr5g_arfcn {
                     kv_row(ui, "NR ARFCN", &a.to_string());
                 }
                 if let Some(ref l) = cl.lte {
                     kv_row(ui, "LTE Cell ID", &format!("{:#x}  PCI {}", l.global_cell_id, l.pci));
                     kv_row(ui, "LTE TAC / EARFCN", &format!("{}  /  {}", l.tac, l.earfcn));
-                    kv_row(ui, tr(lang, "LTE 邻区数", "LTE Neighbors"), &l.neighbors.len().to_string());
                 }
                 if let Some(ta) = cl.lte_timing_advance {
                     kv_row(ui, "LTE TA", &ta.to_string());
@@ -1191,6 +1385,66 @@ impl QmiApp {
                 if let Some(ref g) = cl.geran {
                     kv_row(ui, "GERAN CID / LAC", &format!("{} / {}", g.cell_id, g.lac));
                 }
+
+                // Inline 2-tap confirm banner for neighbor quick-lock.
+                if let Some((earfcn, pci)) = self.pending_quick_lock {
+                    ui.add_space(6.0);
+                    egui::Frame::new()
+                        .fill(WARN_COLOR.linear_multiply(0.14))
+                        .stroke(Stroke::new(1.0_f32, WARN_COLOR))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(egui::Margin::same(8))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(match lang {
+                                    Lang::Zh => format!("确认锁定 LTE 小区 EARFCN={earfcn} PCI={pci}？（错误锁定可能导致断网）"),
+                                    Lang::En => format!("Lock LTE cell EARFCN={earfcn} PCI={pci}? (Wrong cell may drop service)"),
+                                })
+                                .size(12.0)
+                                .color(WARN_COLOR),
+                            );
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                let bw = (ui.available_width() - 6.0) / 2.0;
+                                if touch_button(ui, tr(lang, "确认锁定", "Confirm Lock"), ACCENT_ACTIVE, bw, 36.0) && !self.busy {
+                                    self.send_cmd(WorkerCmd::LockLteCell { earfcn, pci });
+                                }
+                                if touch_button(ui, tr(lang, "取消", "Cancel"), BTN_IDLE, bw, 36.0) {
+                                    self.pending_quick_lock = None;
+                                }
+                            });
+                        });
+                }
+
+                let intra_count = cl.lte.as_ref().map_or(0, |l| l.neighbors.len());
+                let inter_count: usize = cl.lte_inter_freq.iter().map(|g| g.cells.len()).sum();
+                if intra_count > 0 || inter_count > 0 {
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(match lang {
+                            Lang::Zh => format!("LTE 邻区明细（同频 {intra_count} / 异频 {inter_count}）"),
+                            Lang::En => format!("LTE Neighbors (intra {intra_count} / inter {inter_count})"),
+                        })
+                        .size(12.0)
+                        .strong()
+                        .color(ACCENT),
+                    );
+                    ui.add_space(2.0);
+                    if let Some(ref l) = cl.lte {
+                        for nb in &l.neighbors {
+                            self.ui_lte_neighbor_row(ui, lang, l.earfcn, nb, false);
+                        }
+                    }
+                    for grp in &cl.lte_inter_freq {
+                        for nb in &grp.cells {
+                            self.ui_lte_neighbor_row(ui, lang, grp.earfcn, nb, true);
+                        }
+                    }
+                } else if cl.lte.is_some() {
+                    kv_row(ui, tr(lang, "LTE 邻区", "LTE Neighbors"), tr(lang, "无", "None"));
+                }
             } else {
                 ui.label(
                     RichText::new(tr(lang, "小区位置不可用", "Cell location unavailable"))
@@ -1198,6 +1452,208 @@ impl QmiApp {
                 );
             }
         });
+    }
+
+    fn ui_lte_neighbor_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        lang: Lang,
+        earfcn: u32,
+        nb: &nas::LteNeighborCell,
+        is_inter: bool,
+    ) {
+        let tag = if is_inter { "I" } else { "S" };
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!(
+                    "[{tag}] PCI {:<3} CH {earfcn}  RSRP {:.1}  RSRQ {:.1}",
+                    nb.pci,
+                    nb.rsrp_dbm(),
+                    nb.rsrq_db()
+                ))
+                .size(11.5)
+                .monospace()
+                .color(Color32::WHITE),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let btn = egui::Button::new(
+                    RichText::new(tr(lang, "锁定", "Lock")).size(11.5).strong().color(Color32::WHITE),
+                )
+                .fill(BTN_IDLE)
+                .stroke(Stroke::new(1.0_f32, ACCENT.linear_multiply(0.7)))
+                .corner_radius(CornerRadius::same(6))
+                .min_size(Vec2::new(46.0, 26.0));
+                if ui.add(btn).clicked() {
+                    self.cell_lock_rat = CellLockRat::Lte;
+                    self.cell_lock_earfcn = earfcn.to_string();
+                    self.cell_lock_pci = nb.pci.to_string();
+                    self.pending_quick_lock = Some((earfcn, nb.pci));
+                }
+            });
+        });
+        ui.add_space(2.0);
+    }
+
+    fn ui_cell_lock_card(&mut self, ui: &mut egui::Ui) {
+        let lang = self.lang;
+        card(ui, |ui| {
+            section_title(ui, tr(lang, "手动锁小区 / 频点 (Cell & ARFCN Lock)", "CELL & ARFCN LOCK"));
+            ui.horizontal(|ui| {
+                let w = (ui.available_width() - 6.0) / 2.0;
+                if choice_button(ui, "LTE", self.cell_lock_rat == CellLockRat::Lte, w, 40.0) {
+                    self.cell_lock_rat = CellLockRat::Lte;
+                }
+                if choice_button(ui, "NR5G", self.cell_lock_rat == CellLockRat::Nr5g, w, 40.0) {
+                    self.cell_lock_rat = CellLockRat::Nr5g;
+                }
+            });
+            ui.add_space(6.0);
+            match self.cell_lock_rat {
+                CellLockRat::Lte => {
+                    ui.horizontal(|ui| {
+                        ui.label("EARFCN:");
+                        ui.add(egui::TextEdit::singleline(&mut self.cell_lock_earfcn).desired_width(110.0));
+                        ui.label("PCI:");
+                        ui.add(egui::TextEdit::singleline(&mut self.cell_lock_pci).desired_width(76.0));
+                    });
+                }
+                CellLockRat::Nr5g => {
+                    ui.horizontal(|ui| {
+                        ui.label("ARFCN:");
+                        ui.add(egui::TextEdit::singleline(&mut self.cell_lock_earfcn).desired_width(105.0));
+                        ui.label(tr(lang, "PCI(可空):", "PCI(opt):"));
+                        ui.add(egui::TextEdit::singleline(&mut self.cell_lock_pci).desired_width(64.0));
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label("Band n:");
+                        ui.add(egui::TextEdit::singleline(&mut self.cell_lock_nr_band).desired_width(58.0));
+                        ui.label("SCS:");
+                        for khz in [15u32, 30, 60, 120, 240] {
+                            let on = self.cell_lock_nr_scs == khz;
+                            if choice_button(ui, &format!("{khz}"), on, 40.0, 32.0) {
+                                self.cell_lock_nr_scs = khz;
+                            }
+                        }
+                    });
+                }
+            }
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(tr(
+                    lang,
+                    "提示: 锁错小区/频点可能导致无服务；可点击“解除小区锁”或重启恢复。NR 留空 PCI 时仅锁频点。",
+                    "Note: Wrong cell/ARFCN may drop service; unlock or reboot to recover. Blank NR PCI = freq lock.",
+                ))
+                .size(11.5)
+                .color(WARN_COLOR),
+            );
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let w = (ui.available_width() - 12.0) / 3.0;
+                if touch_button(ui, tr(lang, "应用锁小区", "Lock Cell"), ACCENT_ACTIVE, w, 44.0) && !self.busy {
+                    self.apply_manual_cell_lock();
+                }
+                if touch_button(ui, tr(lang, "解除小区锁", "Unlock"), Color32::from_rgb(108, 72, 32), w, 44.0) && !self.busy {
+                    self.send_cmd(WorkerCmd::UnlockCells { lte: true, nr: true });
+                }
+                if touch_button(ui, tr(lang, "查询锁状态", "Query Lock"), BTN_IDLE, w, 44.0) && !self.busy {
+                    self.send_cmd(WorkerCmd::QueryCellLocks);
+                }
+            });
+            if self.lte_cell_lock.is_some() || self.nr_cell_lock.is_some() {
+                ui.add_space(6.0);
+                if let Some(ref l) = self.lte_cell_lock {
+                    let val = if l.entries.is_empty() {
+                        tr(lang, "未锁定", "Unlocked").to_owned()
+                    } else {
+                        l.entries
+                            .iter()
+                            .map(|e| format!("CH {} PCI {}", e.earfcn, e.pci))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    };
+                    kv_row(ui, "LTE Lock", &val);
+                }
+                if let Some(ref n) = self.nr_cell_lock {
+                    let val = match n.lock_type {
+                        nas::NRCELL_TYPE_NONE => tr(lang, "未锁定", "Unlocked").to_owned(),
+                        nas::NRCELL_TYPE_PCI => n.pci.as_ref().map_or("PCI".to_owned(), |p| {
+                            format!(
+                                "CH {} PCI {} SCS {}kHz",
+                                p.arfcn,
+                                p.pci,
+                                p.scs_khz.map_or("?".into(), |v| v.to_string())
+                            )
+                        }),
+                        nas::NRCELL_TYPE_ARFCN => n.arfcns.first().map_or("ARFCN".to_owned(), |a| {
+                            format!(
+                                "CH {} SCS {}kHz",
+                                a.arfcn,
+                                a.scs_khz.map_or("?".into(), |v| v.to_string())
+                            )
+                        }),
+                        other => nas::nr_cell_lock_type_name(other).to_owned(),
+                    };
+                    kv_row(ui, "NR Lock", &val);
+                }
+            }
+        });
+    }
+
+    fn apply_manual_cell_lock(&mut self) {
+        let lang = self.lang;
+        let arfcn = match self.cell_lock_earfcn.trim().parse::<u32>() {
+            Ok(v) => v,
+            Err(_) => {
+                self.set_err(tr(lang, "EARFCN/ARFCN 必须是正整数", "EARFCN/ARFCN must be an integer"));
+                return;
+            }
+        };
+        match self.cell_lock_rat {
+            CellLockRat::Lte => {
+                let pci = match self.cell_lock_pci.trim().parse::<u16>() {
+                    Ok(p) if p <= 503 => p,
+                    _ => {
+                        self.set_err(tr(lang, "LTE PCI 必须是 0..503", "LTE PCI must be 0..503"));
+                        return;
+                    }
+                };
+                self.send_cmd(WorkerCmd::LockLteCell { earfcn: arfcn, pci });
+            }
+            CellLockRat::Nr5g => {
+                let pci_str = self.cell_lock_pci.trim();
+                if pci_str.is_empty() {
+                    self.send_cmd(WorkerCmd::LockNrCellArfcn {
+                        arfcn,
+                        scs_khz: self.cell_lock_nr_scs,
+                    });
+                } else {
+                    let pci = match pci_str.parse::<u16>() {
+                        Ok(p) if p <= 1007 => p,
+                        _ => {
+                            self.set_err(tr(lang, "NR PCI 必须是 0..1007", "NR PCI must be 0..1007"));
+                            return;
+                        }
+                    };
+                    let b_str = self.cell_lock_nr_band.trim();
+                    let b_str = b_str.strip_prefix('n').or_else(|| b_str.strip_prefix('N')).unwrap_or(b_str);
+                    let band = match b_str.parse::<u16>() {
+                        Ok(b) if (1..=512).contains(&b) => b,
+                        _ => {
+                            self.set_err(tr(lang, "NR Band 必须是 1..512", "NR Band must be 1..512"));
+                            return;
+                        }
+                    };
+                    self.send_cmd(WorkerCmd::LockNrCellPci {
+                        arfcn,
+                        pci,
+                        scs_khz: self.cell_lock_nr_scs,
+                        band,
+                    });
+                }
+            }
+        }
     }
 
     fn ui_duration_toggle(&mut self, ui: &mut egui::Ui) {
@@ -1531,6 +1987,9 @@ impl QmiApp {
             };
             self.send_cmd(WorkerCmd::ApplyUpdate { label, update });
         }
+
+        ui.add_space(10.0);
+        self.ui_cell_lock_card(ui);
     }
 
     fn active_band_set(&self) -> &BTreeSet<u16> {
@@ -1561,6 +2020,8 @@ impl QmiApp {
                     ("CA Info", "0x03", "0x00ac", ""),
                     ("Signal", "0x03", "0x004f", ""),
                     ("CellLoc", "0x03", "0x0043", ""),
+                    ("LTE Lock?", "0x03", "0x00d7", ""),
+                    ("NR Lock?", "0x03", "0x010f", ""),
                     ("GetSSP", "0x03", "0x0034", ""),
                     ("DMS Caps", "0x02", "0x0045", ""),
                     ("DMS Mode", "0x02", "0x002d", ""),

@@ -19,6 +19,10 @@ Standalone pure-Rust QMI over QRTR debug tool and native Wayland touch GUI for D
   - `bixi-qmi-menu prefs`
   - `bixi-qmi-menu set-mode <auto|nr-only|nr-lte|lte-only> [--nr sa+nsa|sa|nsa] [--voice ps-pref|ps-only|cs-pref|cs-only] [--domain cs-ps|ps-only|cs-only] [--usage data|voice] [--permanent]`
   - `bixi-qmi-menu restore [--permanent]`
+  - `bixi-qmi-menu cell-lock-status`
+  - `bixi-qmi-menu lock-lte <earfcn> <pci>`
+  - `bixi-qmi-menu lock-nr <arfcn> [pci] --scs <15|30|60|120|240> [--band <1..512>]`
+  - `bixi-qmi-menu unlock-cell [lte|nr|all]`
   - `bixi-qmi-menu raw <svc> <msg> [tlv...] [--timeout-ms N]`
 
 ## Desktop Entry

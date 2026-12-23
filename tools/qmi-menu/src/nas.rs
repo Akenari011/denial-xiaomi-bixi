@@ -8,7 +8,7 @@ use crate::bands::{
     active_band_name, bands_to_mask_words, decode_mask_le, dl_bandwidth_mhz, dl_bandwidth_name,
     encode_mask_le, format_mhz, mask64_to_bands, mask_words_to_bands, rat_mode, NrMode,
 };
-use crate::qmi::{Client, Error, Message, ERR_INFO_UNAVAILABLE, ERR_NOT_SUPPORTED};
+use crate::qmi::{summarize_tlvs, Client, Error, Message, ERR_INFO_UNAVAILABLE, ERR_NOT_SUPPORTED};
 
 pub const GET_RF_BAND_INFO: u16 = 0x0031;
 pub const SET_SYSTEM_SELECTION_PREFERENCE: u16 = 0x0033;
@@ -18,6 +18,16 @@ pub const GET_SERVING_SYSTEM: u16 = 0x0024;
 pub const GET_SYSTEM_INFO: u16 = 0x004d;
 pub const GET_SIGNAL_INFO: u16 = 0x004f;
 pub const GET_LTE_CPHY_CA_INFO: u16 = 0x00ac;
+pub const GET_LTE_CELL_LOCK: u16 = 0x00d7;
+pub const SET_LTE_CELL_LOCK: u16 = 0x00d8;
+pub const SET_NR_CELL_LOCK: u16 = 0x010e;
+pub const GET_NR_CELL_LOCK: u16 = 0x010f;
+
+pub const NRCELL_TYPE_PCI: u32 = 0;
+pub const NRCELL_TYPE_ARFCN: u32 = 1;
+pub const NRCELL_TYPE_NONE: u32 = 2;
+pub const NRCELL_TYPE_MULTI: u32 = 3;
+pub const NRCELL_TYPE_GNB: u32 = 4;
 
 const TIMEOUT: Duration = Duration::from_secs(8);
 
@@ -905,6 +915,29 @@ pub struct LteNeighborCell {
     pub rssi_raw: i16,
 }
 
+impl LteNeighborCell {
+    /// RSRQ in dB (QMI 0x0043 reports tenths).
+    pub fn rsrq_db(&self) -> f32 {
+        self.rsrq_raw as f32 / 10.0
+    }
+
+    /// RSRP in dBm (QMI 0x0043 reports tenths).
+    pub fn rsrp_dbm(&self) -> f32 {
+        self.rsrp_raw as f32 / 10.0
+    }
+
+    /// RSSI in dBm (QMI 0x0043 reports tenths).
+    pub fn rssi_dbm(&self) -> f32 {
+        self.rssi_raw as f32 / 10.0
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LteInterFreqGroup {
+    pub earfcn: u32,
+    pub cells: Vec<LteNeighborCell>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LteCellInfo {
     pub idle: bool,
@@ -912,7 +945,7 @@ pub struct LteCellInfo {
     pub mnc: String,
     pub tac: u16,
     pub global_cell_id: u32,
-    pub earfcn: u16,
+    pub earfcn: u32,
     pub pci: u16,
     pub neighbors: Vec<LteNeighborCell>,
 }
@@ -928,6 +961,23 @@ pub struct Nr5gCellInfo {
     pub rsrq_raw: i16,
     pub rsrp_raw: i16,
     pub snr_raw: i16,
+}
+
+impl Nr5gCellInfo {
+    /// RSRQ in dB (QMI 0x0043 reports tenths).
+    pub fn rsrq_db(&self) -> f32 {
+        self.rsrq_raw as f32 / 10.0
+    }
+
+    /// RSRP in dBm (QMI 0x0043 reports tenths).
+    pub fn rsrp_dbm(&self) -> f32 {
+        self.rsrp_raw as f32 / 10.0
+    }
+
+    /// SNR in dB (QMI 0x0043 reports tenths).
+    pub fn snr_db(&self) -> f32 {
+        self.snr_raw as f32 / 10.0
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -958,6 +1008,7 @@ pub struct CellLocationInfo {
     pub geran: Option<GeranCellInfo>,
     pub umts: Option<UmtsCellInfo>,
     pub lte: Option<LteCellInfo>,
+    pub lte_inter_freq: Vec<LteInterFreqGroup>,
     pub lte_timing_advance: Option<u32>,
     pub nr5g_arfcn: Option<u32>,
     pub nr5g: Option<Nr5gCellInfo>,
@@ -1014,7 +1065,12 @@ pub fn parse_cell_location_info(msg: &Message) -> CellLocationInfo {
             let (mcc, mnc) = decode_bcd_plmn(&[l[1], l[2], l[3]]);
             let tac = u16::from_le_bytes([l[4], l[5]]);
             let global_cell_id = u32::from_le_bytes(l[6..10].try_into().unwrap());
-            let earfcn = u16::from_le_bytes([l[10], l[11]]);
+            let mut earfcn = u16::from_le_bytes([l[10], l[11]]) as u32;
+            if let Some(ext) = msg.tlv(0x27) {
+                if ext.len() == 4 {
+                    earfcn = u32::from_le_bytes(ext.try_into().unwrap());
+                }
+            }
             let pci = u16::from_le_bytes([l[12], l[13]]);
             let n_cells = l[18] as usize;
             let mut neighbors = Vec::new();
@@ -1040,6 +1096,48 @@ pub fn parse_cell_location_info(msg: &Message) -> CellLocationInfo {
                 pci,
                 neighbors,
             });
+        }
+    }
+
+    if let Some(inter) = msg.tlv(0x14) {
+        if inter.len() >= 2 {
+            let n_freqs = inter[1] as usize;
+            let ext_earfcns: Option<Vec<u32>> = msg.tlv(0x28).and_then(|e| {
+                if e.len() < 1 + n_freqs * 4 || e[0] as usize != n_freqs {
+                    return None;
+                }
+                Some(
+                    (0..n_freqs)
+                        .map(|i| u32::from_le_bytes(e[1 + i * 4..1 + (i + 1) * 4].try_into().unwrap()))
+                        .collect(),
+                )
+            });
+            let mut pos = 2usize;
+            for fi in 0..n_freqs {
+                if pos + 6 > inter.len() {
+                    break;
+                }
+                let mut earfcn = u16::from_le_bytes([inter[pos], inter[pos + 1]]) as u32;
+                if let Some(ref exts) = ext_earfcns {
+                    earfcn = exts[fi];
+                }
+                let n_cells = inter[pos + 5] as usize;
+                pos += 6;
+                let mut cells = Vec::new();
+                for _ in 0..n_cells {
+                    if pos + 10 > inter.len() {
+                        break;
+                    }
+                    cells.push(LteNeighborCell {
+                        pci: u16::from_le_bytes([inter[pos], inter[pos + 1]]),
+                        rsrq_raw: i16::from_le_bytes([inter[pos + 2], inter[pos + 3]]),
+                        rsrp_raw: i16::from_le_bytes([inter[pos + 4], inter[pos + 5]]),
+                        rssi_raw: i16::from_le_bytes([inter[pos + 6], inter[pos + 7]]),
+                    });
+                    pos += 10;
+                }
+                out.lte_inter_freq.push(LteInterFreqGroup { earfcn, cells });
+            }
         }
     }
 
@@ -1234,8 +1332,21 @@ impl SelectionUpdate {
         }
     }
 
-    /// Encode into a NAS Set System Selection Preference (0x0033) QMI request.
-    /// Always includes TLV 0x17 (defaulting to 0x00 power-cycle safe mode).
+    fn with_lte_band_tlv(msg: Message, lte: [u64; 4]) -> Message {
+        // Qualcomm modems reject requests carrying BOTH legacy TLV 0x15 and
+        // extended TLV 0x24 together (per qcom-band-menu.c). Use 0x24 alone
+        // when any band > 64 is set; otherwise use legacy 0x15 alone.
+        let has_high = lte[1] != 0 || lte[2] != 0 || lte[3] != 0;
+        if has_high {
+            msg.with(0x24, encode_mask_le(&lte))
+        } else {
+            msg.with(0x15, lte[0].to_le_bytes())
+        }
+    }
+
+    /// Encode into a single NAS Set System Selection Preference (0x0033) QMI request.
+    /// Always includes TLV 0x17 (defaulting to 0x00 power-cycle safe mode) and never
+    /// emits TLV 0x15 and TLV 0x24 together.
     pub fn to_message(&self) -> Message {
         let mut msg = Message::request(SET_SYSTEM_SELECTION_PREFERENCE)
             .with(0x17, [self.change_duration_byte()]);
@@ -1246,9 +1357,7 @@ impl SelectionUpdate {
             msg = msg.with(0x12, b.to_le_bytes());
         }
         if let Some(lte) = self.ext_lte_band_pref {
-            // Set both legacy 64-bit mask (0x15) and extended 256-bit mask (0x24).
-            msg = msg.with(0x15, lte[0].to_le_bytes());
-            msg = msg.with(0x24, encode_mask_le(&lte));
+            msg = Self::with_lte_band_tlv(msg, lte);
         }
         if let Some(sa) = self.nr5g_sa_band_pref {
             msg = msg.with(0x2f, encode_mask_le(&sa));
@@ -1267,6 +1376,46 @@ impl SelectionUpdate {
         }
         msg
     }
+
+    /// Split an update into incremental 0x0033 requests matching qcom-band-menu.c:
+    /// each band family is sent separately with TLV 0x17 (duration), avoiding
+    /// firmware rejections on combined multi-mask SET requests.
+    pub fn to_incremental_messages(&self) -> Vec<(&'static str, Message)> {
+        let dur = self.change_duration_byte();
+        let base = || {
+            Message::request(SET_SYSTEM_SELECTION_PREFERENCE).with(0x17, [dur])
+        };
+        let mut steps = Vec::new();
+        if let Some(m) = self.mode_pref {
+            steps.push(("mode", base().with(0x11, m.to_le_bytes())));
+        }
+        if self.service_domain.is_some() || self.usage_setting.is_some() || self.voice_domain.is_some() {
+            let mut msg = base();
+            if let Some(sd) = self.service_domain {
+                msg = msg.with(0x18, sd.to_le_bytes());
+            }
+            if let Some(u) = self.usage_setting {
+                msg = msg.with(0x21, u.to_le_bytes());
+            }
+            if let Some(v) = self.voice_domain {
+                msg = msg.with(0x23, v.to_le_bytes());
+            }
+            steps.push(("domain/voice", msg));
+        }
+        if let Some(b) = self.band_pref {
+            steps.push(("legacy-bands", base().with(0x12, b.to_le_bytes())));
+        }
+        if let Some(lte) = self.ext_lte_band_pref {
+            steps.push(("lte-bands", Self::with_lte_band_tlv(base(), lte)));
+        }
+        if let Some(sa) = self.nr5g_sa_band_pref {
+            steps.push(("nr-sa-bands", base().with(0x2f, encode_mask_le(&sa))));
+        }
+        if let Some(nsa) = self.nr5g_nsa_band_pref {
+            steps.push(("nr-nsa-bands", base().with(0x30, encode_mask_le(&nsa))));
+        }
+        steps
+    }
 }
 
 pub fn get_selection_preferences(nas: &Client) -> Result<SelectionPreferences, Error> {
@@ -1275,7 +1424,285 @@ pub fn get_selection_preferences(nas: &Client) -> Result<SelectionPreferences, E
 }
 
 pub fn set_selection_preferences(nas: &Client, update: &SelectionUpdate) -> Result<(), Error> {
-    nas.call(update.to_message(), TIMEOUT).map(drop)
+    let steps = update.to_incremental_messages();
+    for (step, msg) in steps {
+        let summary = summarize_tlvs(&msg);
+        if let Err(err) = nas.call(msg, TIMEOUT) {
+            return Err(err.with_context(format!("step={step} {summary}")));
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// LTE Cell Lock (0x00D7 / 0x00D8) and NR5G Cell Lock (0x010E / 0x010F)
+// Wire layouts verified against Fronsipswu/qcom-band-menu qcom-bandlockd.
+// ---------------------------------------------------------------------------
+
+pub fn scs_enum_from_khz(khz: u32) -> Option<u32> {
+    match khz {
+        15 => Some(0),
+        30 => Some(1),
+        60 => Some(2),
+        120 => Some(3),
+        240 => Some(4),
+        _ => None,
+    }
+}
+
+pub fn scs_khz_from_enum(e: u32) -> Option<u32> {
+    match e {
+        0 => Some(15),
+        1 => Some(30),
+        2 => Some(60),
+        3 => Some(120),
+        4 => Some(240),
+        _ => None,
+    }
+}
+
+pub fn nr_cell_lock_type_name(t: u32) -> &'static str {
+    match t {
+        NRCELL_TYPE_PCI => "PCI",
+        NRCELL_TYPE_ARFCN => "ARFCN",
+        NRCELL_TYPE_NONE => "Unlocked",
+        NRCELL_TYPE_MULTI => "Multi-PCI",
+        NRCELL_TYPE_GNB => "gNodeB",
+        _ => "Unknown",
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LteCellLockEntry {
+    pub pci: u16,
+    /// Reported by modem as u16 in GET 0x00D7 (even though SET 0x00D8 accepts u32).
+    pub earfcn: u16,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LteCellLockState {
+    pub entries: Vec<LteCellLockEntry>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NrCellLockPci {
+    pub pci: u16,
+    pub scs_khz: Option<u32>,
+    pub arfcn: u32,
+    pub bands: Vec<u16>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NrCellLockArfcn {
+    pub arfcn: u32,
+    pub scs_khz: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NrCellLockState {
+    pub lock_type: u32,
+    pub pci: Option<NrCellLockPci>,
+    pub arfcns: Vec<NrCellLockArfcn>,
+}
+
+impl Default for NrCellLockState {
+    fn default() -> Self {
+        Self {
+            lock_type: NRCELL_TYPE_NONE,
+            pci: None,
+            arfcns: Vec::new(),
+        }
+    }
+}
+
+/// Build LTE Cell Lock SET (0x00D8) request for a single `(earfcn, pci)`.
+pub fn lte_cell_lock_request(earfcn: u32, pci: u16) -> Message {
+    let mut val = Vec::with_capacity(7);
+    val.push(1u8);
+    val.extend_from_slice(&pci.to_le_bytes());
+    val.extend_from_slice(&earfcn.to_le_bytes());
+    Message::request(SET_LTE_CELL_LOCK)
+        .with(0x01, val)
+        .with(0x10, [1u8])
+}
+
+/// Build LTE Cell Lock clear request (0x00D8, count=0, apply=1).
+pub fn lte_cell_lock_clear_request() -> Message {
+    Message::request(SET_LTE_CELL_LOCK)
+        .with(0x01, [0u8])
+        .with(0x10, [1u8])
+}
+
+/// Build NR5G Cell Lock SET (0x010E) request for PCI + ARFCN + SCS + band (74-byte TLV 0x10).
+pub fn nr_cell_lock_pci_request(
+    arfcn: u32,
+    pci: u16,
+    scs_khz: u32,
+    band: u16,
+) -> Result<Message, Error> {
+    let scs_enum = scs_enum_from_khz(scs_khz)
+        .ok_or_else(|| Error::InvalidInput(format!("invalid NR SCS {scs_khz} kHz (use 15/30/60/120/240)")))?;
+    if !(1..=512).contains(&band) {
+        return Err(Error::InvalidInput(format!("invalid NR band n{band} (must be 1..=512)")));
+    }
+    let mask = bands_to_mask_words::<8>(&[band]);
+    let mut pval = Vec::with_capacity(74);
+    pval.extend_from_slice(&pci.to_le_bytes());
+    pval.extend_from_slice(&scs_enum.to_le_bytes());
+    pval.extend_from_slice(&arfcn.to_le_bytes());
+    pval.extend_from_slice(&encode_mask_le(&mask));
+    Ok(Message::request(SET_NR_CELL_LOCK)
+        .with(0x01, NRCELL_TYPE_PCI.to_le_bytes())
+        .with(0x10, pval))
+}
+
+/// Build NR5G Cell Lock SET (0x010E) request for ARFCN + SCS only (9-byte TLV 0x11).
+pub fn nr_cell_lock_arfcn_request(arfcn: u32, scs_khz: u32) -> Result<Message, Error> {
+    let scs_enum = scs_enum_from_khz(scs_khz)
+        .ok_or_else(|| Error::InvalidInput(format!("invalid NR SCS {scs_khz} kHz (use 15/30/60/120/240)")))?;
+    let mut aval = Vec::with_capacity(9);
+    aval.push(1u8);
+    aval.extend_from_slice(&arfcn.to_le_bytes());
+    aval.extend_from_slice(&scs_enum.to_le_bytes());
+    Ok(Message::request(SET_NR_CELL_LOCK)
+        .with(0x01, NRCELL_TYPE_ARFCN.to_le_bytes())
+        .with(0x11, aval))
+}
+
+/// Build NR5G Cell Lock clear request (0x010E, type=2 None).
+pub fn nr_cell_lock_clear_request() -> Message {
+    Message::request(SET_NR_CELL_LOCK).with(0x01, NRCELL_TYPE_NONE.to_le_bytes())
+}
+
+pub fn parse_lte_cell_lock(msg: &Message) -> LteCellLockState {
+    let mut entries = Vec::new();
+    if let Some(list) = msg.tlv(0x10) {
+        if !list.is_empty() {
+            let count = list[0] as usize;
+            for i in 0..count {
+                let off = 1 + i * 4;
+                if off + 4 > list.len() {
+                    break;
+                }
+                entries.push(LteCellLockEntry {
+                    pci: u16::from_le_bytes([list[off], list[off + 1]]),
+                    earfcn: u16::from_le_bytes([list[off + 2], list[off + 3]]),
+                });
+            }
+        }
+    }
+    LteCellLockState { entries }
+}
+
+pub fn parse_nr_cell_lock(msg: &Message) -> NrCellLockState {
+    let lock_type = match msg.tlv(0x10) {
+        Some(b) if b.len() >= 4 => u32::from_le_bytes(b[0..4].try_into().unwrap()),
+        _ => NRCELL_TYPE_NONE,
+    };
+    let pci = msg.tlv(0x11).and_then(|b| {
+        if b.len() < 74 {
+            return None;
+        }
+        let p = u16::from_le_bytes([b[0], b[1]]);
+        let scs_e = u32::from_le_bytes(b[2..6].try_into().unwrap());
+        let arfcn = u32::from_le_bytes(b[6..10].try_into().unwrap());
+        let bands = decode_mask_le::<8>(&b[10..74])
+            .map(|w| mask_words_to_bands(&w))
+            .unwrap_or_default();
+        Some(NrCellLockPci {
+            pci: p,
+            scs_khz: scs_khz_from_enum(scs_e),
+            arfcn,
+            bands,
+        })
+    });
+    let mut arfcns = Vec::new();
+    if let Some(arr) = msg.tlv(0x12) {
+        if !arr.is_empty() {
+            let count = arr[0] as usize;
+            for i in 0..count {
+                let off = 1 + i * 8;
+                if off + 8 > arr.len() {
+                    break;
+                }
+                let arfcn = u32::from_le_bytes(arr[off..off + 4].try_into().unwrap());
+                let scs_e = u32::from_le_bytes(arr[off + 4..off + 8].try_into().unwrap());
+                arfcns.push(NrCellLockArfcn {
+                    arfcn,
+                    scs_khz: scs_khz_from_enum(scs_e),
+                });
+            }
+        }
+    }
+    NrCellLockState {
+        lock_type,
+        pci,
+        arfcns,
+    }
+}
+
+pub fn get_lte_cell_lock(nas: &Client) -> Result<LteCellLockState, Error> {
+    let reply = nas.call(Message::request(GET_LTE_CELL_LOCK), TIMEOUT)?;
+    Ok(parse_lte_cell_lock(&reply))
+}
+
+pub fn set_lte_cell_lock(nas: &Client, earfcn: u32, pci: u16) -> Result<(), Error> {
+    let msg = lte_cell_lock_request(earfcn, pci);
+    let summary = summarize_tlvs(&msg);
+    nas.call(msg, TIMEOUT)
+        .map(drop)
+        .map_err(|e| e.with_context(format!("step=lte-cell-lock {summary}")))
+}
+
+pub fn clear_lte_cell_lock(nas: &Client) -> Result<(), Error> {
+    let msg = lte_cell_lock_clear_request();
+    let summary = summarize_tlvs(&msg);
+    nas.call(msg, TIMEOUT)
+        .map(drop)
+        .map_err(|e| e.with_context(format!("step=lte-cell-unlock {summary}")))
+}
+
+pub fn get_nr_cell_lock(nas: &Client) -> Result<NrCellLockState, Error> {
+    let reply = nas.call(Message::request(GET_NR_CELL_LOCK), TIMEOUT)?;
+    Ok(parse_nr_cell_lock(&reply))
+}
+
+pub fn set_nr_cell_lock_pci(
+    nas: &Client,
+    arfcn: u32,
+    pci: u16,
+    scs_khz: u32,
+    band: u16,
+) -> Result<(), Error> {
+    let msg = nr_cell_lock_pci_request(arfcn, pci, scs_khz, band)?;
+    let summary = summarize_tlvs(&msg);
+    nas.call(msg, TIMEOUT)
+        .map(drop)
+        .map_err(|e| e.with_context(format!("step=nr-cell-lock-pci {summary}")))
+}
+
+pub fn set_nr_cell_lock_arfcn(nas: &Client, arfcn: u32, scs_khz: u32) -> Result<(), Error> {
+    let msg = nr_cell_lock_arfcn_request(arfcn, scs_khz)?;
+    let summary = summarize_tlvs(&msg);
+    nas.call(msg, TIMEOUT)
+        .map(drop)
+        .map_err(|e| e.with_context(format!("step=nr-cell-lock-arfcn {summary}")))
+}
+
+/// Clear NR5G cell lock idempotently: query GET 0x010F first and skip SET if
+/// already unlocked, because Qualcomm firmware rejects type=2 when inactive.
+/// Returns `Ok(true)` if a clear command was sent, `Ok(false)` if already clear.
+pub fn clear_nr_cell_lock(nas: &Client) -> Result<bool, Error> {
+    if let Ok(state) = get_nr_cell_lock(nas) {
+        if state.lock_type == NRCELL_TYPE_NONE {
+            return Ok(false);
+        }
+    }
+    let msg = nr_cell_lock_clear_request();
+    let summary = summarize_tlvs(&msg);
+    nas.call(msg, TIMEOUT)
+        .map(|_| true)
+        .map_err(|e| e.with_context(format!("step=nr-cell-unlock {summary}")))
 }
 
 #[cfg(test)]
@@ -1434,10 +1861,25 @@ mod tests {
         nr.extend_from_slice(&(-890i16).to_le_bytes()); // RSRP
         nr.extend_from_slice(&(160i16).to_le_bytes()); // SNR
 
+        let mut inter = vec![0u8, 1u8]; // connected, 1 frequency group
+        inter.extend_from_slice(&0u16.to_le_bytes()); // overridden by TLV 0x28
+        inter.extend_from_slice(&[5, 2, 1]); // thresholds
+        inter.push(1); // 1 cell
+        inter.extend_from_slice(&501u16.to_le_bytes()); // PCI
+        inter.extend_from_slice(&(-125i16).to_le_bytes()); // -12.5 dB
+        inter.extend_from_slice(&(-1045i16).to_le_bytes()); // -104.5 dBm
+        inter.extend_from_slice(&(-780i16).to_le_bytes()); // -78.0 dBm
+        inter.extend_from_slice(&(8i16).to_le_bytes());
+        let mut ext_inter = vec![1u8];
+        ext_inter.extend_from_slice(&68586u32.to_le_bytes()); // B71 > 65535
+
         let msg = Message::response(1, GET_CELL_LOCATION_INFO)
             .with_ok_result()
             .with(0x13, lte)
+            .with(0x14, inter)
             .with(0x1e, 42u32.to_le_bytes())
+            .with(0x27, 66536u32.to_le_bytes())
+            .with(0x28, ext_inter)
             .with(0x2e, 633984u32.to_le_bytes())
             .with(0x2f, nr);
         let cli = parse_cell_location_info(&msg);
@@ -1446,10 +1888,17 @@ mod tests {
         assert_eq!(l.mnc, "01");
         assert_eq!(l.tac, 12345);
         assert_eq!(l.global_cell_id, 0x0012_3456);
-        assert_eq!(l.earfcn, 1650);
+        assert_eq!(l.earfcn, 66536);
         assert_eq!(l.pci, 321);
         assert_eq!(l.neighbors.len(), 1);
         assert_eq!(l.neighbors[0].pci, 322);
+        assert!((l.neighbors[0].rsrp_dbm() - (-98.0)).abs() < 0.01);
+        assert!((l.neighbors[0].rsrq_db() - (-11.5)).abs() < 0.01);
+        assert!((l.neighbors[0].rssi_dbm() - (-70.0)).abs() < 0.01);
+        assert_eq!(cli.lte_inter_freq.len(), 1);
+        assert_eq!(cli.lte_inter_freq[0].earfcn, 68586);
+        assert_eq!(cli.lte_inter_freq[0].cells[0].pci, 501);
+        assert!((cli.lte_inter_freq[0].cells[0].rsrp_dbm() - (-104.5)).abs() < 0.01);
         assert_eq!(cli.lte_timing_advance, Some(42));
 
         let n = cli.nr5g.unwrap();
@@ -1459,6 +1908,9 @@ mod tests {
         assert_eq!(n.global_cell_id, 0x1122_3344_55);
         assert_eq!(n.pci, 444);
         assert_eq!(n.arfcn, Some(633984));
+        assert!((n.rsrp_dbm() - (-89.0)).abs() < 0.01);
+        assert!((n.rsrq_db() - (-11.0)).abs() < 0.01);
+        assert!((n.snr_db() - 16.0).abs() < 0.01);
     }
 
     #[test]
@@ -1507,7 +1959,9 @@ mod tests {
         assert_eq!(set_msg.tlv(0x17), Some(&[CHANGE_POWER_CYCLE][..]));
         assert_eq!(set_msg.tlv(0x11), Some(&rat_mode::NR5G_LTE.to_le_bytes()[..]));
         assert_eq!(set_msg.tlv(0x12), Some(&0x55u64.to_le_bytes()[..]));
-        assert_eq!(set_msg.tlv(0x15), Some(&lte_mask[0].to_le_bytes()[..]));
+        // Must NEVER emit both 0x15 and 0x24 in the same 0x0033 message.
+        // B66 > 64 -> extended 0x24 ONLY.
+        assert_eq!(set_msg.tlv(0x15), None);
         assert_eq!(set_msg.tlv(0x24), Some(encode_mask_le(&lte_mask).as_slice()));
         assert_eq!(set_msg.tlv(0x2f), Some(encode_mask_le(&sa_mask).as_slice()));
         assert_eq!(set_msg.tlv(0x30), Some(encode_mask_le(&nsa_mask).as_slice()));
@@ -1515,8 +1969,86 @@ mod tests {
         assert_eq!(set_msg.tlv(0x21), Some(&USAGE_DATA_CENTRIC.to_le_bytes()[..]));
         assert_eq!(set_msg.tlv(0x23), Some(&VOICE_PS_PREFERRED.to_le_bytes()[..]));
 
+        // B1..B64 only -> legacy 0x15 ONLY (no 0x24).
+        let low_lte = SelectionUpdate::default().with_lte_bands(&[1, 3, 41]);
+        let low_msg = low_lte.to_message();
+        assert!(low_msg.tlv(0x15).is_some());
+        assert_eq!(low_msg.tlv(0x24), None);
+
+        // Incremental steps isolate each band family like qcom-band-menu.c.
+        let steps = upd.to_incremental_messages();
+        let names: Vec<&str> = steps.iter().map(|(n, _)| *n).collect();
+        assert_eq!(names, vec!["mode", "domain/voice", "legacy-bands", "lte-bands", "nr-sa-bands", "nr-nsa-bands"]);
+        assert!(steps.iter().all(|(_, m)| m.tlv(0x17) == Some(&[CHANGE_POWER_CYCLE][..])));
+        let lte_step = &steps[3].1;
+        assert_eq!(lte_step.tlv(0x15), None);
+        assert!(lte_step.tlv(0x24).is_some());
+        assert_eq!(lte_step.tlv(0x2f), None);
+
         let perm = SelectionUpdate { permanent: true, ..upd };
         assert_eq!(perm.to_message().tlv(0x17), Some(&[CHANGE_PERMANENT][..]));
+    }
+
+    #[test]
+    fn encodes_and_decodes_lte_and_nr_cell_locks() {
+        // LTE lock: 0x00D8 with count=1, pci LE u16, earfcn LE u32, apply=1.
+        let lte_lock = lte_cell_lock_request(68586, 321);
+        assert_eq!(lte_lock.id, SET_LTE_CELL_LOCK);
+        let mut expected = vec![1u8];
+        expected.extend_from_slice(&321u16.to_le_bytes());
+        expected.extend_from_slice(&68586u32.to_le_bytes());
+        assert_eq!(lte_lock.tlv(0x01), Some(expected.as_slice()));
+        assert_eq!(lte_lock.tlv(0x10), Some(&[1u8][..]));
+
+        // LTE clear: count=0, apply=1.
+        let lte_clr = lte_cell_lock_clear_request();
+        assert_eq!(lte_clr.tlv(0x01), Some(&[0u8][..]));
+        assert_eq!(lte_clr.tlv(0x10), Some(&[1u8][..]));
+
+        // LTE GET: 0x00D7 TLV 0x10 has u16 PCI + u16 EARFCN.
+        let mut get_lte = vec![1u8];
+        get_lte.extend_from_slice(&321u16.to_le_bytes());
+        get_lte.extend_from_slice(&1650u16.to_le_bytes());
+        let parsed_lte = parse_lte_cell_lock(&Message::response(1, GET_LTE_CELL_LOCK).with(0x10, get_lte));
+        assert_eq!(parsed_lte.entries, vec![LteCellLockEntry { pci: 321, earfcn: 1650 }]);
+
+        // NR PCI lock: 0x010E type=0 + 74-byte TLV 0x10.
+        let nr_pci = nr_cell_lock_pci_request(633984, 444, 30, 78).unwrap();
+        assert_eq!(nr_pci.id, SET_NR_CELL_LOCK);
+        assert_eq!(nr_pci.tlv(0x01), Some(&NRCELL_TYPE_PCI.to_le_bytes()[..]));
+        let pval = nr_pci.tlv(0x10).unwrap();
+        assert_eq!(pval.len(), 74);
+        assert_eq!(u16::from_le_bytes([pval[0], pval[1]]), 444);
+        assert_eq!(u32::from_le_bytes(pval[2..6].try_into().unwrap()), 1); // 30 kHz
+        assert_eq!(u32::from_le_bytes(pval[6..10].try_into().unwrap()), 633984);
+        let band_mask = decode_mask_le::<8>(&pval[10..74]).unwrap();
+        assert_eq!(mask_words_to_bands(&band_mask), vec![78]);
+
+        // NR GET round-trip.
+        let nr_get = Message::response(2, GET_NR_CELL_LOCK)
+            .with(0x10, NRCELL_TYPE_PCI.to_le_bytes())
+            .with(0x11, pval.to_vec());
+        let parsed_nr = parse_nr_cell_lock(&nr_get);
+        assert_eq!(parsed_nr.lock_type, NRCELL_TYPE_PCI);
+        let np = parsed_nr.pci.unwrap();
+        assert_eq!((np.pci, np.scs_khz, np.arfcn, np.bands), (444, Some(30), 633984, vec![78]));
+
+        // NR ARFCN lock: type=1 + 9-byte TLV 0x11.
+        let nr_arfcn = nr_cell_lock_arfcn_request(633984, 30).unwrap();
+        assert_eq!(nr_arfcn.tlv(0x01), Some(&NRCELL_TYPE_ARFCN.to_le_bytes()[..]));
+        let aval = nr_arfcn.tlv(0x11).unwrap();
+        assert_eq!(aval.len(), 9);
+        assert_eq!(aval[0], 1);
+        assert_eq!(u32::from_le_bytes(aval[1..5].try_into().unwrap()), 633984);
+        assert_eq!(u32::from_le_bytes(aval[5..9].try_into().unwrap()), 1);
+
+        // NR clear: type=2.
+        assert_eq!(nr_cell_lock_clear_request().tlv(0x01), Some(&NRCELL_TYPE_NONE.to_le_bytes()[..]));
+
+        // Invalid SCS / band rejected.
+        assert!(nr_cell_lock_pci_request(633984, 100, 25, 78).is_err());
+        assert!(nr_cell_lock_pci_request(633984, 100, 30, 0).is_err());
+        assert!(nr_cell_lock_arfcn_request(633984, 99).is_err());
     }
 
     #[test]

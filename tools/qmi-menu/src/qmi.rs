@@ -252,6 +252,19 @@ pub enum Error {
     ServiceNotFound(u32),
     Malformed(&'static str),
     InvalidInput(String),
+    WithContext {
+        context: String,
+        source: Box<Error>,
+    },
+}
+
+impl Error {
+    pub fn with_context(self, context: impl Into<String>) -> Self {
+        Error::WithContext {
+            context: context.into(),
+            source: Box::new(self),
+        }
+    }
 }
 
 impl fmt::Display for Error {
@@ -265,6 +278,7 @@ impl fmt::Display for Error {
             }
             Error::Malformed(what) => write!(f, "Malformed QMI message: {what}"),
             Error::InvalidInput(msg) => write!(f, "Invalid input: {msg}"),
+            Error::WithContext { context, source } => write!(f, "{source} [{context}]"),
         }
     }
 }
@@ -449,6 +463,29 @@ pub fn parse_tlv_spec(input: &str) -> Result<Vec<(u8, Vec<u8>)>, Error> {
     }
 }
 
+/// Concise TLV summary for error logs (e.g. `msg=0x0033 tlvs: 0x17(1B)=00, 0x2f(64B,1b)=...`).
+pub fn summarize_tlvs(msg: &Message) -> String {
+    let mut parts = Vec::new();
+    for (tag, val) in msg.tlvs() {
+        let preview = if val.is_empty() {
+            String::new()
+        } else if val.len() <= 8 {
+            val.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        } else {
+            let head: String = val[..4].iter().map(|b| format!("{b:02x}")).collect();
+            let tail: String = val[val.len() - 2..].iter().map(|b| format!("{b:02x}")).collect();
+            format!("{head}..{tail}")
+        };
+        if val.len() >= 8 {
+            let bits: u32 = val.iter().map(|b| b.count_ones()).sum();
+            parts.push(format!("{tag:#04x}({}B,{bits}b)={preview}", val.len()));
+        } else {
+            parts.push(format!("{tag:#04x}({}B)={preview}", val.len()));
+        }
+    }
+    format!("msg={:#06x} tlvs: {}", msg.id, parts.join(", "))
+}
+
 /// Format bytes as space-separated lowercase hex.
 pub fn format_hex(bytes: &[u8]) -> String {
     bytes
@@ -576,5 +613,15 @@ mod tests {
         assert_eq!(format_ascii(&[b'O', b'K', 0x00, 0x80]), "OK..");
         assert!(format_le_hint(&[0x02, 0x00, 0x00, 0x00]).contains("u32=2"));
         assert!(format_le_hint(&[0x89, 0xff]).contains("i16=-119"));
+        let mut mask = vec![0u8; 64];
+        mask[9] = 0x20; // n78
+        let msg = Message::request(0x0033).with(0x17, [0x00]).with(0x2f, mask);
+        let s = summarize_tlvs(&msg);
+        assert!(s.contains("msg=0x0033"));
+        assert!(s.contains("0x17(1B)=00"));
+        assert!(s.contains("0x2f(64B,1b)="));
+        let wrapped = Error::Qmi(ERR_INVALID_ARG).with_context("step=nr-sa");
+        assert!(wrapped.to_string().contains("InvalidArgument"));
+        assert!(wrapped.to_string().contains("step=nr-sa"));
     }
 }
