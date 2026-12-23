@@ -1,4 +1,4 @@
-name: Extract snd-soc-sc8280xp.ko and publish
+name: Extract a kernel module and publish
 
 on:
   workflow_dispatch:
@@ -11,6 +11,10 @@ on:
         description: "Release tag to publish"
         required: true
         default: "bixi-audio-71"
+      module_name:
+        description: "Kernel module file name to extract (e.g. snd-soc-sc8280xp.ko)"
+        required: true
+        default: "snd-soc-sc8280xp.ko"
 
 permissions:
   contents: write
@@ -30,8 +34,10 @@ jobs:
           gh run download ${{ inputs.run_id }} -R ${{ github.repository }} -n bixi-kernel-devices-18 -D /tmp/k70
           ls -la /tmp/k70
 
-      - name: Find and inspect snd-soc-sc8280xp.ko
+      - name: Find and inspect kernel module
         id: find_ko
+        env:
+          MODULE_NAME: ${{ inputs.module_name }}
         run: |
           set -euo pipefail
           command -v zstd >/dev/null 2>&1 || sudo apt-get install -y zstd
@@ -40,8 +46,9 @@ jobs:
           WORK=/tmp/k70-extract
           rm -rf "$WORK"
           mkdir -p "$WORK"
+          NAME="${MODULE_NAME%.zst}"
 
-          FOUND="$(find /tmp/k70 -type f \( -name 'snd-soc-sc8280xp.ko' -o -name 'snd-soc-sc8280xp.ko.zst' \) -print -quit)"
+          FOUND="$(find /tmp/k70 -type f \( -name "$NAME" -o -name "$NAME.zst" \) -print -quit)"
 
           if [ -z "$FOUND" ]; then
             echo "No loose module; scanning tar archives..."
@@ -49,18 +56,18 @@ jobs:
               echo "Archive: $ARCHIVE"
               tar -xaf "$ARCHIVE" -C "$WORK" 2>/dev/null || tar --zstd -xf "$ARCHIVE" -C "$WORK" 2>/dev/null || true
             done < <(find /tmp/k70 -type f \( -name '*.tar' -o -name '*.tar.gz' -o -name '*.tgz' -o -name '*.tar.xz' -o -name '*.tar.zst' \) -print0)
-            FOUND="$(find /tmp/k70 "$WORK" -type f \( -name 'snd-soc-sc8280xp.ko' -o -name 'snd-soc-sc8280xp.ko.zst' \) -print -quit)"
+            FOUND="$(find /tmp/k70 "$WORK" -type f \( -name "$NAME" -o -name "$NAME.zst" \) -print -quit)"
           fi
 
           if [ -z "$FOUND" ]; then
-            echo "ERROR: snd-soc-sc8280xp.ko not found" >&2
+            echo "ERROR: $NAME not found" >&2
             find /tmp/k70 -type f | head -200 >&2
             exit 1
           fi
 
           case "$FOUND" in
-            *.ko.zst)
-              KO="$WORK/snd-soc-sc8280xp.ko"
+            *.zst)
+              KO="$WORK/$NAME"
               zstd -d -f "$FOUND" -o "$KO"
               ;;
             *)
@@ -73,7 +80,7 @@ jobs:
           ls -lh "$KO"
           echo "=== modinfo ==="
           modinfo "$KO" || true
-          echo "=== strings xiaomi/bixi ==="
+          echo "=== strings xiaomi/bixi (if any) ==="
           strings "$KO" | grep -Ei 'xiaomi|bixi' | head -100 || true
           echo "=== sha256sum ==="
           sha256sum "$KO"
@@ -90,6 +97,6 @@ jobs:
           else
             gh release create "$TAG" "$KO" -R "${{ github.repository }}" \
               --prerelease \
-              --title 'bixi-audio-71 (snd-soc-sc8280xp.ko DSP_A fix)' \
+              --title "$TAG ($(basename "$KO"))" \
               --notes 'Extracted directly from run ${{ inputs.run_id }}'
           fi
