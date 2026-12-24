@@ -43,8 +43,25 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            bc bison build-essential ccache cpio dwarves flex git kmod libdw-dev libelf-dev libssl-dev \
+            bc bison build-essential ccache cpio dwarves flex git kmod libdw-dev libelf-dev libssl-dev libclang-dev \
             lld llvm clang python3 python3-pip rsync xz-utils zstd device-tree-compiler
+
+      - name: Install Rust-for-Linux toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.88.0
+          components: rust-src
+
+      - name: Cache bindgen-cli
+        id: bindgen_cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/bindgen
+          key: bixi-kernel-bindgen-0.71.1-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Install bindgen-cli 0.71.1
+        if: steps.bindgen_cache.outputs.cache-hit != 'true'
+        run: cargo install --locked --version 0.71.1 bindgen-cli
 
       - name: Download Akenari011/linux-perpetua source tarball
         env:
@@ -135,6 +152,10 @@ jobs:
             ccache -z
             CC_ARG="ccache clang"
           fi
+          echo "=== Rust-for-Linux readiness ==="
+          rustc --version
+          bindgen --version
+          make ARCH=arm64 LLVM=1 rustavailable
           ARCH=arm64 LLVM=1 devices/config bixi "$O" || { tail -n 80 "$O/devices-config.log" || true; exit 1; }
           if [ "$FAST_NO_DEBUG" = "true" ]; then
             scripts/config --file "$O/.config" \
