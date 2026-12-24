@@ -5,6 +5,8 @@ name: Build bixi fp worker (gf3626-qtee-worker)
 # phonewave/image/recipes/fingerprint-phonewave/PKGBUILD:
 #   quic-teec 736419e25a2036aac3292a10a93e394a90750ca3
 #   qcbor     a3fce5f34d7b30f12d7b9161185171c6fe137737
+#   minkipc   6ab4aedfbbacd366f0e064c1c72b09ad54b31761
+#             (with uff/deps/minkipc/*.patch applied)
 #
 # <linux/tee.h>: quic-teec ships its own extended copy in
 # libqcomtee/src/linux/tee.h (TEE_GEN_CAP_OBJREF,
@@ -29,6 +31,7 @@ permissions:
 env:
   QUIC_TEEC_COMMIT: 736419e25a2036aac3292a10a93e394a90750ca3
   QCBOR_COMMIT: a3fce5f34d7b30f12d7b9161185171c6fe137737
+  MINKIPC_COMMIT: 6ab4aedfbbacd366f0e064c1c72b09ad54b31761
 
 jobs:
   build-fp-worker:
@@ -66,15 +69,16 @@ jobs:
           restore-keys: |
             bixi-fp-worker-ccache-${{ runner.os }}-${{ runner.arch }}-
 
-      - name: Check pinned quic-teec and qcbor commits match the PKGBUILD
+      - name: Check pinned quic-teec, qcbor and minkipc commits match the PKGBUILD
         run: |
           set -euo pipefail
           pkgbuild=phonewave/image/recipes/fingerprint-phonewave/PKGBUILD
-          grep -E '^_(teec|qcbor)=' "$pkgbuild"
+          grep -E '^_(teec|qcbor|minkipc)=' "$pkgbuild"
           grep -q "^_teec=${QUIC_TEEC_COMMIT}$" "$pkgbuild"
           grep -q "^_qcbor=${QCBOR_COMMIT}$" "$pkgbuild"
+          grep -q "^_minkipc=${MINKIPC_COMMIT}$" "$pkgbuild"
 
-      - name: Fetch quic-teec and qcbor at the pinned commits
+      - name: Fetch quic-teec, qcbor and minkipc at the pinned commits
         run: |
           set -euo pipefail
           curl -fSL --retry 10 --retry-delay 5 --retry-all-errors \
@@ -83,12 +87,24 @@ jobs:
           curl -fSL --retry 10 --retry-delay 5 --retry-all-errors \
             --connect-timeout 30 --max-time 600 \
             -o qcbor.tar.gz "https://github.com/laurencelundblade/QCBOR/archive/${QCBOR_COMMIT}.tar.gz"
-          mkdir -p quic-teec qcbor
+          curl -fSL --retry 10 --retry-delay 5 --retry-all-errors \
+            --connect-timeout 30 --max-time 600 \
+            -o minkipc.tar.gz "https://github.com/qualcomm/minkipc/archive/${MINKIPC_COMMIT}.tar.gz"
+          mkdir -p quic-teec qcbor minkipc
           tar -xzf quic-teec.tar.gz -C quic-teec --strip-components=1
           tar -xzf qcbor.tar.gz -C qcbor --strip-components=1
+          tar -xzf minkipc.tar.gz -C minkipc --strip-components=1
           test -f quic-teec/libqcomtee/src/qcomtee_object.c
           test -f quic-teec/libqcomtee/src/linux/tee.h
           test -f qcbor/src/qcbor_encode.c
+          test -f minkipc/listeners/libfsservice/cmn/cmn.h
+          test -f minkipc/listeners/libfsservice/fs/fs.h
+          test -f minkipc/listeners/libfsservice/gpfs/gpfs.h
+          for p in phonewave/services/fingerprint/uff/deps/minkipc/*.patch; do
+            echo "applying $(basename "$p")"
+            patch -d minkipc -Np1 -s < "$p"
+          done
+          grep -q '^#ifndef DATA_PATH$' minkipc/listeners/libfsservice/cmn/cmn.h
 
       - name: Check the tee.h include path
         run: |
@@ -133,6 +149,9 @@ jobs:
 
           gcc -std=gnu11 -Wall -Wextra -Werror -O2 -g -static -pthread "${deps[@]}" \
             -Iquic-teec/libqcomtee/src \
+            -Iminkipc/listeners/libfsservice/fs \
+            -Iminkipc/listeners/libfsservice/gpfs \
+            -Iminkipc/listeners/libfsservice/cmn \
             "$src/gf3626/gf3626-qtee-worker.c" "$out/libqcomtee.a" "$out/libqcbor.a" \
             -o "$out/gf3626-qtee-worker"
           ls -lh "$out/gf3626-qtee-worker"
