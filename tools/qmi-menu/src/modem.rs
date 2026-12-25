@@ -11,10 +11,23 @@ use crate::nas::{
     SelectionUpdate, ServingSystem, SignalInfo, SystemInfo, Technology,
 };
 use crate::qmi::{service, Client, Error, Message};
+use crate::qmi::ERR_NO_NETWORK_FOUND;
 use crate::sysinfo::{self, HostSystemInfo};
 use crate::wds::{self, WdsSessionInfo};
 
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
+const CELL_LOC_RETRY_DELAY: Duration = Duration::from_millis(120);
+
+/// Resolved serving-cell identifiers combining 0x0043 with fallbacks from
+/// 0x0031 (RF band channel), 0x00D2 (NR ARFCN list), 0x004D (SysInfo), and 0x0024 (Serving).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CellDisplaySummary {
+    pub pci: Option<u16>,
+    pub arfcn: Option<u32>,
+    pub tac: Option<u32>,
+    pub cell_id: Option<u64>,
+    pub from_fallback: bool,
+}
 
 /// Complete live network diagnostic snapshot.
 #[derive(Clone, Debug)]
@@ -50,6 +63,80 @@ impl NetworkSnapshot {
                 (t, nr)
             }
         }
+    }
+
+    pub fn effective_cell_summary(&self) -> CellDisplaySummary {
+        let mut out = CellDisplaySummary::default();
+        let mut used_fallback = false;
+        if let Some(ref cl) = self.cell_location {
+            if let Some(ref nr) = cl.nr5g {
+                out.pci = Some(nr.pci);
+                out.arfcn = nr.arfcn.or(cl.nr5g_arfcn);
+                out.tac = Some(nr.tac);
+                out.cell_id = Some(nr.global_cell_id);
+            } else if let Some(ref l) = cl.lte {
+                out.pci = Some(l.pci);
+                out.arfcn = Some(l.earfcn);
+                out.tac = Some(u32::from(l.tac));
+                out.cell_id = Some(u64::from(l.global_cell_id));
+            } else if let Some(a) = cl.nr5g_arfcn {
+                out.arfcn = Some(a);
+            }
+        }
+
+        // Fallback ARFCN: 0x00D2 serving list, then 0x0031 active primary carrier channel.
+        if out.arfcn.is_none() {
+            let fb = self
+                .arfcn_list
+                .as_ref()
+                .and_then(|a| a.nr_serving.as_ref())
+                .and_then(|v| v.first().copied())
+                .or_else(|| self.rf_bands.first().map(|b| b.channel));
+            if fb.is_some() {
+                out.arfcn = fb;
+                used_fallback = true;
+            }
+        }
+
+        // Fallback TAC: 0x004D SysInfo (NR5G preferred), then 0x0024 Serving LTE TAC.
+        if out.tac.is_none() {
+            let fb = self
+                .system_info
+                .as_ref()
+                .and_then(|si| {
+                    si.nr5g_sys
+                        .as_ref()
+                        .and_then(|n| n.tac)
+                        .or_else(|| si.lte_sys.as_ref().and_then(|l| l.tac))
+                })
+                .or_else(|| self.serving.lte_tac.map(u32::from));
+            if fb.is_some() {
+                out.tac = fb;
+                used_fallback = true;
+            }
+        }
+
+        // Fallback Cell ID: 0x004D SysInfo (NR5G preferred), then 0x0024 Serving Cell ID.
+        if out.cell_id.is_none() {
+            let fb = self
+                .system_info
+                .as_ref()
+                .and_then(|si| {
+                    si.nr5g_sys
+                        .as_ref()
+                        .and_then(|n| n.cell_id)
+                        .or_else(|| si.lte_sys.as_ref().and_then(|l| l.cell_id))
+                })
+                .map(u64::from)
+                .or_else(|| self.serving.cell_id.map(u64::from));
+            if fb.is_some() {
+                out.cell_id = fb;
+                used_fallback = true;
+            }
+        }
+
+        out.from_fallback = used_fallback;
+        out
     }
 }
 
@@ -476,7 +563,19 @@ pub fn format_snapshot(snap: &NetworkSnapshot) -> String {
                 ));
             }
         }
-        None => s.push_str("  (unavailable)\n"),
+        None => {
+            let fb = snap.effective_cell_summary();
+            if fb.arfcn.is_some() || fb.tac.is_some() || fb.cell_id.is_some() {
+                s.push_str(&format!(
+                    "  Cell Fallback   : ARFCN={}  TAC={}  CID={} (from 0x0031/0x004D/0x0024)\n",
+                    fb.arfcn.map_or("-".into(), |a| a.to_string()),
+                    fb.tac.map_or("-".into(), |t| t.to_string()),
+                    fb.cell_id.map_or("-".into(), |c| format!("{c:#x}")),
+                ));
+            } else {
+                s.push_str("  (unavailable)\n");
+            }
+        }
     }
 
     if let Some(p) = &snap.prefs {
@@ -588,7 +687,7 @@ impl ModemSession {
                 None
             }
         };
-        let cell_location = match nas::get_cell_location_info(&self.nas) {
+        let cell_location = match query_cell_location_with_retry(&self.nas, serving.registration == 1) {
             Ok(cl) => cl,
             Err(e) => {
                 warnings.push(format!("NAS cell location: {e}"));
@@ -709,6 +808,19 @@ impl ModemSession {
         };
         self.apply_update(&update)?;
         Ok(caps)
+    }
+}
+
+fn query_cell_location_with_retry(
+    nas: &Client,
+    registered: bool,
+) -> Result<Option<CellLocationInfo>, Error> {
+    match nas::get_cell_location_info(nas) {
+        Err(Error::Qmi(ERR_NO_NETWORK_FOUND)) if registered => {
+            std::thread::sleep(CELL_LOC_RETRY_DELAY);
+            nas::get_cell_location_info(nas)
+        }
+        other => other,
     }
 }
 
@@ -949,5 +1061,74 @@ mod tests {
         assert!(text.contains("QoS Svc (0x04)  : Supported  bound=true  sub=1"));
         assert!(text.contains("SA + NSA"));
         assert!(text.contains("PS Preferred"));
+    }
+
+    #[test]
+    fn effective_cell_summary_falls_back_to_rf_band_sysinfo_and_serving() {
+        let snap = NetworkSnapshot {
+            timestamp_unix: 1_766_000_000,
+            host_info: HostSystemInfo::default(),
+            device_info: None,
+            operating_mode: Some(0),
+            serving: ServingSystem {
+                registration: 1,
+                cs_attach: 2,
+                ps_attach: 1,
+                selected_network: 2,
+                radios: vec![nas::RADIO_5GNR],
+                roaming: Some(false),
+                mcc: Some(460),
+                mnc: Some(1),
+                operator_name: Some("China Unicom".to_owned()),
+                lac: None,
+                cell_id: Some(0x999),
+                lte_tac: Some(777),
+                service_status: Some(2),
+                service_capability: Some(2),
+            },
+            system_info: Some(SystemInfo {
+                nr5g_avail: None,
+                dcnr_restricted: None,
+                sim_reject_state: None,
+                lte_sys: None,
+                nr5g_sys: Some(nas::RatSystemInfo {
+                    service_status: Some(2),
+                    true_service_status: Some(2),
+                    domain: Some(2),
+                    service_capability: Some(2),
+                    roaming: None,
+                    forbidden: None,
+                    lac: None,
+                    cell_id: Some(0x55aa),
+                    tac: Some(123456),
+                    mcc: Some("460".to_owned()),
+                    mnc: Some("01".to_owned()),
+                    reject_cause: None,
+                }),
+            }),
+            rf_bands: vec![RfBandEntry {
+                radio: nas::RADIO_5GNR,
+                band_enum: 269,
+                band_name: "NR n78".to_owned(),
+                channel: 633984,
+                bandwidth: Some(17),
+            }],
+            lte_ca_info: None,
+            arfcn_list: None,
+            wds_info: None,
+            diag_state: None,
+            signal: None,
+            cell_location: None,
+            prefs: None,
+            warnings: vec!["NAS cell location: QMI error 0x000d (NoNetworkFound)".to_owned()],
+        };
+        let summary = snap.effective_cell_summary();
+        assert_eq!(summary.pci, None);
+        assert_eq!(summary.arfcn, Some(633984));
+        assert_eq!(summary.tac, Some(123456));
+        assert_eq!(summary.cell_id, Some(0x55aa));
+        assert!(summary.from_fallback);
+        let text = format_snapshot(&snap);
+        assert!(text.contains("Cell Fallback   : ARFCN=633984  TAC=123456  CID=0x55aa"));
     }
 }

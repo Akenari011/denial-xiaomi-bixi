@@ -15,7 +15,8 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Color32, CornerRadius, RichText, Stroke, Vec2};
 
 use bixi_qmi_menu::bands::{
-    bands_to_mask_words, dl_bandwidth_name, COMMON_LTE_BANDS, COMMON_NR_BANDS, NrMode, RatPreset,
+    bands_to_mask_words, dl_bandwidth_name, rat_mode, COMMON_LTE_BANDS, COMMON_NR_BANDS, NrMode,
+    RatPreset,
 };
 use bixi_qmi_menu::diag::DiagMonitor;
 use bixi_qmi_menu::dms::BandCapabilities;
@@ -514,6 +515,8 @@ enum WorkerEvent {
     Applied {
         label: String,
         result: Result<(), String>,
+        mismatches: Vec<String>,
+        readback: Option<SelectionPreferences>,
     },
     Restored(Result<BandCapabilities, String>),
     CellLockStatus {
@@ -565,13 +568,36 @@ fn spawn_worker(cmd_rx: Receiver<WorkerCmd>, ev_tx: Sender<WorkerEvent>) {
                     let _ = ev_tx.send(WorkerEvent::CapsAndPrefs { caps, prefs });
                 }
                 WorkerCmd::ApplyUpdate { label, update } => {
-                    let raw = ensure_session(&mut session).and_then(|s| s.apply_update(&update));
-                    if let Err(ref e) = raw {
-                        if e.is_transport_error() {
-                            session = None;
+                    let (result, mismatches, readback) = match ensure_session(&mut session) {
+                        Ok(s) => match s.apply_update(&update) {
+                            Ok(()) => {
+                                let rb = s.query_prefs().ok();
+                                let mm = rb
+                                    .as_ref()
+                                    .map(|actual| check_update_readback(&update, actual))
+                                    .unwrap_or_default();
+                                (Ok(()), mm, rb)
+                            }
+                            Err(e) => {
+                                if e.is_transport_error() {
+                                    session = None;
+                                }
+                                (Err(e.to_string()), Vec::new(), None)
+                            }
+                        },
+                        Err(e) => {
+                            if e.is_transport_error() {
+                                session = None;
+                            }
+                            (Err(e.to_string()), Vec::new(), None)
                         }
-                    }
-                    let _ = ev_tx.send(WorkerEvent::Applied { label, result: raw.map_err(|e| e.to_string()) });
+                    };
+                    let _ = ev_tx.send(WorkerEvent::Applied {
+                        label,
+                        result,
+                        mismatches,
+                        readback,
+                    });
                 }
                 WorkerCmd::RestoreDefaults { permanent } => {
                     let raw = ensure_session(&mut session).and_then(|s| s.restore_defaults(permanent));
@@ -708,6 +734,7 @@ struct QmiApp {
     last_refresh: Instant,
 
     snapshot: Option<NetworkSnapshot>,
+    cell_loc_cached: bool,
     caps: Option<BandCapabilities>,
     prefs: Option<SelectionPreferences>,
 
@@ -784,6 +811,7 @@ impl QmiApp {
             auto_refresh: AutoRefresh::Off,
             last_refresh: Instant::now(),
             snapshot: None,
+            cell_loc_cached: false,
             caps: None,
             prefs: None,
             sel_rat: RatPreset::Auto,
@@ -866,7 +894,7 @@ impl QmiApp {
         while let Ok(ev) = self.ev_rx.try_recv() {
             self.busy = false;
             match ev {
-                WorkerEvent::Snapshot(Ok(snap)) => {
+                WorkerEvent::Snapshot(Ok(mut snap)) => {
                     self.connected = true;
                     if let Some(ref p) = snap.prefs {
                         let cloned = p.clone();
@@ -875,6 +903,27 @@ impl QmiApp {
                         }
                         self.prefs = Some(cloned);
                     }
+                    let mut used_cache = false;
+                    if snap.serving.registration == 1 && snap.serving.mcc.is_some() {
+                        let no_net = snap.warnings.iter().any(|w| {
+                            w.contains("NoNetworkFound") || w.contains("0x000d")
+                        });
+                        if let Some(ref prev) = self.snapshot {
+                            let same_plmn = prev.serving.mcc == snap.serving.mcc
+                                && prev.serving.mnc == snap.serving.mnc;
+                            if same_plmn && (no_net || snap.cell_location.is_none()) {
+                                if snap.cell_location.is_none() && prev.cell_location.is_some() {
+                                    snap.cell_location = prev.cell_location.clone();
+                                    used_cache = true;
+                                }
+                                if snap.arfcn_list.is_none() && prev.arfcn_list.is_some() {
+                                    snap.arfcn_list = prev.arfcn_list.clone();
+                                    used_cache = true;
+                                }
+                            }
+                        }
+                    }
+                    self.cell_loc_cached = used_cache;
                     let warn_cnt = snap.warnings.len();
                     self.snapshot = Some(snap);
                     if warn_cnt > 0 {
@@ -951,13 +1000,29 @@ impl QmiApp {
                         self.set_ok(parts.join(" | "));
                     }
                 }
-                WorkerEvent::Applied { label, result } => match result {
+                WorkerEvent::Applied {
+                    label,
+                    result,
+                    mismatches,
+                    readback,
+                } => match result {
                     Ok(()) => {
                         self.connected = true;
-                        self.set_ok(match lang {
-                            Lang::Zh => format!("已应用: {label}"),
-                            Lang::En => format!("Applied: {label}"),
-                        });
+                        if let Some(actual) = readback {
+                            self.prefs = Some(actual);
+                        }
+                        if mismatches.is_empty() {
+                            self.set_ok(match lang {
+                                Lang::Zh => format!("已应用并校验: {label}"),
+                                Lang::En => format!("Applied & verified: {label}"),
+                            });
+                        } else {
+                            let detail = mismatches.join(", ");
+                            self.set_err(match lang {
+                                Lang::Zh => format!("基带回读与勾选不一致 ({label}): {detail}"),
+                                Lang::En => format!("Read-back mismatch ({label}): {detail}"),
+                            });
+                        }
                         self.send_cmd(WorkerCmd::RefreshSnapshot);
                     }
                     Err(e) => self.set_err(match lang {
@@ -1282,7 +1347,7 @@ impl QmiApp {
             let (rsrp_val, rsrp_frac, rsrp_col, rsrq_val, rsrq_frac, rsrq_col, sinr_val, sinr_frac, sinr_col) =
                 extract_hero_rf(&snap);
             let tw = compute_tile_w(inner_w, 3, 8.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 m3_metric_tile(ui, "RSRP", &rsrp_val, "dBm", Some((rsrp_frac, rsrp_col)), tw);
                 m3_metric_tile(ui, "RSRQ", &rsrq_val, "dB", Some((rsrq_frac, rsrq_col)), tw);
@@ -1293,24 +1358,17 @@ impl QmiApp {
         // 2) Cell & Carriers Card (2-column Metric Grid, no raw hex protocol tags)
         ui.add_space(12.0);
         card(ui, card_w, |ui| {
-            section_title(ui, tr(lang, "小区与载波", "Cell & Carriers"));
-            let (pci_s, arfcn_s, tac_s, cid_s) = if let Some(ref nr) = snap.cell_location.as_ref().and_then(|c| c.nr5g.as_ref()) {
-                (
-                    nr.pci.to_string(),
-                    nr.arfcn.map_or("-".to_owned(), |a| a.to_string()),
-                    nr.tac.to_string(),
-                    format!("{:#x}", nr.global_cell_id),
-                )
-            } else if let Some(ref l) = snap.cell_location.as_ref().and_then(|c| c.lte.as_ref()) {
-                (
-                    l.pci.to_string(),
-                    l.earfcn.to_string(),
-                    l.tac.to_string(),
-                    format!("{:#x}", l.global_cell_id),
-                )
+            let cell_sum = snap.effective_cell_summary();
+            let cell_title = if self.cell_loc_cached {
+                tr(lang, "小区与载波 · 缓存", "Cell & Carriers · cached")
             } else {
-                ("-".to_owned(), "-".to_owned(), "-".to_owned(), "-".to_owned())
+                tr(lang, "小区与载波", "Cell & Carriers")
             };
+            section_title(ui, cell_title);
+            let pci_s = cell_sum.pci.map_or("-".to_owned(), |v| v.to_string());
+            let arfcn_s = cell_sum.arfcn.map_or("-".to_owned(), |v| v.to_string());
+            let tac_s = cell_sum.tac.map_or("-".to_owned(), |v| v.to_string());
+            let cid_s = cell_sum.cell_id.map_or("-".to_owned(), |v| format!("{v:#x}"));
             let rrc_s = snap
                 .arfcn_list
                 .as_ref()
@@ -1347,19 +1405,19 @@ impl QmiApp {
             };
 
             let gw = compute_tile_w(inner_w, 2, 8.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 m3_grid_cell(ui, "PCI", &pci_s, gw);
                 m3_grid_cell(ui, "ARFCN", &arfcn_s, gw);
             });
             ui.add_space(6.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 m3_grid_cell(ui, "TAC", &tac_s, gw);
                 m3_grid_cell(ui, "Cell ID", &cid_s, gw);
             });
             ui.add_space(6.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 m3_grid_cell(ui, tr(lang, "RRC 状态", "RRC State"), &rrc_s, gw);
                 m3_grid_cell(ui, tr(lang, "CA 载波", "Carriers"), &ca_s, gw);
@@ -2462,13 +2520,8 @@ impl QmiApp {
             let lte: Vec<u16> = self.sel_lte_bands.iter().copied().collect();
             let sa: Vec<u16> = self.sel_nr_sa_bands.iter().copied().collect();
             let nsa: Vec<u16> = self.sel_nr_nsa_bands.iter().copied().collect();
-            let update = SelectionUpdate {
-                ext_lte_band_pref: Some(bands_to_mask_words::<4>(&lte)),
-                nr5g_sa_band_pref: Some(bands_to_mask_words::<8>(&sa)),
-                nr5g_nsa_band_pref: Some(bands_to_mask_words::<8>(&nsa)),
-                permanent: self.permanent,
-                ..SelectionUpdate::default()
-            };
+            let cur_mode = self.prefs.as_ref().and_then(|p| p.mode_pref);
+            let update = build_band_lock_update(&lte, &sa, &nsa, cur_mode, self.permanent);
             let label = match lang {
                 Lang::Zh => format!("锁频 ({} LTE, {} SA, {} NSA)", lte.len(), sa.len(), nsa.len()),
                 Lang::En => format!("Band lock ({} LTE, {} SA, {} NSA)", lte.len(), sa.len(), nsa.len()),
@@ -2879,17 +2932,20 @@ fn m3_metric_tile(
     width: f32,
 ) {
     let inner_w = (width - 16.0).max(40.0);
+    let inner_h = 50.0;
     egui::Frame::new()
         .fill(TILE_BG)
         .corner_radius(CornerRadius::same(12))
         .inner_margin(egui::Margin::symmetric(8, 10))
         .show(ui, |ui| {
             ui.allocate_ui_with_layout(
-                Vec2::new(inner_w, 0.0),
+                Vec2::new(inner_w, inner_h),
                 egui::Layout::top_down(egui::Align::LEFT),
                 |ui| {
                     ui.set_min_width(inner_w);
                     ui.set_max_width(inner_w);
+                    ui.set_min_height(inner_h);
+                    ui.set_max_height(inner_h);
                     ui.spacing_mut().item_spacing.y = 4.0;
                     ui.add(
                         egui::Label::new(RichText::new(label).size(11.0).strong().color(TEXT_MUTED))
@@ -2920,17 +2976,20 @@ fn m3_metric_tile(
 
 fn m3_grid_cell(ui: &mut egui::Ui, key: &str, value: &str, width: f32) {
     let inner_w = (width - 20.0).max(56.0);
+    let inner_h = 38.0;
     egui::Frame::new()
         .fill(TILE_BG)
         .corner_radius(CornerRadius::same(12))
         .inner_margin(egui::Margin::symmetric(10, 8))
         .show(ui, |ui| {
             ui.allocate_ui_with_layout(
-                Vec2::new(inner_w, 0.0),
+                Vec2::new(inner_w, inner_h),
                 egui::Layout::top_down(egui::Align::LEFT),
                 |ui| {
                     ui.set_min_width(inner_w);
                     ui.set_max_width(inner_w);
+                    ui.set_min_height(inner_h);
+                    ui.set_max_height(inner_h);
                     ui.spacing_mut().item_spacing.y = 2.0;
                     ui.add(egui::Label::new(RichText::new(key).size(10.5).color(TEXT_MUTED)).truncate());
                     ui.add(
@@ -3018,6 +3077,88 @@ fn choice_button(ui: &mut egui::Ui, label: &str, selected: bool, w: f32, h: f32)
     .clicked()
 }
 
+/// Build a `SelectionUpdate` for the Band Lock tab that works cleanly on SM8750:
+/// - Never sends an all-zero LTE mask when NR bands are enabled; instead clears the LTE bit
+///   from `mode_pref` (and ensures `NR5G` is set).
+/// - Never sends all-zero NR masks when LTE bands are enabled; instead clears the NR5G bit
+///   from `mode_pref` (and ensures `LTE` is set).
+/// - When both LTE and NR bands are selected, ensures both `LTE` and `NR5G` bits are enabled
+///   so re-enabling LTE after an all-off apply takes effect immediately.
+fn build_band_lock_update(
+    lte: &[u16],
+    sa: &[u16],
+    nsa: &[u16],
+    cur_mode_pref: Option<u16>,
+    permanent: bool,
+) -> SelectionUpdate {
+    let has_lte = !lte.is_empty();
+    let has_nr = !sa.is_empty() || !nsa.is_empty();
+    let base_mode = cur_mode_pref.unwrap_or(rat_mode::NR5G_LTE);
+
+    match (has_lte, has_nr) {
+        (false, true) => SelectionUpdate {
+            mode_pref: Some((base_mode & !rat_mode::LTE) | rat_mode::NR5G),
+            ext_lte_band_pref: None,
+            nr5g_sa_band_pref: Some(bands_to_mask_words::<8>(sa)),
+            nr5g_nsa_band_pref: Some(bands_to_mask_words::<8>(nsa)),
+            permanent,
+            ..SelectionUpdate::default()
+        },
+        (true, false) => SelectionUpdate {
+            mode_pref: Some((base_mode & !rat_mode::NR5G) | rat_mode::LTE),
+            ext_lte_band_pref: Some(bands_to_mask_words::<4>(lte)),
+            nr5g_sa_band_pref: None,
+            nr5g_nsa_band_pref: None,
+            permanent,
+            ..SelectionUpdate::default()
+        },
+        (true, true) => SelectionUpdate {
+            mode_pref: Some(base_mode | rat_mode::LTE | rat_mode::NR5G),
+            ext_lte_band_pref: Some(bands_to_mask_words::<4>(lte)),
+            nr5g_sa_band_pref: Some(bands_to_mask_words::<8>(sa)),
+            nr5g_nsa_band_pref: Some(bands_to_mask_words::<8>(nsa)),
+            permanent,
+            ..SelectionUpdate::default()
+        },
+        (false, false) => SelectionUpdate {
+            ext_lte_band_pref: Some([0; 4]),
+            nr5g_sa_band_pref: Some([0; 8]),
+            nr5g_nsa_band_pref: Some([0; 8]),
+            permanent,
+            ..SelectionUpdate::default()
+        },
+    }
+}
+
+/// Compare the requested `SelectionUpdate` against a fresh `GetSystemSelectionPreference (0x0034)` read-back.
+fn check_update_readback(update: &SelectionUpdate, actual: &SelectionPreferences) -> Vec<String> {
+    let mut mismatches = Vec::new();
+    if let Some(want_mode) = update.mode_pref {
+        if actual.mode_pref != Some(want_mode) {
+            let got = actual
+                .mode_pref
+                .map_or("-".to_owned(), |m| format!("{m:#06x}"));
+            mismatches.push(format!("mode={got} (want {want_mode:#06x})"));
+        }
+    }
+    if let Some(want_lte) = update.ext_lte_band_pref {
+        if actual.effective_lte_mask() != want_lte {
+            mismatches.push("LTE bands mismatch".to_owned());
+        }
+    }
+    if let Some(want_sa) = update.nr5g_sa_band_pref {
+        if actual.nr5g_sa_band_pref.unwrap_or([0; 8]) != want_sa {
+            mismatches.push("NR-SA bands mismatch".to_owned());
+        }
+    }
+    if let Some(want_nsa) = update.nr5g_nsa_band_pref {
+        if actual.nr5g_nsa_band_pref.unwrap_or([0; 8]) != want_nsa {
+            mismatches.push("NR-NSA bands mismatch".to_owned());
+        }
+    }
+    mismatches
+}
+
 pub fn run() -> Result<(), eframe::Error> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -3095,5 +3236,51 @@ mod tests {
             assert!(tile_w * 3.0 + 16.0 <= inner_w + 0.01, "3-col tiles overflow at {viewport}");
             assert!(cell_w * 2.0 + 8.0 <= inner_w + 0.01, "2-col cells overflow at {viewport}");
         }
+    }
+
+    #[test]
+    fn empty_lte_bands_clears_lte_from_mode_pref_instead_of_zero_mask() {
+        // Case 1: LTE cleared, NR-SA kept -> drop LTE bit, omit zero LTE mask.
+        let u1 = build_band_lock_update(&[], &[78], &[], Some(rat_mode::NR5G_LTE), true);
+        assert_eq!(u1.mode_pref, Some(rat_mode::NR5G_ONLY));
+        assert_eq!(u1.ext_lte_band_pref, None);
+        assert_eq!(u1.nr5g_sa_band_pref, Some(bands_to_mask_words::<8>(&[78])));
+        assert!(u1.permanent);
+
+        // Case 1b: Preserve GSM/UMTS when base mode was AUTO_ALL.
+        let u1b = build_band_lock_update(&[], &[78], &[78], Some(rat_mode::AUTO_ALL), false);
+        assert_eq!(u1b.mode_pref, Some(rat_mode::AUTO_ALL & !rat_mode::LTE));
+        assert_eq!(u1b.ext_lte_band_pref, None);
+
+        // Case 2: NR cleared, LTE kept -> drop NR5G bit, omit zero NR masks.
+        let u2 = build_band_lock_update(&[1, 3], &[], &[], Some(rat_mode::NR5G_LTE), false);
+        assert_eq!(u2.mode_pref, Some(rat_mode::LTE_ONLY));
+        assert_eq!(u2.nr5g_sa_band_pref, None);
+        assert_eq!(u2.nr5g_nsa_band_pref, None);
+        assert_eq!(u2.ext_lte_band_pref, Some(bands_to_mask_words::<4>(&[1, 3])));
+
+        // Case 3: Re-enabling LTE bands from NR5G_ONLY -> turns LTE bit back on.
+        let u3 = build_band_lock_update(&[3], &[78], &[], Some(rat_mode::NR5G_ONLY), false);
+        assert_eq!(u3.mode_pref, Some(rat_mode::NR5G_LTE));
+        assert_eq!(u3.ext_lte_band_pref, Some(bands_to_mask_words::<4>(&[3])));
+
+        // Read-back verification detects mismatch and passes on match.
+        let ok_prefs = SelectionPreferences {
+            mode_pref: Some(rat_mode::NR5G_ONLY),
+            nr5g_sa_band_pref: Some(bands_to_mask_words::<8>(&[78])),
+            nr5g_nsa_band_pref: Some([0; 8]),
+            ..SelectionPreferences::default()
+        };
+        assert!(check_update_readback(&u1, &ok_prefs).is_empty());
+
+        let bad_prefs = SelectionPreferences {
+            mode_pref: Some(rat_mode::NR5G_LTE),
+            nr5g_sa_band_pref: Some(bands_to_mask_words::<8>(&[78])),
+            nr5g_nsa_band_pref: Some([0; 8]),
+            ..SelectionPreferences::default()
+        };
+        let mm = check_update_readback(&u1, &bad_prefs);
+        assert_eq!(mm.len(), 1);
+        assert!(mm[0].contains("mode=0x0050"));
     }
 }
