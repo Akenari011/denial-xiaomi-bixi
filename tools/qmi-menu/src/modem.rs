@@ -348,13 +348,14 @@ pub fn format_snapshot(snap: &NetworkSnapshot) -> String {
                 ));
                 s.push_str(&format!("  DIAG Capture    : {}\n", cap.summary));
             } else {
-                s.push_str("  Carrier AMBR    : Waiting for DIAG OTA (toggle airplane mode or reconnect data)\n");
-                s.push_str("  Live 5QI / QCI  : Waiting for DIAG OTA\n");
+                let msg = if ds.connected { "Waiting for DIAG OTA" } else { "N/A (DIAG disabled on SM8750)" };
+                s.push_str(&format!("  Carrier AMBR    : {msg}\n"));
+                s.push_str(&format!("  Live 5QI / QCI  : {msg}\n"));
             }
             s.push_str(&format!("  DIAG Status     : {}\n", ds.status));
         } else {
-            s.push_str("  Carrier AMBR    : N/A (toggle airplane mode/reconnect data with GUI/DIAG listener)\n");
-            s.push_str("  Live 5QI / QCI  : N/A (requires DIAG 0xB800/0xB0E2)\n");
+            s.push_str("  Carrier AMBR    : N/A (DIAG disabled on SM8750)\n");
+            s.push_str("  Live 5QI / QCI  : N/A (DIAG disabled on SM8750)\n");
         }
         if let Some(ref note) = w.note {
             s.push_str(&format!("  Note            : {note}\n"));

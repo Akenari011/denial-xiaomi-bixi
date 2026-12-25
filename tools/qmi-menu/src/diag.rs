@@ -21,9 +21,16 @@ use crate::wds::format_bps;
 // Linux RPMSG ioctl (include/uapi/linux/rpmsg.h).
 pub const RPMSG_CREATE_EPT_IOCTL: u64 = 0x4028_b501;
 pub const RPMSG_ADDR_ANY: u32 = 0xffff_ffff;
+// RPMSG DIAG_CNTL listener constants/helpers are kept dormant for future safe integration.
+// On SM8750, raw RPMSG DIAG_CNTL triggers MPSS glink_channel_migration.c:603 assert.
+#[allow(dead_code)]
 const RPMSG_SYSFS_DIR: &str = "/sys/bus/rpmsg/devices";
+#[allow(dead_code)]
 const RPMSG_CLASS_DIR: &str = "/sys/class/rpmsg";
+#[allow(dead_code)]
 const MPSS_RPROC_MATCH: &str = "4080000.remoteproc";
+pub const DIAG_DISABLED_REASON: &str =
+    "DIAG disabled on SM8750 (raw RPMSG DIAG_CNTL crashes MPSS glink_channel_migration)";
 
 // DIAG framing & packet IDs (verified from linux-msm/diag & fgsect/scat).
 pub const DIAG_LOG_F: u8 = 0x10;
@@ -39,15 +46,22 @@ const DIAG_CNTL_CMD_DIAG_MODE: u32 = 3;
 const DIAG_CNTL_CMD_FEATURE_MASK: u32 = 8;
 const DIAG_CNTL_CMD_LOG_MASK: u32 = 9;
 const DIAG_CNTL_CMD_BUFFERING_TX_MODE: u32 = 17;
+#[allow(dead_code)]
 const DIAG_CNTL_CMD_DIAG_ID: u32 = 33;
 const DIAG_CTRL_MASK_VALID: u8 = 3;
 
 // DIAG feature bits (verified from linux-msm/diag router/diag.h).
+#[allow(dead_code)]
 const DIAG_FEATURE_FEATURE_MASK_SUPPORT: u32 = 1 << 0;
+#[allow(dead_code)]
 const DIAG_FEATURE_DIAG_MASTER_SETS_COMMON_MASK: u32 = 1 << 1;
+#[allow(dead_code)]
 const DIAG_FEATURE_REQ_RSP_SUPPORT: u32 = 1 << 4;
+#[allow(dead_code)]
 const DIAG_FEATURE_APPS_HDLC_ENCODE: u32 = 1 << 6;
+#[allow(dead_code)]
 const DIAG_FEATURE_DIAG_ID: u32 = 1 << 15;
+#[allow(dead_code)]
 const DIAG_FEATURE_DIAG_ID_FEATURE_MASK: u32 = 1 << 19;
 
 // Equipment 0x0B log IDs (verified from fgsect/scat).
@@ -149,19 +163,26 @@ pub struct DiagMonitor {
 }
 
 impl DiagMonitor {
+    /// Safe disabled handle: never scans/opens `/dev/rpmsg*` or calls `RPMSG_CREATE_EPT_IOCTL`.
+    pub fn disabled() -> Self {
+        Self {
+            stop: Arc::new(AtomicBool::new(true)),
+            state: Arc::new(Mutex::new(DiagState {
+                connected: false,
+                permission_denied: false,
+                rpmsg_ctrl: None,
+                status: DIAG_DISABLED_REASON.to_owned(),
+                packets_seen: 0,
+                last_capture: None,
+            })),
+            join: None,
+        }
+    }
+
+    /// Disabled by default on SM8750: raw RPMSG `DIAG_CNTL` triggers MPSS fatal assert
+    /// (`glink_channel_migration.c:603`) and stops the modem remote processor.
     pub fn start() -> Self {
-        let stop = Arc::new(AtomicBool::new(false));
-        let state = Arc::new(Mutex::new(DiagState {
-            status: "Starting read-only DIAG listener...".to_owned(),
-            ..DiagState::default()
-        }));
-        let stop_bg = Arc::clone(&stop);
-        let state_bg = Arc::clone(&state);
-        let join = thread::Builder::new()
-            .name("bixi-diag".to_owned())
-            .spawn(move || run_diag_loop(stop_bg, state_bg))
-            .ok();
-        Self { stop, state, join }
+        Self::disabled()
     }
 
     pub fn snapshot(&self) -> DiagState {
@@ -178,6 +199,7 @@ impl Drop for DiagMonitor {
     }
 }
 
+#[allow(dead_code)]
 fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -185,6 +207,7 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
+#[allow(dead_code)]
 fn update_state(state: &Arc<Mutex<DiagState>>, f: impl FnOnce(&mut DiagState)) {
     if let Ok(mut g) = state.lock() {
         f(&mut g);
@@ -864,6 +887,7 @@ pub fn decode_diag_log_packet(pkt: &[u8], now_unix: u64) -> Option<DiagCapture> 
 // RPMSG control device discovery & background listener
 // ---------------------------------------------------------------------------
 
+#[allow(dead_code)]
 fn path_matches_mpss(path: &Path) -> bool {
     let target = fs::canonicalize(path).or_else(|_| fs::read_link(path));
     match target {
@@ -872,6 +896,7 @@ fn path_matches_mpss(path: &Path) -> bool {
     }
 }
 
+#[allow(dead_code)]
 fn find_mpss_rpmsg_ctrl_in(
     sysfs_dir: &Path,
     class_dir: &Path,
@@ -933,6 +958,7 @@ fn find_mpss_rpmsg_ctrl_in(
     None
 }
 
+#[allow(dead_code)]
 fn find_mpss_rpmsg_ctrl() -> Option<(PathBuf, String)> {
     find_mpss_rpmsg_ctrl_in(
         Path::new(RPMSG_SYSFS_DIR),
@@ -941,6 +967,7 @@ fn find_mpss_rpmsg_ctrl() -> Option<(PathBuf, String)> {
     )
 }
 
+#[allow(dead_code)]
 fn list_mpss_rpmsg_names() -> String {
     let mut names = BTreeSet::new();
     if let Ok(entries) = fs::read_dir(RPMSG_SYSFS_DIR) {
@@ -976,6 +1003,7 @@ fn list_mpss_rpmsg_names() -> String {
     }
 }
 
+#[allow(dead_code)]
 fn list_rpmsg_data_devs() -> BTreeSet<String> {
     let mut set = BTreeSet::new();
     if let Ok(entries) = fs::read_dir("/dev") {
@@ -989,6 +1017,7 @@ fn list_rpmsg_data_devs() -> BTreeSet<String> {
     set
 }
 
+#[allow(dead_code)]
 fn find_existing_rpmsg_ept_in(
     class_dir: &Path,
     sysfs_dir: &Path,
@@ -1052,6 +1081,7 @@ fn find_existing_rpmsg_ept_in(
     None
 }
 
+#[allow(dead_code)]
 fn find_existing_rpmsg_ept(ept_name: &str) -> Option<PathBuf> {
     find_existing_rpmsg_ept_in(
         Path::new(RPMSG_CLASS_DIR),
@@ -1061,6 +1091,7 @@ fn find_existing_rpmsg_ept(ept_name: &str) -> Option<PathBuf> {
     )
 }
 
+#[allow(dead_code)]
 fn open_rpmsg_ept(ctrl_fd: &File, ctrl_label: &str, ept_name: &str) -> io::Result<File> {
     if let Some(existing) = find_existing_rpmsg_ept(ept_name) {
         return OpenOptions::new()
@@ -1145,6 +1176,7 @@ fn open_rpmsg_ept(ctrl_fd: &File, ctrl_label: &str, ept_name: &str) -> io::Resul
     ))
 }
 
+#[allow(dead_code)]
 fn handle_cntl_bytes(
     buf: &[u8],
     cntl_file: &mut File,
@@ -1220,6 +1252,7 @@ fn handle_cntl_bytes(
     }
 }
 
+#[allow(dead_code)]
 fn send_read_only_masks(
     cntl_file: &mut File,
     cmd_file: Option<&File>,
@@ -1240,6 +1273,7 @@ fn send_read_only_masks(
     }
 }
 
+#[allow(dead_code)]
 fn run_diag_loop(stop: Arc<AtomicBool>, state: Arc<Mutex<DiagState>>) {
     let Some((ctrl_path, ctrl_sys_name)) = find_mpss_rpmsg_ctrl() else {
         update_state(&state, |s| {
@@ -1517,6 +1551,17 @@ mod tests {
         assert_eq!(lcap.dl_ambr_bps, Some(512_000_000));
         assert_eq!(lcap.ul_ambr_bps, Some(86_000_000));
         assert_eq!(lcap.format_qos_id().as_deref(), Some("QCI 9"));
+    }
+
+    #[test]
+    fn diag_monitor_is_disabled_by_default_for_sm8750_safety() {
+        let m = DiagMonitor::start();
+        let st = m.snapshot();
+        assert!(!st.connected);
+        assert!(!st.permission_denied);
+        assert!(st.rpmsg_ctrl.is_none());
+        assert!(st.last_capture.is_none());
+        assert_eq!(st.status, DIAG_DISABLED_REASON);
     }
 
     #[test]

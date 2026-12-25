@@ -749,7 +749,7 @@ impl QmiApp {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (ev_tx, ev_rx) = mpsc::channel();
         spawn_worker(cmd_rx, ev_tx);
-        let diag_monitor = DiagMonitor::start();
+        let diag_monitor = DiagMonitor::disabled();
 
         let status_msg = if has_cjk_font {
             "正在通过 QRTR 连接基带...".to_owned()
@@ -1817,7 +1817,7 @@ impl QmiApp {
                     } else if ds.connected {
                         tr(lang, "监听中，等待信令捕获...", "Listening, waiting for OTA...")
                     } else {
-                        tr(lang, "DIAG 不可用", "DIAG unavailable")
+                        tr(lang, "已安全禁用 (SM8750)", "Disabled on SM8750")
                     };
                     kv_row(
                         ui,
@@ -1833,11 +1833,11 @@ impl QmiApp {
                 ui.label(
                     RichText::new(tr(
                         lang,
-                        "提示: 触发一次飞行模式/重连数据即可从 DIAG 捕获最新签约速率与 5QI/QCI",
-                        "Tip: Toggle airplane mode or reconnect data to capture latest AMBR & 5QI/QCI via DIAG",
+                        "说明: 原生 RPMSG DIAG_CNTL 会触发 SM8750 基带断言崩溃，已默认禁用以保护网络服务",
+                        "Note: Raw RPMSG DIAG_CNTL is disabled by default (crashes SM8750 MPSS glink_channel_migration)",
                     ))
                     .size(11.0)
-                    .color(TEXT_DIM),
+                    .color(WARN_COLOR),
                 );
                 ui.label(
                     RichText::new(format!("DIAG: {}", ds.status))
