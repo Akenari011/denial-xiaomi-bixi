@@ -39,7 +39,10 @@ pub const QOS_BIND_SUBSCRIPTION: u16 = 0x002d;
 pub const QOS_GET_BIND_SUBSCRIPTION: u16 = 0x002e;
 
 // QMI_WDS_RATE_UNAVAILABLE (upstream libqmi qmi-enums-wds.h).
-pub const RATE_UNAVAILABLE: u32 = u32::MAX;
+pub const RATE_UNAVAILABLE_32: u32 = u32::MAX;
+pub const RATE_UNAVAILABLE: u64 = u64::MAX;
+/// Sanity ceiling (1 Tbps) for guarding unverified extended channel rate TLV 0x10.
+const RATE_SANITY_MAX_BPS: u64 = 1_000_000_000_000;
 
 // QmiWdsIpFamily values (upstream libqmi qmi-enums-wds.h).
 pub const IP_FAMILY_IPV4: u8 = 4;
@@ -84,13 +87,17 @@ const MAX_PROFILE_SCAN: usize = 16;
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
 const TIMEOUT: Duration = Duration::from_secs(4);
 
-/// WDS 0x0023 Channel Rates (bits per second). `u32::MAX` means unavailable per libqmi.
+/// WDS 0x0023 Channel Rates (bits per second).
+/// Supports legacy 32-bit TLV 0x01 (16B) and extended 64-bit TLV 0x10 (>=32B, 36B on SM8750).
+/// `u64::MAX` (or `u32::MAX` promoted from TLV 0x01) means unavailable per libqmi.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChannelRates {
-    pub tx_bps: u32,
-    pub rx_bps: u32,
-    pub max_tx_bps: u32,
-    pub max_rx_bps: u32,
+    pub tx_bps: u64,
+    pub rx_bps: u64,
+    pub max_tx_bps: u64,
+    pub max_rx_bps: u64,
+    pub extended: bool,
+    pub ext_tail: Option<u32>,
 }
 
 impl ChannelRates {
@@ -101,10 +108,24 @@ impl ChannelRates {
     pub fn has_valid_any(&self) -> bool {
         self.has_valid_max() || is_valid_rate(self.rx_bps) || is_valid_rate(self.tx_bps)
     }
+
+    pub fn is_sane(&self) -> bool {
+        [self.tx_bps, self.rx_bps, self.max_tx_bps, self.max_rx_bps]
+            .into_iter()
+            .all(|v| v == RATE_UNAVAILABLE || v <= RATE_SANITY_MAX_BPS)
+    }
 }
 
-fn is_valid_rate(bps: u32) -> bool {
+fn is_valid_rate(bps: u64) -> bool {
     bps != 0 && bps != RATE_UNAVAILABLE
+}
+
+fn promote_u32_rate(bps: u32) -> u64 {
+    if bps == RATE_UNAVAILABLE_32 {
+        RATE_UNAVAILABLE
+    } else {
+        u64::from(bps)
+    }
 }
 
 /// WDS 0x002D TLV 0x17 UMTS Granted QoS / 0x002B TLV 0x17 UMTS Requested QoS (bitrate subset).
@@ -185,6 +206,8 @@ pub struct WdsProfileInfo {
     pub name: Option<String>,
     pub apn: Option<String>,
     pub pdp_type: Option<u8>,
+    /// WDS 0x002B TLV 0x50 VLAN ID Type (`(start, end)`, verified in upstream libqmi).
+    pub vlan_range: Option<(u16, u16)>,
     pub umts_qos: Option<GrantedQos>,
     pub lte_qos: Option<LteQosParameters>,
 }
@@ -306,11 +329,13 @@ pub fn format_qci(qci: u8) -> String {
     }
 }
 
-/// Format bits-per-second into human-readable Gbps / Mbps / kbps / bps.
-/// `QMI_WDS_RATE_UNAVAILABLE` (`0xFFFFFFFF`) renders as `N/A`.
-pub fn format_bps(bps: u32) -> String {
+/// Format bits-per-second into human-readable Tbps / Gbps / Mbps / kbps / bps.
+/// `RATE_UNAVAILABLE` (`u64::MAX`, or `u32::MAX` promoted from TLV 0x01) renders as `N/A`.
+pub fn format_bps(bps: u64) -> String {
     if bps == RATE_UNAVAILABLE {
         "N/A".to_owned()
+    } else if bps >= 1_000_000_000_000 {
+        format!("{:.2} Tbps", bps as f64 / 1_000_000_000_000.0)
     } else if bps >= 1_000_000_000 {
         format!("{:.2} Gbps", bps as f64 / 1_000_000_000.0)
     } else if bps >= 1_000_000 {
@@ -377,20 +402,104 @@ fn parse_umts_qos_tlv(v: &[u8]) -> Option<GrantedQos> {
     })
 }
 
-pub fn parse_channel_rates(msg: &Message) -> Result<ChannelRates, Error> {
-    let v = msg
-        .tlv(0x01)
-        .ok_or(Error::Malformed("missing WDS channel rates TLV 0x01"))?;
-    if v.len() < 16 {
-        return Err(Error::Malformed("truncated WDS channel rates TLV 0x01"));
+fn format_compact_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Format raw hex dump of non-standard/vendor TLVs (e.g. WDS 0x002B 0x46/0x47/0x4b/0x50).
+fn format_extra_tlvs(msg: &Message, known: &[u8]) -> Option<String> {
+    let parts: Vec<String> = msg
+        .tlvs()
+        .filter(|(tag, val)| !known.contains(tag) && val.len() <= 40)
+        .map(|(tag, val)| format!("{tag:#04x}={}", format_compact_hex(val)))
+        .collect();
+    (!parts.is_empty()).then(|| parts.join(" "))
+}
+
+/// Parse extended 64-bit WDS 0x0023 TLV 0x10 (36B on SM8750: 4 x u64 LE + optional u32 LE tail).
+pub fn parse_channel_rates_ext(v: &[u8]) -> Option<ChannelRates> {
+    if v.len() < 32 {
+        return None;
     }
-    let u32_at = |o: usize| u32::from_le_bytes(v[o..o + 4].try_into().unwrap());
-    Ok(ChannelRates {
-        tx_bps: u32_at(0),
-        rx_bps: u32_at(4),
-        max_tx_bps: u32_at(8),
-        max_rx_bps: u32_at(12),
+    let u64_at = |o: usize| u64::from_le_bytes(v[o..o + 8].try_into().unwrap());
+    let ext_tail = (v.len() >= 36).then(|| u32::from_le_bytes(v[32..36].try_into().unwrap()));
+    Some(ChannelRates {
+        tx_bps: u64_at(0),
+        rx_bps: u64_at(8),
+        max_tx_bps: u64_at(16),
+        max_rx_bps: u64_at(24),
+        extended: true,
+        ext_tail,
     })
+}
+
+/// Diagnostic dump of raw WDS 0x0023 TLV 0x10 (36B) so field layout/units can be confirmed on hardware.
+fn describe_channel_rates_ext_raw(v: &[u8]) -> String {
+    let hex = format_compact_hex(v);
+    let Some(ext) = parse_channel_rates_ext(v) else {
+        return format!("tlv0x10({}B)={hex}", v.len());
+    };
+    let tail = ext
+        .ext_tail
+        .map_or("-".to_owned(), |t| format!("{t:#x}({t})"));
+    let mut out = format!(
+        "tlv0x10({}B) u64@0=[tx={} rx={} max_tx={} max_rx={}] tail={tail} raw={hex}",
+        v.len(),
+        ext.tx_bps,
+        ext.rx_bps,
+        ext.max_tx_bps,
+        ext.max_rx_bps,
+    );
+    // If primary u64@0 looks unaligned (>1 Tbps) or all zero on a 36B TLV, also print u32+4xu64 candidate.
+    if v.len() >= 36 && (!ext.is_sane() || !ext.has_valid_any()) {
+        let hdr = u32::from_le_bytes(v[0..4].try_into().unwrap());
+        let u64_at = |o: usize| u64::from_le_bytes(v[o..o + 8].try_into().unwrap());
+        out.push_str(&format!(
+            " alt@4=[hdr={hdr:#x} a={} b={} c={} d={}]",
+            u64_at(4),
+            u64_at(12),
+            u64_at(20),
+            u64_at(28),
+        ));
+    }
+    out
+}
+
+pub fn parse_channel_rates(msg: &Message) -> Result<ChannelRates, Error> {
+    let legacy = msg.tlv(0x01).and_then(|v| {
+        if v.len() < 16 {
+            return None;
+        }
+        let u32_at = |o: usize| u32::from_le_bytes(v[o..o + 4].try_into().unwrap());
+        Some(ChannelRates {
+            tx_bps: promote_u32_rate(u32_at(0)),
+            rx_bps: promote_u32_rate(u32_at(4)),
+            max_tx_bps: promote_u32_rate(u32_at(8)),
+            max_rx_bps: promote_u32_rate(u32_at(12)),
+            extended: false,
+            ext_tail: None,
+        })
+    });
+    let ext = msg.tlv(0x10).and_then(parse_channel_rates_ext);
+
+    if let Some(e) = ext {
+        if e.is_sane() && (e.has_valid_any() || legacy.is_none()) {
+            return Ok(e);
+        }
+    }
+    if let Some(l) = legacy {
+        return Ok(l);
+    }
+    if let Some(e) = ext {
+        return Ok(e);
+    }
+    if msg.tlv(0x01).is_some() {
+        Err(Error::Malformed("truncated WDS channel rates TLV 0x01"))
+    } else if msg.tlv(0x10).is_some() {
+        Err(Error::Malformed("truncated WDS channel rates TLV 0x10"))
+    } else {
+        Err(Error::Malformed("missing WDS channel rates TLV 0x01/0x10"))
+    }
 }
 
 pub fn parse_data_bearer_tech(msg: &Message) -> Option<DataBearerTech> {
@@ -451,6 +560,15 @@ pub fn parse_profile_list(msg: &Message) -> Vec<WdsProfileEntry> {
 }
 
 pub fn parse_profile_settings(profile_type: u8, profile_index: u8, msg: &Message) -> WdsProfileInfo {
+    let vlan_range = msg.tlv(0x50).and_then(|v| {
+        if v.len() < 4 {
+            return None;
+        }
+        Some((
+            u16::from_le_bytes([v[0], v[1]]),
+            u16::from_le_bytes([v[2], v[3]]),
+        ))
+    });
     let umts_qos = msg.tlv(0x17).and_then(parse_umts_qos_tlv);
     let lte_qos = msg.tlv(0x2e).and_then(|v| {
         if v.len() < 17 {
@@ -474,6 +592,7 @@ pub fn parse_profile_settings(profile_type: u8, profile_index: u8, msg: &Message
             Some(&[t]) => Some(t),
             _ => None,
         },
+        vlan_range,
         umts_qos,
         lte_qos,
     }
@@ -548,17 +667,26 @@ fn merge_channel_rates(dst: &mut Option<ChannelRates>, src: ChannelRates) {
     match dst {
         None => *dst = Some(src),
         Some(cur) => {
+            let mut upgraded = false;
             if !is_valid_rate(cur.max_rx_bps) && is_valid_rate(src.max_rx_bps) {
                 cur.max_rx_bps = src.max_rx_bps;
+                upgraded = true;
             }
             if !is_valid_rate(cur.max_tx_bps) && is_valid_rate(src.max_tx_bps) {
                 cur.max_tx_bps = src.max_tx_bps;
+                upgraded = true;
             }
             if !is_valid_rate(cur.rx_bps) && is_valid_rate(src.rx_bps) {
                 cur.rx_bps = src.rx_bps;
+                upgraded = true;
             }
             if !is_valid_rate(cur.tx_bps) && is_valid_rate(src.tx_bps) {
                 cur.tx_bps = src.tx_bps;
+                upgraded = true;
+            }
+            if upgraded && src.extended {
+                cur.extended = true;
+                cur.ext_tail = src.ext_tail;
             }
         }
     }
@@ -712,8 +840,17 @@ fn probe_wds_client(
     };
     match s_res {
         Ok(reply) => {
-            info.diagnostics
-                .push(format!("{label} 0x002D: OK tlvs=[{}]", tlv_layout(&reply)));
+            let extra = format_extra_tlvs(
+                &reply,
+                &[0x02, 0x10, 0x11, 0x14, 0x15, 0x16, 0x17, 0x1e, 0x1f, 0x20, 0x21, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2b, 0x2d],
+            );
+            if let Some(ex) = extra {
+                info.diagnostics
+                    .push(format!("{label} 0x002D: OK tlvs=[{}] extra=[{ex}]", tlv_layout(&reply)));
+            } else {
+                info.diagnostics
+                    .push(format!("{label} 0x002D: OK tlvs=[{}]", tlv_layout(&reply)));
+            }
             merge_settings(info, parse_current_settings(&reply));
         }
         Err(e) => {
@@ -728,20 +865,28 @@ fn probe_wds_client(
     match wds.call(Message::request(GET_CHANNEL_RATES), TIMEOUT) {
         Ok(reply) => {
             let layout = tlv_layout(&reply);
+            let ext_diag = reply.tlv(0x10).map(describe_channel_rates_ext_raw);
             match parse_channel_rates(&reply) {
                 Ok(rates) => {
+                    let src_tag = if rates.extended { "0x10" } else { "0x01" };
                     info.diagnostics.push(format!(
-                        "{label} 0x0023: OK tx={} rx={} max_tx={} max_rx={} tlvs=[{layout}]",
+                        "{label} 0x0023({src_tag}): OK tx={} rx={} max_tx={} max_rx={} tlvs=[{layout}]",
                         format_bps(rates.tx_bps),
                         format_bps(rates.rx_bps),
                         format_bps(rates.max_tx_bps),
                         format_bps(rates.max_rx_bps),
                     ));
+                    if let Some(ed) = ext_diag {
+                        info.diagnostics.push(format!("{label} 0x0023 {ed}"));
+                    }
                     merge_channel_rates(&mut info.channel_rates, rates);
                 }
                 Err(e) => {
                     info.diagnostics
                         .push(format!("{label} 0x0023: parse {e} tlvs=[{layout}]"));
+                    if let Some(ed) = ext_diag {
+                        info.diagnostics.push(format!("{label} 0x0023 {ed}"));
+                    }
                     notes.push(format!("{label} 0x0023 parse: {e}"));
                 }
             }
@@ -824,10 +969,18 @@ fn query_profile_info(wds: &Client, info: &mut WdsSessionInfo, notes: &mut Vec<S
             Ok(reply) => {
                 let layout = tlv_layout(&reply);
                 let prof = parse_profile_settings(ptype, pidx, &reply);
+                let extra = format_extra_tlvs(
+                    &reply,
+                    &[0x02, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x20, 0x21, 0x22, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f, 0x3e, 0x50, 0xdd, 0xde, 0xdf, 0xe0],
+                );
                 info.diagnostics.push(format!(
                     "WDS 0x002B({ptype}/{pidx}): OK qci={} tlvs=[{layout}]",
                     prof.lte_qos.map_or("-".to_owned(), |q| q.qci.to_string())
                 ));
+                if let Some(ex) = extra {
+                    info.diagnostics
+                        .push(format!("WDS 0x002B({ptype}/{pidx}) extra=[{ex}]"));
+                }
                 info.active_profile = Some(prof);
             }
             Err(e) => {
@@ -882,6 +1035,10 @@ fn query_profile_info(wds: &Client, info: &mut WdsSessionInfo, notes: &mut Vec<S
                                     .map(|p| p.eq_ignore_ascii_case(&target_apn))
                                     .unwrap_or(false);
                                 if matches_apn {
+                                    let extra = format_extra_tlvs(
+                                        &preply,
+                                        &[0x02, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x20, 0x21, 0x22, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f, 0x3e, 0x50, 0xdd, 0xde, 0xdf, 0xe0],
+                                    );
                                     info.diagnostics.push(format!(
                                         "WDS 0x002B({}/{},apn-match): OK qci={} tlvs=[{}]",
                                         entry.profile_type,
@@ -889,6 +1046,12 @@ fn query_profile_info(wds: &Client, info: &mut WdsSessionInfo, notes: &mut Vec<S
                                         prof.lte_qos.map_or("-".to_owned(), |q| q.qci.to_string()),
                                         tlv_layout(&preply)
                                     ));
+                                    if let Some(ex) = extra {
+                                        info.diagnostics.push(format!(
+                                            "WDS 0x002B({}/{},apn-match) extra=[{ex}]",
+                                            entry.profile_type, entry.profile_index
+                                        ));
+                                    }
                                     if prof.lte_qos.is_some() || info.active_profile.is_none() || !apn_matches_active {
                                         info.active_profile = Some(prof);
                                     }
@@ -1055,11 +1218,77 @@ mod tests {
         assert_eq!(format_bps(512_000), "512.0 kbps");
         assert_eq!(format_bps(0), "0 bps");
         assert_eq!(format_bps(RATE_UNAVAILABLE), "N/A");
+        assert_eq!(format_bps(promote_u32_rate(RATE_UNAVAILABLE_32)), "N/A");
+        assert_eq!(format_bps(5_000_000_000), "5.00 Gbps");
+        assert_eq!(format_bps(1_500_000_000_000), "1.50 Tbps");
+        assert!(!r.extended);
+        assert_eq!(r.ext_tail, None);
 
         let bad = Message::response(2, GET_CHANNEL_RATES)
             .with_ok_result()
             .with(0x01, [1, 2, 3]);
         assert!(matches!(parse_channel_rates(&bad), Err(Error::Malformed(_))));
+    }
+
+    #[test]
+    fn parses_extended_36b_channel_rates_and_prefers_over_zero_legacy() {
+        let legacy_zero = vec![0u8; 16];
+        let mut ext = Vec::with_capacity(36);
+        ext.extend_from_slice(&120_000_000u64.to_le_bytes()); // TX 120 Mbps
+        ext.extend_from_slice(&850_000_000u64.to_le_bytes()); // RX 850 Mbps
+        ext.extend_from_slice(&300_000_000u64.to_le_bytes()); // Max TX 300 Mbps
+        ext.extend_from_slice(&5_000_000_000u64.to_le_bytes()); // Max RX 5.00 Gbps (> u32::MAX)
+        ext.extend_from_slice(&1u32.to_le_bytes()); // tail/flags
+        assert_eq!(ext.len(), 36);
+
+        let msg = Message::response(1, GET_CHANNEL_RATES)
+            .with_ok_result()
+            .with(0x01, legacy_zero.clone())
+            .with(0x10, ext.clone());
+        let r = parse_channel_rates(&msg).unwrap();
+        assert!(r.extended);
+        assert_eq!(r.tx_bps, 120_000_000);
+        assert_eq!(r.rx_bps, 850_000_000);
+        assert_eq!(r.max_tx_bps, 300_000_000);
+        assert_eq!(r.max_rx_bps, 5_000_000_000);
+        assert_eq!(r.ext_tail, Some(1));
+        assert_eq!(format_bps(r.max_rx_bps), "5.00 Gbps");
+
+        let diag = describe_channel_rates_ext_raw(&ext);
+        assert!(diag.contains("tlv0x10(36B)"));
+        assert!(diag.contains("max_rx=5000000000"));
+        assert!(diag.contains("tail=0x1(1)"));
+        assert!(!diag.contains("alt@4="));
+
+        // When TLV 0x10 is unaligned/insane (>1 Tbps), fall back to valid TLV 0x01 and emit alt@4.
+        let mut bogus_ext = Vec::with_capacity(36);
+        bogus_ext.extend_from_slice(&1u32.to_le_bytes());
+        bogus_ext.extend_from_slice(&100_000_000u64.to_le_bytes());
+        bogus_ext.extend_from_slice(&200_000_000u64.to_le_bytes());
+        bogus_ext.extend_from_slice(&300_000_000u64.to_le_bytes());
+        bogus_ext.extend_from_slice(&400_000_000u64.to_le_bytes());
+        let mut good_legacy = Vec::new();
+        good_legacy.extend_from_slice(&10_000_000u32.to_le_bytes());
+        good_legacy.extend_from_slice(&20_000_000u32.to_le_bytes());
+        good_legacy.extend_from_slice(&50_000_000u32.to_le_bytes());
+        good_legacy.extend_from_slice(&100_000_000u32.to_le_bytes());
+        let fallback_msg = Message::response(2, GET_CHANNEL_RATES)
+            .with_ok_result()
+            .with(0x01, good_legacy)
+            .with(0x10, bogus_ext.clone());
+        let fb = parse_channel_rates(&fallback_msg).unwrap();
+        assert!(!fb.extended);
+        assert_eq!(fb.max_rx_bps, 100_000_000);
+        assert!(describe_channel_rates_ext_raw(&bogus_ext).contains("alt@4=[hdr=0x1"));
+
+        // When TLV 0x10 is all zero, fall back cleanly to legacy TLV 0x01.
+        let zero_ext_msg = Message::response(3, GET_CHANNEL_RATES)
+            .with_ok_result()
+            .with(0x01, legacy_zero)
+            .with(0x10, vec![0u8; 36]);
+        let zr = parse_channel_rates(&zero_ext_msg).unwrap();
+        assert!(!zr.extended);
+        assert_eq!(zr.max_rx_bps, 0);
     }
 
     #[test]
@@ -1102,6 +1331,8 @@ mod tests {
             rx_bps: 0,
             max_tx_bps: RATE_UNAVAILABLE,
             max_rx_bps: 0,
+            extended: false,
+            ext_tail: None,
         });
         merge_channel_rates(
             &mut dst,
@@ -1109,14 +1340,18 @@ mod tests {
                 tx_bps: 10_000_000,
                 rx_bps: 80_000_000,
                 max_tx_bps: 150_000_000,
-                max_rx_bps: 1_000_000_000,
+                max_rx_bps: 5_000_000_000,
+                extended: true,
+                ext_tail: Some(0),
             },
         );
         let merged = dst.unwrap();
         assert_eq!(merged.tx_bps, 10_000_000);
         assert_eq!(merged.rx_bps, 80_000_000);
         assert_eq!(merged.max_tx_bps, 150_000_000);
-        assert_eq!(merged.max_rx_bps, 1_000_000_000);
+        assert_eq!(merged.max_rx_bps, 5_000_000_000);
+        assert!(merged.extended);
+        assert_eq!(merged.ext_tail, Some(0));
     }
 
     #[test]
@@ -1213,10 +1448,12 @@ mod tests {
             .with(0x11, [3u8])
             .with(0x14, b"3gnet")
             .with(0x17, umts_qos)
-            .with(0x2e, lte_qos);
+            .with(0x2e, lte_qos)
+            .with(0x50, [10u8, 0, 20, 0]);
         let p = parse_profile_settings(0, 1, &prof_msg);
         assert_eq!(p.name.as_deref(), Some("internet"));
         assert_eq!(p.apn.as_deref(), Some("3gnet"));
+        assert_eq!(p.vlan_range, Some((10, 20)));
         let lq = p.lte_qos.unwrap();
         assert_eq!(lq.qci, 9);
         assert_eq!(format_qci(lq.qci), "QCI 9");

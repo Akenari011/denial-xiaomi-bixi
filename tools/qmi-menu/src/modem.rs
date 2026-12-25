@@ -269,13 +269,14 @@ pub fn format_snapshot(snap: &NetworkSnapshot) -> String {
             s.push_str(&format!("  MTU             : {mtu}\n"));
         }
         if let Some(ref r) = w.channel_rates {
+            let src = if r.extended { "0x10" } else { "0x01" };
             s.push_str(&format!(
-                "  Channel Max     : DL={}  UL={}\n",
+                "  Channel Max({src}): DL={}  UL={}\n",
                 wds::format_bps(r.max_rx_bps),
                 wds::format_bps(r.max_tx_bps)
             ));
             s.push_str(&format!(
-                "  Channel Current : DL={}  UL={}\n",
+                "  Channel Cur({src}): DL={}  UL={}\n",
                 wds::format_bps(r.rx_bps),
                 wds::format_bps(r.tx_bps)
             ));
@@ -283,22 +284,25 @@ pub fn format_snapshot(snap: &NetworkSnapshot) -> String {
         if let Some(ref q) = w.granted_qos {
             s.push_str(&format!(
                 "  Granted QoS     : Max DL={} UL={}  GBR DL={} UL={} ({})\n",
-                wds::format_bps(q.max_dl_bps),
-                wds::format_bps(q.max_ul_bps),
-                wds::format_bps(q.guaranteed_dl_bps),
-                wds::format_bps(q.guaranteed_ul_bps),
+                wds::format_bps(u64::from(q.max_dl_bps)),
+                wds::format_bps(u64::from(q.max_ul_bps)),
+                wds::format_bps(u64::from(q.guaranteed_dl_bps)),
+                wds::format_bps(u64::from(q.guaranteed_ul_bps)),
                 wds::traffic_class_name(q.traffic_class),
             ));
         }
         if let Some(ref prof) = w.active_profile {
+            if let Some((vstart, vend)) = prof.vlan_range {
+                s.push_str(&format!("  Profile VLAN    : {vstart}-{vend}\n"));
+            }
             if let Some(ref lq) = prof.lte_qos {
                 s.push_str(&format!(
                     "  LTE QoS (0x2E)  : {}  MBR DL={} UL={}  GBR DL={} UL={}\n",
                     wds::format_qci(lq.qci),
-                    wds::format_bps(lq.max_dl_bps),
-                    wds::format_bps(lq.max_ul_bps),
-                    wds::format_bps(lq.guaranteed_dl_bps),
-                    wds::format_bps(lq.guaranteed_ul_bps),
+                    wds::format_bps(u64::from(lq.max_dl_bps)),
+                    wds::format_bps(u64::from(lq.max_ul_bps)),
+                    wds::format_bps(u64::from(lq.guaranteed_dl_bps)),
+                    wds::format_bps(u64::from(lq.guaranteed_ul_bps)),
                 ));
             } else {
                 s.push_str("  QCI (Profile)   : N/A\n");
@@ -306,10 +310,10 @@ pub fn format_snapshot(snap: &NetworkSnapshot) -> String {
             if let Some(ref uq) = prof.umts_qos {
                 s.push_str(&format!(
                     "  Profile QoS(17) : Max DL={} UL={}  GBR DL={} UL={} ({})\n",
-                    wds::format_bps(uq.max_dl_bps),
-                    wds::format_bps(uq.max_ul_bps),
-                    wds::format_bps(uq.guaranteed_dl_bps),
-                    wds::format_bps(uq.guaranteed_ul_bps),
+                    wds::format_bps(u64::from(uq.max_dl_bps)),
+                    wds::format_bps(u64::from(uq.max_ul_bps)),
+                    wds::format_bps(u64::from(uq.guaranteed_dl_bps)),
+                    wds::format_bps(u64::from(uq.guaranteed_ul_bps)),
                     wds::traffic_class_name(uq.traffic_class),
                 ));
             }
@@ -781,7 +785,9 @@ mod tests {
                     tx_bps: 20_000_000,
                     rx_bps: 350_000_000,
                     max_tx_bps: 150_000_000,
-                    max_rx_bps: 1_200_000_000,
+                    max_rx_bps: 5_000_000_000,
+                    extended: true,
+                    ext_tail: Some(0),
                 }),
                 active_profile: Some(wds::WdsProfileInfo {
                     profile_type: 0,
@@ -789,6 +795,7 @@ mod tests {
                     name: Some("internet".to_owned()),
                     apn: Some("ctnet".to_owned()),
                     pdp_type: Some(3),
+                    vlan_range: None,
                     umts_qos: None,
                     lte_qos: Some(wds::LteQosParameters {
                         qci: 9,
@@ -872,7 +879,8 @@ mod tests {
         assert!(text.contains("NR Neighbors    : 155570, 504990"));
         assert!(text.contains("7.3.7-bixi"));
         assert!(text.contains("MPSS.DE.7.0"));
-        assert!(text.contains("1.20 Gbps"));
+        assert!(text.contains("5.00 Gbps"));
+        assert!(text.contains("Channel Max(0x10):"));
         assert!(text.contains("QCI 9"));
         assert!(text.contains("WDSv4 0x0023: OK tlvs=[0x02:4,0x01:16]"));
         assert!(text.contains("QoS Svc (0x04)  : Supported  bound=true  sub=1"));

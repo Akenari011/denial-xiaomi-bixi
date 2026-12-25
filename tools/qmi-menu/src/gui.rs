@@ -1685,14 +1685,24 @@ impl QmiApp {
                     kv_row(ui, "MTU", &mtu.to_string());
                 }
                 if let Some(ref r) = w.channel_rates {
+                    let max_lbl = if r.extended {
+                        tr(lang, "签约/最大速率 (0x23/0x10)", "Max Rate (0x23/0x10)")
+                    } else {
+                        tr(lang, "签约/最大速率 (0x23/0x01)", "Max Rate (0x23/0x01)")
+                    };
+                    let cur_lbl = if r.extended {
+                        tr(lang, "当前速率 (0x23/0x10)", "Cur Rate (0x23/0x10)")
+                    } else {
+                        tr(lang, "当前速率 (0x23/0x01)", "Cur Rate (0x23/0x01)")
+                    };
                     kv_row(
                         ui,
-                        tr(lang, "签约/最大速率 (0x23)", "Max Rate (0x23)"),
+                        max_lbl,
                         &format!("DL {} / UL {}", wds::format_bps(r.max_rx_bps), wds::format_bps(r.max_tx_bps)),
                     );
                     kv_row(
                         ui,
-                        tr(lang, "当前速率 (0x23)", "Cur Rate (0x23)"),
+                        cur_lbl,
                         &format!("DL {} / UL {}", wds::format_bps(r.rx_bps), wds::format_bps(r.tx_bps)),
                     );
                 }
@@ -1702,8 +1712,8 @@ impl QmiApp {
                         tr(lang, "授予 QoS Max (0x2D)", "Granted Max (0x2D)"),
                         &format!(
                             "DL {} / UL {} ({})",
-                            wds::format_bps(q.max_dl_bps),
-                            wds::format_bps(q.max_ul_bps),
+                            wds::format_bps(u64::from(q.max_dl_bps)),
+                            wds::format_bps(u64::from(q.max_ul_bps)),
                             wds::traffic_class_name(q.traffic_class),
                         ),
                     );
@@ -1713,13 +1723,16 @@ impl QmiApp {
                             tr(lang, "授予 QoS GBR", "Granted GBR"),
                             &format!(
                                 "DL {} / UL {}",
-                                wds::format_bps(q.guaranteed_dl_bps),
-                                wds::format_bps(q.guaranteed_ul_bps),
+                                wds::format_bps(u64::from(q.guaranteed_dl_bps)),
+                                wds::format_bps(u64::from(q.guaranteed_ul_bps)),
                             ),
                         );
                     }
                 }
                 if let Some(ref prof) = w.active_profile {
+                    if let Some((vstart, vend)) = prof.vlan_range {
+                        kv_row(ui, "Profile VLAN (0x50)", &format!("{vstart}-{vend}"));
+                    }
                     if let Some(ref lq) = prof.lte_qos {
                         kv_row(
                             ui,
@@ -1731,8 +1744,8 @@ impl QmiApp {
                             tr(lang, "Profile MBR", "Profile MBR"),
                             &format!(
                                 "DL {} / UL {}",
-                                wds::format_bps(lq.max_dl_bps),
-                                wds::format_bps(lq.max_ul_bps),
+                                wds::format_bps(u64::from(lq.max_dl_bps)),
+                                wds::format_bps(u64::from(lq.max_ul_bps)),
                             ),
                         );
                         if lq.guaranteed_dl_bps > 0 || lq.guaranteed_ul_bps > 0 {
@@ -1741,8 +1754,8 @@ impl QmiApp {
                                 tr(lang, "Profile GBR", "Profile GBR"),
                                 &format!(
                                     "DL {} / UL {}",
-                                    wds::format_bps(lq.guaranteed_dl_bps),
-                                    wds::format_bps(lq.guaranteed_ul_bps),
+                                    wds::format_bps(u64::from(lq.guaranteed_dl_bps)),
+                                    wds::format_bps(u64::from(lq.guaranteed_ul_bps)),
                                 ),
                             );
                         }
@@ -1758,8 +1771,8 @@ impl QmiApp {
                         tr(lang, "Profile QoS (0x17)", "Profile QoS (0x17)"),
                         &format!(
                             "DL {} / UL {} ({})",
-                            wds::format_bps(uq.max_dl_bps),
-                            wds::format_bps(uq.max_ul_bps),
+                            wds::format_bps(u64::from(uq.max_dl_bps)),
+                            wds::format_bps(u64::from(uq.max_ul_bps)),
                             wds::traffic_class_name(uq.traffic_class),
                         ),
                     );
