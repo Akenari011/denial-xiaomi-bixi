@@ -53,12 +53,15 @@ jobs:
           set -euo pipefail
           cargo test --locked
           cargo build --release --locked --bin settings
-          ls -lh target/release/settings
-          sha256sum target/release/settings
+          BIN=$(find target ../../target -maxdepth 4 -type f -name settings -path '*/release/settings' 2>/dev/null | head -n 1)
+          test -n "$BIN"
+          mkdir -p /tmp/bixi-out && install -m 0755 "$BIN" /tmp/bixi-out/denial-settings
+          ls -lh /tmp/bixi-out/denial-settings
+          sha256sum /tmp/bixi-out/denial-settings
 
       - name: Upload denial-settings artifact
         uses: actions/upload-artifact@v4
         with:
           name: bixi-denial-settings
-          path: denial-apps/apps/settings/target/release/settings
+          path: /tmp/bixi-out/denial-settings
           if-no-files-found: error
