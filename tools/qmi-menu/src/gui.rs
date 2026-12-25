@@ -1332,13 +1332,7 @@ impl QmiApp {
 
         // 1) M3 Hero Summary Card: headline + 3-column RF signal metric tiles
         card(ui, card_w, |ui| {
-            let mode_tag = match (tech, nr_state) {
-                (nas::Technology::G5, Nr5gState::Serving)
-                    if snap.serving.radios.contains(&nas::RADIO_LTE) => "5G NSA",
-                (nas::Technology::G5, _) => "5G SA",
-                (_, Nr5gState::NsaOfferedUnrestricted | Nr5gState::NsaOfferedDcnrUnknown | Nr5gState::NsaOfferedDcnrRestricted) => "4G · NSA",
-                (other, _) => other.as_str(),
-            };
+            let mode_tag = format_mode_tag(tech, nr_state, &snap.serving.radios, &snap.rf_bands);
             let band_short = snap.rf_bands.first().map(|b| {
                 b.band_name
                     .trim_start_matches("NR ")
@@ -3262,6 +3256,32 @@ fn m3_grid_cell(ui: &mut egui::Ui, key: &str, value: &str, width: f32) {
         });
 }
 
+pub(crate) fn format_mode_tag(
+    tech: nas::Technology,
+    nr_state: Nr5gState,
+    serving_radios: &[u8],
+    rf_bands: &[nas::RfBandEntry],
+) -> &'static str {
+    let has_lte = serving_radios.contains(&nas::RADIO_LTE)
+        || rf_bands.iter().any(|b| b.radio == nas::RADIO_LTE);
+    match (tech, nr_state) {
+        (nas::Technology::G5, Nr5gState::Serving) if has_lte => "5G NSA",
+        (
+            nas::Technology::G5,
+            Nr5gState::NsaOfferedUnrestricted | Nr5gState::NsaOfferedDcnrUnknown,
+        ) => "5G NSA",
+        (nas::Technology::G5, Nr5gState::Serving) => "5G SA",
+        (nas::Technology::G5, _) => "5G NSA",
+        (
+            _,
+            Nr5gState::NsaOfferedUnrestricted
+            | Nr5gState::NsaOfferedDcnrUnknown
+            | Nr5gState::NsaOfferedDcnrRestricted,
+        ) => "4G · NSA",
+        (other, _) => other.as_str(),
+    }
+}
+
 fn extract_hero_rf(snap: &NetworkSnapshot) -> (String, f32, Color32, String, f32, Color32, String, f32, Color32) {
     let rsrp = snap
         .signal
@@ -3543,5 +3563,31 @@ mod tests {
         let mm = check_update_readback(&u1, &bad_prefs);
         assert_eq!(mm.len(), 1);
         assert!(mm[0].contains("mode=0x0050"));
+    }
+
+    #[test]
+    fn formats_5g_sa_nsa_and_4g_mode_tags() {
+        let nr_band = vec![nas::RfBandEntry {
+            radio: nas::RADIO_5GNR,
+            band_enum: 269,
+            band_name: "NR n78".to_owned(),
+            channel: 633984,
+            bandwidth: Some(17),
+        }];
+        let lte_band = vec![nas::RfBandEntry {
+            radio: nas::RADIO_LTE,
+            band_enum: 122,
+            band_name: "LTE B3".to_owned(),
+            channel: 1650,
+            bandwidth: Some(5),
+        }];
+
+        assert_eq!(format_mode_tag(nas::Technology::G5, Nr5gState::Serving, &[nas::RADIO_5GNR], &nr_band), "5G SA");
+        assert_eq!(format_mode_tag(nas::Technology::G5, Nr5gState::Serving, &[nas::RADIO_LTE, nas::RADIO_5GNR], &nr_band), "5G NSA");
+        assert_eq!(format_mode_tag(nas::Technology::G5, Nr5gState::Serving, &[nas::RADIO_5GNR], &lte_band), "5G NSA");
+        assert_eq!(format_mode_tag(nas::Technology::G5, Nr5gState::NsaOfferedUnrestricted, &[nas::RADIO_LTE], &lte_band), "5G NSA");
+        assert_eq!(format_mode_tag(nas::Technology::G5, Nr5gState::NsaOfferedDcnrUnknown, &[nas::RADIO_LTE], &lte_band), "5G NSA");
+        assert_eq!(format_mode_tag(nas::Technology::G4, Nr5gState::NsaOfferedDcnrRestricted, &[nas::RADIO_LTE], &lte_band), "4G · NSA");
+        assert_eq!(format_mode_tag(nas::Technology::G4, Nr5gState::NotOffered, &[nas::RADIO_LTE], &lte_band), "4G");
     }
 }

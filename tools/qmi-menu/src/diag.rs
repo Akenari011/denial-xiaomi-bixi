@@ -424,7 +424,7 @@ pub fn build_cntl_feature_mask_pkt(mask: u32) -> Vec<u8> {
 }
 
 pub fn parse_cntl_feature_mask(pkt: &[u8]) -> Option<u32> {
-    if pkt.len() < 16 {
+    if pkt.len() < 12 {
         return None;
     }
     let cmd = u32::from_le_bytes(pkt[0..4].try_into().ok()?);
@@ -432,10 +432,13 @@ pub fn parse_cntl_feature_mask(pkt: &[u8]) -> Option<u32> {
         return None;
     }
     let mask_len = u32::from_le_bytes(pkt[8..12].try_into().ok()?) as usize;
-    if mask_len < 4 || pkt.len() < 16 {
+    if mask_len == 0 || pkt.len() < 12usize.checked_add(mask_len)? {
         return None;
     }
-    Some(u32::from_le_bytes(pkt[12..16].try_into().ok()?))
+    let mut le = [0u8; 4];
+    let copy_len = mask_len.min(4);
+    le[..copy_len].copy_from_slice(&pkt[12..12 + copy_len]);
+    Some(u32::from_le_bytes(le))
 }
 
 /// Compute negotiated local feature mask per `linux-msm/diag router/diag_cntl.c:279-319`.
@@ -1247,11 +1250,13 @@ struct DiagQrtrSession {
     feature_done: bool,
     diag_id_done: bool,
     masks_sent: bool,
+    proactive_feature_sent: bool,
     diag_id: u8,
     next_diag_id: u32,
     diag_ids: Vec<(String, u32)>,
     cntl_rx: u64,
     last_cntl_cmd: Option<u32>,
+    cntl_seen: Vec<String>,
 }
 
 impl Default for DiagQrtrSession {
@@ -1264,11 +1269,13 @@ impl Default for DiagQrtrSession {
             feature_done: false,
             diag_id_done: false,
             masks_sent: false,
+            proactive_feature_sent: false,
             diag_id: 0,
             next_diag_id: 1, // DIAG_ID_APPS = 1; first assigned remote ID is 2.
             diag_ids: Vec::new(),
             cntl_rx: 0,
             last_cntl_cmd: None,
+            cntl_seen: Vec::new(),
         }
     }
 }
@@ -1281,9 +1288,22 @@ impl DiagQrtrSession {
         self.feature_done = false;
         self.diag_id_done = false;
         self.masks_sent = false;
+        self.proactive_feature_sent = false;
         self.diag_id = 0;
         self.next_diag_id = 1;
         self.diag_ids.clear();
+        self.cntl_seen.clear();
+    }
+
+    fn record_cntl_seen(&mut self, cmd: u32, len: usize) {
+        if self.cntl_seen.len() >= 6 {
+            self.cntl_seen.remove(0);
+        }
+        self.cntl_seen.push(format!("{cmd}({len}B)"));
+    }
+
+    fn seen_summary(&self) -> String {
+        self.cntl_seen.join(",")
     }
 
     /// True only when a QRTR `PORT_CTRL` client notification targets our active CNTL peer.
@@ -1323,16 +1343,14 @@ impl DiagQrtrSession {
 
     fn waiting_status(&self) -> String {
         let cmd_s = if self.cmd_peer.is_some() { "yes" } else { "no" };
-        match self.last_cntl_cmd {
-            Some(cmd) => format!(
-                "Waiting QRTR 4097 (cntl_rx={}, cmd={cmd_s}, last_cmd={cmd})",
-                self.cntl_rx
-            ),
-            None => format!(
-                "Waiting QRTR 4097 (cntl_rx={}, cmd={cmd_s})",
-                self.cntl_rx
-            ),
+        let mut parts = vec![format!("cntl_rx={}", self.cntl_rx), format!("cmd={cmd_s}")];
+        if let Some(cmd) = self.last_cntl_cmd {
+            parts.push(format!("last_cmd={cmd}"));
         }
+        if !self.cntl_seen.is_empty() {
+            parts.push(format!("seen={}", self.seen_summary()));
+        }
+        format!("Waiting QRTR 4097 ({})", parts.join(", "))
     }
 
     fn assign_diag_id(&mut self, process_name: &str, version: u32, req_diag_id: u32) -> u32 {
@@ -1353,14 +1371,9 @@ impl DiagQrtrSession {
     }
 
     fn ready_for_masks(&self) -> bool {
-        if !self.feature_done || self.masks_sent {
-            return false;
-        }
-        if (self.agreed_features & DIAG_FEATURE_DIAG_ID) != 0 {
-            self.diag_id_done
-        } else {
-            true
-        }
+        // Match linux-msm/diag router/diag_cntl.c:517-520: send masks right after FEATURE_MASK,
+        // without blocking on DIAG_ID(33).
+        self.feature_done && !self.masks_sent
     }
 }
 
@@ -1610,15 +1623,18 @@ fn run_qrtr_diag_loop(stop: Arc<AtomicBool>, state: Arc<Mutex<DiagState>>) {
                     session.cntl_peer = Some(from);
                     let mut saw_known_step = false;
                     if n < 8 {
-                        let waiting = session.waiting_status();
-                        update_state(&state, |s| {
-                            s.connected = true;
-                            s.status = format!("{waiting} (short={n}B)");
-                        });
+                        if !session.feature_done && !session.masks_sent {
+                            let waiting = session.waiting_status();
+                            update_state(&state, |s| {
+                                s.connected = true;
+                                s.status = format!("{waiting} (short={n}B)");
+                            });
+                        }
                     }
                     for sub in split_cntl_packets(&buf[..n]) {
                         let cmd = u32::from_le_bytes(sub[0..4].try_into().unwrap());
                         session.last_cntl_cmd = Some(cmd);
+                        session.record_cntl_seen(cmd, sub.len());
                         match cmd {
                             DIAG_CNTL_CMD_FEATURE_MASK => {
                                 if let Some(modem_mask) = parse_cntl_feature_mask(sub) {
@@ -1631,11 +1647,24 @@ fn run_qrtr_diag_loop(stop: Arc<AtomicBool>, state: Arc<Mutex<DiagState>>) {
                                     session.feature_done = true;
                                     let resp = build_cntl_feature_mask_pkt(agreed);
                                     let _ = cntl_sock.send_to(&resp, from);
+                                    if session.ready_for_masks() {
+                                        send_read_only_masks(
+                                            &cntl_sock,
+                                            from,
+                                            &cmd_sock,
+                                            session.cmd_peer,
+                                            session.diag_id,
+                                            session.agreed_features,
+                                        );
+                                        session.masks_sent = true;
+                                    }
+                                    let seen = session.seen_summary();
                                     update_state(&state, |s| {
                                         s.connected = true;
+                                        s.handshake_done = true;
                                         s.status = format!(
-                                            "Handshake: FEATURE_MASK {agreed:#x} (cntl_rx={}, wait DIAG_ID)",
-                                            session.cntl_rx
+                                            "Listening QRTR 4097 (fm={agreed:#x}, diag_id={}, seen={seen})",
+                                            session.diag_id
                                         );
                                     });
                                 }
@@ -1650,25 +1679,63 @@ fn run_qrtr_diag_loop(stop: Arc<AtomicBool>, state: Arc<Mutex<DiagState>>) {
                                     session.diag_id_done = true;
                                     let resp = build_cntl_diag_id_resp(assigned, &proc_name);
                                     let _ = cntl_sock.send_to(&resp, from);
+                                    if session.masks_sent {
+                                        // Re-send masks with the newly assigned diag_id.
+                                        send_read_only_masks(
+                                            &cntl_sock,
+                                            from,
+                                            &cmd_sock,
+                                            session.cmd_peer,
+                                            session.diag_id,
+                                            session.agreed_features,
+                                        );
+                                    }
+                                    let seen = session.seen_summary();
                                     update_state(&state, |s| {
                                         s.connected = true;
+                                        s.handshake_done = session.masks_sent;
                                         s.status = format!(
-                                            "Handshake: DIAG_ID={assigned} ({proc_name}, cntl_rx={})",
-                                            session.cntl_rx
+                                            "Listening QRTR 4097 (diag_id={assigned}, {proc_name}, seen={seen})",
                                         );
                                     });
                                 }
                             }
-                            DIAG_CNTL_CMD_REGISTER
-                            | DIAG_CNTL_CMD_NUM_PRESETS
-                            | DIAG_CNTL_CMD_DEREGISTER => {}
+                            DIAG_CNTL_CMD_NUM_PRESETS => {
+                                if !session.feature_done && !session.masks_sent && !session.proactive_feature_sent {
+                                    saw_known_step = true;
+                                    let default_mask = negotiate_feature_mask(
+                                        u32::MAX,
+                                        session.cmd_peer.is_some(),
+                                    );
+                                    session.agreed_features = default_mask;
+                                    let _ = cntl_sock.send_to(&build_cntl_feature_mask_pkt(default_mask), from);
+                                    send_read_only_masks(
+                                        &cntl_sock,
+                                        from,
+                                        &cmd_sock,
+                                        session.cmd_peer,
+                                        session.diag_id,
+                                        default_mask,
+                                    );
+                                    session.proactive_feature_sent = true;
+                                    session.masks_sent = true;
+                                    let seen = session.seen_summary();
+                                    update_state(&state, |s| {
+                                        s.connected = true;
+                                        s.handshake_done = true;
+                                        s.status = format!("Listening QRTR 4097 (proactive, seen={seen})");
+                                    });
+                                }
+                            }
+                            DIAG_CNTL_CMD_REGISTER | DIAG_CNTL_CMD_DEREGISTER => {}
                             other => {
-                                if !session.masks_sent {
+                                if !session.feature_done && !session.masks_sent {
                                     let cmd_s = if session.cmd_peer.is_some() { "yes" } else { "no" };
+                                    let seen = session.seen_summary();
                                     update_state(&state, |s| {
                                         s.connected = true;
                                         s.status = format!(
-                                            "CNTL rx={} cmd={cmd_s} last_cmd={other}",
+                                            "CNTL rx={} cmd={cmd_s} last_cmd={other} seen={seen}",
                                             session.cntl_rx
                                         );
                                     });
@@ -1676,31 +1743,11 @@ fn run_qrtr_diag_loop(stop: Arc<AtomicBool>, state: Arc<Mutex<DiagState>>) {
                             }
                         }
                     }
-                    if n >= 8 && !saw_known_step && !session.masks_sent {
+                    if n >= 8 && !saw_known_step && !session.feature_done && !session.masks_sent {
                         let waiting = session.waiting_status();
                         update_state(&state, |s| {
                             s.connected = true;
                             s.status = waiting;
-                        });
-                    }
-
-                    if session.ready_for_masks() {
-                        send_read_only_masks(
-                            &cntl_sock,
-                            from,
-                            &cmd_sock,
-                            session.cmd_peer,
-                            session.diag_id,
-                            session.agreed_features,
-                        );
-                        session.masks_sent = true;
-                        update_state(&state, |s| {
-                            s.connected = true;
-                            s.handshake_done = true;
-                            s.status = format!(
-                                "Listening QRTR 4097 (diag_id={}, 0xB97F/0xB800/0xB0E2)",
-                                session.diag_id
-                            );
                         });
                     }
                 }
@@ -1743,7 +1790,7 @@ fn run_qrtr_diag_loop(stop: Arc<AtomicBool>, state: Arc<Mutex<DiagState>>) {
                                         hdlc_encode(&log_cmd)
                                     };
                                     let _ = cmd_sock.send_to(&framed, addr);
-                                } else {
+                                } else if !session.feature_done && !session.masks_sent {
                                     let waiting = session.waiting_status();
                                     update_state(&state, |s| {
                                         s.status = waiting;
@@ -1754,7 +1801,7 @@ fn run_qrtr_diag_loop(stop: Arc<AtomicBool>, state: Arc<Mutex<DiagState>>) {
                                 if session.matches_cmd_server_gone(cmd, &buf[..n]) =>
                             {
                                 session.cmd_peer = None;
-                                if !session.masks_sent {
+                                if !session.feature_done && !session.masks_sent {
                                     let waiting = session.waiting_status();
                                     update_state(&state, |s| {
                                         s.status = waiting;
@@ -1963,17 +2010,19 @@ mod tests {
         assert_eq!(req_id, 5);
         assert_eq!(name, "modem/root_pd");
 
-        // Strict gate: masks must NOT be sent until both FEATURE_MASK and DIAG_ID complete.
+        // Match linux-msm/diag: masks are ready immediately once FEATURE_MASK arrives (do not block on DIAG_ID).
         let mut sess = DiagQrtrSession::default();
         assert!(!sess.ready_for_masks());
         sess.agreed_features = agreed;
         sess.feature_done = true;
-        assert!(!sess.ready_for_masks());
+        assert!(sess.ready_for_masks());
         let assigned = sess.assign_diag_id(&name, ver, req_id);
         assert_eq!(assigned, 5);
         sess.diag_id = 5;
         sess.diag_id_done = true;
         assert!(sess.ready_for_masks());
+        sess.masks_sent = true;
+        assert!(!sess.ready_for_masks());
 
         let id_resp = build_cntl_diag_id_resp(assigned, &name);
         assert_eq!(u32::from_le_bytes(id_resp[0..4].try_into().unwrap()), DIAG_CNTL_CMD_DIAG_ID);
@@ -2152,6 +2201,43 @@ mod tests {
         assert_eq!(sess.cntl_peer, None);
         assert_eq!(sess.data_peer, None);
         assert!(!sess.feature_done && !sess.diag_id_done && !sess.masks_sent);
+        assert!(!sess.proactive_feature_sent);
+        assert!(sess.cntl_seen.is_empty());
         assert!(sess.waiting_status().contains("cntl_rx=2, cmd=yes, last_cmd=33"));
+    }
+
+    #[test]
+    fn parses_variable_len_feature_mask_and_tracks_cntl_seen() {
+        let make_fm = |bytes: &[u8]| {
+            let mut p = Vec::new();
+            p.extend_from_slice(&DIAG_CNTL_CMD_FEATURE_MASK.to_le_bytes());
+            p.extend_from_slice(&((4 + bytes.len()) as u32).to_le_bytes());
+            p.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            p.extend_from_slice(bytes);
+            p
+        };
+        assert_eq!(parse_cntl_feature_mask(&make_fm(&[0x53, 0x80])), Some(0x0000_8053));
+        assert_eq!(parse_cntl_feature_mask(&make_fm(&[0x53, 0x80, 0x08])), Some(0x0008_8053));
+        assert_eq!(parse_cntl_feature_mask(&make_fm(&[0x53, 0x80, 0x08, 0x00])), Some(0x0008_8053));
+        assert_eq!(
+            parse_cntl_feature_mask(&make_fm(&[0x53, 0x80, 0x08, 0x00, 0xaa, 0xbb, 0xcc, 0xdd])),
+            Some(0x0008_8053)
+        );
+        assert_eq!(parse_cntl_feature_mask(&make_fm(&[])), None);
+        // Truncated payload must be rejected.
+        let mut trunc = make_fm(&[0x01, 0x02, 0x03, 0x04]);
+        trunc.pop();
+        assert_eq!(parse_cntl_feature_mask(&trunc), None);
+
+        // cntl_seen caps at 6 entries and appears in waiting_status().
+        let mut sess = DiagQrtrSession::default();
+        for (cmd, len) in [(1, 10), (2, 11), (8, 14), (12, 9), (27, 12), (33, 24), (9, 20)] {
+            sess.record_cntl_seen(cmd, len);
+        }
+        assert_eq!(sess.cntl_seen.len(), 6);
+        assert_eq!(sess.seen_summary(), "2(11B),8(14B),12(9B),27(12B),33(24B),9(20B)");
+        sess.cntl_rx = 7;
+        sess.last_cntl_cmd = Some(9);
+        assert!(sess.waiting_status().contains("seen=2(11B),8(14B),12(9B),27(12B),33(24B),9(20B)"));
     }
 }
