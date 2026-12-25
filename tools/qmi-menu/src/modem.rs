@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::bands::{format_band_list, rat_mode, RatPreset};
+use crate::diag::DiagState;
 use crate::dms::{self, BandCapabilities, ModemDeviceInfo};
 use crate::nas::{
     self, ArfcnList, CellLocationInfo, LteCaInfo, Nr5gState, RfBandEntry, SelectionPreferences,
@@ -28,6 +29,7 @@ pub struct NetworkSnapshot {
     pub lte_ca_info: Option<LteCaInfo>,
     pub arfcn_list: Option<ArfcnList>,
     pub wds_info: Option<WdsSessionInfo>,
+    pub diag_state: Option<DiagState>,
     pub signal: Option<SignalInfo>,
     pub cell_location: Option<CellLocationInfo>,
     pub prefs: Option<SelectionPreferences>,
@@ -271,12 +273,12 @@ pub fn format_snapshot(snap: &NetworkSnapshot) -> String {
         if let Some(ref r) = w.channel_rates {
             let src = if r.extended { "0x10" } else { "0x01" };
             s.push_str(&format!(
-                "  Channel Max({src}): DL={}  UL={}\n",
+                "  Air Max({src})    : DL={}  UL={}  (air-interface HW peak)\n",
                 wds::format_bps(r.max_rx_bps),
                 wds::format_bps(r.max_tx_bps)
             ));
             s.push_str(&format!(
-                "  Channel Cur({src}): DL={}  UL={}\n",
+                "  Air Cur({src})    : DL={}  UL={}\n",
                 wds::format_bps(r.rx_bps),
                 wds::format_bps(r.tx_bps)
             ));
@@ -332,7 +334,28 @@ pub fn format_snapshot(snap: &NetworkSnapshot) -> String {
                 w.qos_bound
             ));
         }
-        s.push_str("  5QI / Sess-AMBR : N/A via standard QMI WDS/QOS (requires DIAG 0xB800/0xB0E2)\n");
+        if let Some(ref ds) = snap.diag_state {
+            if let Some(ref cap) = ds.last_capture {
+                s.push_str(&format!(
+                    "  Carrier AMBR    : {}  ({} ts={})\n",
+                    cap.format_ambr().unwrap_or_else(|| "N/A".to_owned()),
+                    cap.source,
+                    cap.timestamp_unix,
+                ));
+                s.push_str(&format!(
+                    "  Live 5QI / QCI  : {}\n",
+                    cap.format_qos_id().unwrap_or_else(|| "N/A".to_owned()),
+                ));
+                s.push_str(&format!("  DIAG Capture    : {}\n", cap.summary));
+            } else {
+                s.push_str("  Carrier AMBR    : Waiting for DIAG OTA (toggle airplane mode or reconnect data)\n");
+                s.push_str("  Live 5QI / QCI  : Waiting for DIAG OTA\n");
+            }
+            s.push_str(&format!("  DIAG Status     : {}\n", ds.status));
+        } else {
+            s.push_str("  Carrier AMBR    : N/A (toggle airplane mode/reconnect data with GUI/DIAG listener)\n");
+            s.push_str("  Live 5QI / QCI  : N/A (requires DIAG 0xB800/0xB0E2)\n");
+        }
         if let Some(ref note) = w.note {
             s.push_str(&format!("  Note            : {note}\n"));
         }
@@ -575,6 +598,7 @@ impl ModemSession {
             lte_ca_info,
             arfcn_list,
             wds_info,
+            diag_state: None,
             signal,
             cell_location,
             prefs,
@@ -787,7 +811,7 @@ mod tests {
                     max_tx_bps: 150_000_000,
                     max_rx_bps: 5_000_000_000,
                     extended: true,
-                    ext_tail: Some(0),
+                    ext_unit: Some(2),
                 }),
                 active_profile: Some(wds::WdsProfileInfo {
                     profile_type: 0,
@@ -812,6 +836,27 @@ mod tests {
                 bound_ip_families: vec![wds::IP_FAMILY_IPV4],
                 diagnostics: vec!["WDSv4 0x0023: OK tlvs=[0x02:4,0x01:16]".to_owned()],
                 ..WdsSessionInfo::default()
+            }),
+            diag_state: Some(DiagState {
+                connected: true,
+                permission_denied: false,
+                rpmsg_ctrl: Some("/dev/rpmsg_ctrl0".to_owned()),
+                status: "Captured 5GSM 0xC2".to_owned(),
+                packets_seen: 4,
+                last_capture: Some(crate::diag::DiagCapture {
+                    source: "5GSM 0xC2".to_owned(),
+                    log_id: crate::diag::LOG_NR_NAS_5GSM_PLAIN_IN,
+                    timestamp_unix: 1_766_000_005,
+                    is_5g: true,
+                    pdu_session_id: Some(1),
+                    apn_or_dnn: Some("3gnet".to_owned()),
+                    dl_ambr_bps: Some(500_000_000),
+                    ul_ambr_bps: Some(100_000_000),
+                    five_qi: Some(9),
+                    qfi: Some(1),
+                    qci: None,
+                    summary: "5GSM 0xC2 (id=0xb800 psi=1 dnn=3gnet ambr=500.0 Mbps/100.0 Mbps qos=5QI=9)".to_owned(),
+                }),
             }),
             signal: Some(SignalInfo {
                 nr_rsrp_dbm: Some(-90),
@@ -880,11 +925,12 @@ mod tests {
         assert!(text.contains("7.3.7-bixi"));
         assert!(text.contains("MPSS.DE.7.0"));
         assert!(text.contains("5.00 Gbps"));
-        assert!(text.contains("Channel Max(0x10):"));
+        assert!(text.contains("Air Max(0x10)"));
+        assert!(text.contains("Carrier AMBR    : DL 500.0 Mbps / UL 100.0 Mbps"));
+        assert!(text.contains("Live 5QI / QCI  : 5QI 9 (QFI 1)"));
         assert!(text.contains("QCI 9"));
         assert!(text.contains("WDSv4 0x0023: OK tlvs=[0x02:4,0x01:16]"));
         assert!(text.contains("QoS Svc (0x04)  : Supported  bound=true  sub=1"));
-        assert!(text.contains("5QI / Sess-AMBR : N/A via standard QMI WDS/QOS"));
         assert!(text.contains("SA + NSA"));
         assert!(text.contains("PS Preferred"));
     }

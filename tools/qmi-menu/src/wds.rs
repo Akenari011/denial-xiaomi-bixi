@@ -88,7 +88,8 @@ const LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
 const TIMEOUT: Duration = Duration::from_secs(4);
 
 /// WDS 0x0023 Channel Rates (bits per second).
-/// Supports legacy 32-bit TLV 0x01 (16B) and extended 64-bit TLV 0x10 (>=32B, 36B on SM8750).
+/// Supports legacy 32-bit TLV 0x01 (16B) and SM8750/SDX75 extended 64-bit TLV 0x10 (36B:
+/// `u32 unit @ 0` + `4 x u64 @ 4,12,20,28`, unit 0=bps 1=kbps 2=Mbps 3=Gbps).
 /// `u64::MAX` (or `u32::MAX` promoted from TLV 0x01) means unavailable per libqmi.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChannelRates {
@@ -97,7 +98,7 @@ pub struct ChannelRates {
     pub max_tx_bps: u64,
     pub max_rx_bps: u64,
     pub extended: bool,
-    pub ext_tail: Option<u32>,
+    pub ext_unit: Option<u32>,
 }
 
 impl ChannelRates {
@@ -416,53 +417,69 @@ fn format_extra_tlvs(msg: &Message, known: &[u8]) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join(" "))
 }
 
-/// Parse extended 64-bit WDS 0x0023 TLV 0x10 (36B on SM8750: 4 x u64 LE + optional u32 LE tail).
+fn channel_rate_unit(unit: u32) -> Option<(u64, &'static str)> {
+    match unit {
+        0 => Some((1, "bps")),
+        1 => Some((1_000, "kbps")),
+        2 => Some((1_000_000, "Mbps")),
+        3 => Some((1_000_000_000, "Gbps")),
+        _ => None,
+    }
+}
+
+fn scale_ext_rate(raw: u64, scale: u64) -> u64 {
+    if raw == RATE_UNAVAILABLE || raw == u64::from(RATE_UNAVAILABLE_32) {
+        RATE_UNAVAILABLE
+    } else {
+        raw.saturating_mul(scale)
+    }
+}
+
+/// Parse extended 64-bit WDS 0x0023 TLV 0x10 (36B verified on SM8750/SDX75):
+/// - `0..4`:   `u32 LE unit` (`0`=bps, `1`=kbps, `2`=Mbps, `3`=Gbps)
+/// - `4..12`:  `u64 LE current_tx`
+/// - `12..20`: `u64 LE current_rx`
+/// - `20..28`: `u64 LE max_tx`
+/// - `28..36`: `u64 LE max_rx`
 pub fn parse_channel_rates_ext(v: &[u8]) -> Option<ChannelRates> {
-    if v.len() < 32 {
+    if v.len() < 36 {
         return None;
     }
+    let unit = u32::from_le_bytes(v[0..4].try_into().unwrap());
+    let (scale, _) = channel_rate_unit(unit)?;
     let u64_at = |o: usize| u64::from_le_bytes(v[o..o + 8].try_into().unwrap());
-    let ext_tail = (v.len() >= 36).then(|| u32::from_le_bytes(v[32..36].try_into().unwrap()));
     Some(ChannelRates {
-        tx_bps: u64_at(0),
-        rx_bps: u64_at(8),
-        max_tx_bps: u64_at(16),
-        max_rx_bps: u64_at(24),
+        tx_bps: scale_ext_rate(u64_at(4), scale),
+        rx_bps: scale_ext_rate(u64_at(12), scale),
+        max_tx_bps: scale_ext_rate(u64_at(20), scale),
+        max_rx_bps: scale_ext_rate(u64_at(28), scale),
         extended: true,
-        ext_tail,
+        ext_unit: Some(unit),
     })
 }
 
-/// Diagnostic dump of raw WDS 0x0023 TLV 0x10 (36B) so field layout/units can be confirmed on hardware.
+/// Diagnostic dump of WDS 0x0023 TLV 0x10 (36B), retaining raw hex on unknown unit or short TLV.
 fn describe_channel_rates_ext_raw(v: &[u8]) -> String {
-    let hex = format_compact_hex(v);
-    let Some(ext) = parse_channel_rates_ext(v) else {
-        return format!("tlv0x10({}B)={hex}", v.len());
-    };
-    let tail = ext
-        .ext_tail
-        .map_or("-".to_owned(), |t| format!("{t:#x}({t})"));
-    let mut out = format!(
-        "tlv0x10({}B) u64@0=[tx={} rx={} max_tx={} max_rx={}] tail={tail} raw={hex}",
-        v.len(),
-        ext.tx_bps,
-        ext.rx_bps,
-        ext.max_tx_bps,
-        ext.max_rx_bps,
-    );
-    // If primary u64@0 looks unaligned (>1 Tbps) or all zero on a 36B TLV, also print u32+4xu64 candidate.
-    if v.len() >= 36 && (!ext.is_sane() || !ext.has_valid_any()) {
-        let hdr = u32::from_le_bytes(v[0..4].try_into().unwrap());
-        let u64_at = |o: usize| u64::from_le_bytes(v[o..o + 8].try_into().unwrap());
-        out.push_str(&format!(
-            " alt@4=[hdr={hdr:#x} a={} b={} c={} d={}]",
-            u64_at(4),
-            u64_at(12),
-            u64_at(20),
-            u64_at(28),
-        ));
+    if v.len() < 36 {
+        return format!("tlv0x10({}B)={}", v.len(), format_compact_hex(v));
     }
-    out
+    let unit = u32::from_le_bytes(v[0..4].try_into().unwrap());
+    let Some((_, unit_name)) = channel_rate_unit(unit) else {
+        return format!(
+            "tlv0x10({}B) unit={unit}(unknown) raw={}",
+            v.len(),
+            format_compact_hex(v)
+        );
+    };
+    let u64_at = |o: usize| u64::from_le_bytes(v[o..o + 8].try_into().unwrap());
+    format!(
+        "tlv0x10({}B) unit={unit}({unit_name}) tx={} rx={} max_tx={} max_rx={}",
+        v.len(),
+        u64_at(4),
+        u64_at(12),
+        u64_at(20),
+        u64_at(28),
+    )
 }
 
 pub fn parse_channel_rates(msg: &Message) -> Result<ChannelRates, Error> {
@@ -477,7 +494,7 @@ pub fn parse_channel_rates(msg: &Message) -> Result<ChannelRates, Error> {
             max_tx_bps: promote_u32_rate(u32_at(8)),
             max_rx_bps: promote_u32_rate(u32_at(12)),
             extended: false,
-            ext_tail: None,
+            ext_unit: None,
         })
     });
     let ext = msg.tlv(0x10).and_then(parse_channel_rates_ext);
@@ -686,7 +703,7 @@ fn merge_channel_rates(dst: &mut Option<ChannelRates>, src: ChannelRates) {
             }
             if upgraded && src.extended {
                 cur.extended = true;
-                cur.ext_tail = src.ext_tail;
+                cur.ext_unit = src.ext_unit;
             }
         }
     }
@@ -1222,7 +1239,7 @@ mod tests {
         assert_eq!(format_bps(5_000_000_000), "5.00 Gbps");
         assert_eq!(format_bps(1_500_000_000_000), "1.50 Tbps");
         assert!(!r.extended);
-        assert_eq!(r.ext_tail, None);
+        assert_eq!(r.ext_unit, None);
 
         let bad = Message::response(2, GET_CHANNEL_RATES)
             .with_ok_result()
@@ -1233,40 +1250,71 @@ mod tests {
     #[test]
     fn parses_extended_36b_channel_rates_and_prefers_over_zero_legacy() {
         let legacy_zero = vec![0u8; 16];
-        let mut ext = Vec::with_capacity(36);
-        ext.extend_from_slice(&120_000_000u64.to_le_bytes()); // TX 120 Mbps
-        ext.extend_from_slice(&850_000_000u64.to_le_bytes()); // RX 850 Mbps
-        ext.extend_from_slice(&300_000_000u64.to_le_bytes()); // Max TX 300 Mbps
-        ext.extend_from_slice(&5_000_000_000u64.to_le_bytes()); // Max RX 5.00 Gbps (> u32::MAX)
-        ext.extend_from_slice(&1u32.to_le_bytes()); // tail/flags
-        assert_eq!(ext.len(), 36);
+        // Real SM8750/SDX75 capture from bixi-qmi-menu-4:
+        // unit=2 (Mbps), current_tx=0, current_rx=0, max_tx=1558 Mbps, max_rx=7570 Mbps.
+        let ext: [u8; 36] = [
+            0x02, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x16, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x92, 0x1d, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
 
         let msg = Message::response(1, GET_CHANNEL_RATES)
             .with_ok_result()
             .with(0x01, legacy_zero.clone())
-            .with(0x10, ext.clone());
+            .with(0x10, ext);
         let r = parse_channel_rates(&msg).unwrap();
         assert!(r.extended);
-        assert_eq!(r.tx_bps, 120_000_000);
-        assert_eq!(r.rx_bps, 850_000_000);
-        assert_eq!(r.max_tx_bps, 300_000_000);
-        assert_eq!(r.max_rx_bps, 5_000_000_000);
-        assert_eq!(r.ext_tail, Some(1));
-        assert_eq!(format_bps(r.max_rx_bps), "5.00 Gbps");
+        assert_eq!(r.ext_unit, Some(2));
+        assert_eq!(r.tx_bps, 0);
+        assert_eq!(r.rx_bps, 0);
+        assert_eq!(r.max_tx_bps, 1_558_000_000);
+        assert_eq!(r.max_rx_bps, 7_570_000_000);
+        assert_eq!(format_bps(r.max_tx_bps), "1.56 Gbps");
+        assert_eq!(format_bps(r.max_rx_bps), "7.57 Gbps");
 
-        let diag = describe_channel_rates_ext_raw(&ext);
-        assert!(diag.contains("tlv0x10(36B)"));
-        assert!(diag.contains("max_rx=5000000000"));
-        assert!(diag.contains("tail=0x1(1)"));
-        assert!(!diag.contains("alt@4="));
+        assert_eq!(
+            describe_channel_rates_ext_raw(&ext),
+            "tlv0x10(36B) unit=2(Mbps) tx=0 rx=0 max_tx=1558 max_rx=7570"
+        );
 
-        // When TLV 0x10 is unaligned/insane (>1 Tbps), fall back to valid TLV 0x01 and emit alt@4.
-        let mut bogus_ext = Vec::with_capacity(36);
-        bogus_ext.extend_from_slice(&1u32.to_le_bytes());
-        bogus_ext.extend_from_slice(&100_000_000u64.to_le_bytes());
-        bogus_ext.extend_from_slice(&200_000_000u64.to_le_bytes());
-        bogus_ext.extend_from_slice(&300_000_000u64.to_le_bytes());
-        bogus_ext.extend_from_slice(&400_000_000u64.to_le_bytes());
+        // Sentinels (u64::MAX / u32::MAX) stay RATE_UNAVAILABLE without overflow, and all unit scales work.
+        let mut sent_ext = Vec::with_capacity(36);
+        sent_ext.extend_from_slice(&1u32.to_le_bytes()); // kbps
+        sent_ext.extend_from_slice(&u64::MAX.to_le_bytes());
+        sent_ext.extend_from_slice(&u64::from(u32::MAX).to_le_bytes());
+        sent_ext.extend_from_slice(&500u64.to_le_bytes());
+        sent_ext.extend_from_slice(&10_000u64.to_le_bytes());
+        let sr = parse_channel_rates_ext(&sent_ext).unwrap();
+        assert_eq!(sr.tx_bps, RATE_UNAVAILABLE);
+        assert_eq!(sr.rx_bps, RATE_UNAVAILABLE);
+        assert_eq!(sr.max_tx_bps, 500_000);
+        assert_eq!(sr.max_rx_bps, 10_000_000);
+
+        let mut bps_ext = Vec::with_capacity(36);
+        bps_ext.extend_from_slice(&0u32.to_le_bytes()); // bps
+        bps_ext.extend_from_slice(&123u64.to_le_bytes());
+        bps_ext.extend_from_slice(&456u64.to_le_bytes());
+        bps_ext.extend_from_slice(&789u64.to_le_bytes());
+        bps_ext.extend_from_slice(&1_000u64.to_le_bytes());
+        assert_eq!(parse_channel_rates_ext(&bps_ext).unwrap().max_rx_bps, 1_000);
+
+        let mut gbps_ext = Vec::with_capacity(36);
+        gbps_ext.extend_from_slice(&3u32.to_le_bytes()); // Gbps
+        gbps_ext.extend_from_slice(&1u64.to_le_bytes());
+        gbps_ext.extend_from_slice(&2u64.to_le_bytes());
+        gbps_ext.extend_from_slice(&3u64.to_le_bytes());
+        gbps_ext.extend_from_slice(&10u64.to_le_bytes());
+        assert_eq!(parse_channel_rates_ext(&gbps_ext).unwrap().max_rx_bps, 10_000_000_000);
+
+        // When TLV 0x10 has unknown unit (>3), fall back to TLV 0x01 and keep raw hex in diagnostics.
+        let mut bad_unit_ext = Vec::with_capacity(36);
+        bad_unit_ext.extend_from_slice(&9u32.to_le_bytes());
+        bad_unit_ext.extend_from_slice(&100u64.to_le_bytes());
+        bad_unit_ext.extend_from_slice(&200u64.to_le_bytes());
+        bad_unit_ext.extend_from_slice(&300u64.to_le_bytes());
+        bad_unit_ext.extend_from_slice(&400u64.to_le_bytes());
         let mut good_legacy = Vec::new();
         good_legacy.extend_from_slice(&10_000_000u32.to_le_bytes());
         good_legacy.extend_from_slice(&20_000_000u32.to_le_bytes());
@@ -1275,11 +1323,13 @@ mod tests {
         let fallback_msg = Message::response(2, GET_CHANNEL_RATES)
             .with_ok_result()
             .with(0x01, good_legacy)
-            .with(0x10, bogus_ext.clone());
+            .with(0x10, bad_unit_ext.clone());
         let fb = parse_channel_rates(&fallback_msg).unwrap();
         assert!(!fb.extended);
         assert_eq!(fb.max_rx_bps, 100_000_000);
-        assert!(describe_channel_rates_ext_raw(&bogus_ext).contains("alt@4=[hdr=0x1"));
+        let bad_diag = describe_channel_rates_ext_raw(&bad_unit_ext);
+        assert!(bad_diag.contains("unit=9(unknown)"));
+        assert!(bad_diag.contains("raw=09000000"));
 
         // When TLV 0x10 is all zero, fall back cleanly to legacy TLV 0x01.
         let zero_ext_msg = Message::response(3, GET_CHANNEL_RATES)
@@ -1332,7 +1382,7 @@ mod tests {
             max_tx_bps: RATE_UNAVAILABLE,
             max_rx_bps: 0,
             extended: false,
-            ext_tail: None,
+            ext_unit: None,
         });
         merge_channel_rates(
             &mut dst,
@@ -1342,7 +1392,7 @@ mod tests {
                 max_tx_bps: 150_000_000,
                 max_rx_bps: 5_000_000_000,
                 extended: true,
-                ext_tail: Some(0),
+                ext_unit: Some(2),
             },
         );
         let merged = dst.unwrap();
@@ -1351,7 +1401,7 @@ mod tests {
         assert_eq!(merged.max_tx_bps, 150_000_000);
         assert_eq!(merged.max_rx_bps, 5_000_000_000);
         assert!(merged.extended);
-        assert_eq!(merged.ext_tail, Some(0));
+        assert_eq!(merged.ext_unit, Some(2));
     }
 
     #[test]

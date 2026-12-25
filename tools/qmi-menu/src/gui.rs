@@ -17,6 +17,7 @@ use eframe::egui::{self, Color32, CornerRadius, RichText, Stroke, Vec2};
 use bixi_qmi_menu::bands::{
     bands_to_mask_words, dl_bandwidth_name, COMMON_LTE_BANDS, COMMON_NR_BANDS, NrMode, RatPreset,
 };
+use bixi_qmi_menu::diag::DiagMonitor;
 use bixi_qmi_menu::dms::BandCapabilities;
 use bixi_qmi_menu::modem::{self, diag_default_path, format_snapshot, ModemSession, NetworkSnapshot};
 use bixi_qmi_menu::nas::{self, Nr5gState, SelectionPreferences, SelectionUpdate};
@@ -688,6 +689,7 @@ fn spawn_worker(cmd_rx: Receiver<WorkerCmd>, ev_tx: Sender<WorkerEvent>) {
 struct QmiApp {
     cmd_tx: Sender<WorkerCmd>,
     ev_rx: Receiver<WorkerEvent>,
+    diag_monitor: DiagMonitor,
     has_cjk_font: bool,
     lang: Lang,
     tab: Tab,
@@ -747,6 +749,7 @@ impl QmiApp {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (ev_tx, ev_rx) = mpsc::channel();
         spawn_worker(cmd_rx, ev_tx);
+        let diag_monitor = DiagMonitor::start();
 
         let status_msg = if has_cjk_font {
             "正在通过 QRTR 连接基带...".to_owned()
@@ -763,6 +766,7 @@ impl QmiApp {
         let mut app = Self {
             cmd_tx,
             ev_rx,
+            diag_monitor,
             has_cjk_font,
             lang,
             tab: Tab::Live,
@@ -1051,7 +1055,9 @@ impl QmiApp {
             return;
         };
         let path = diag_default_path();
-        let content = format_snapshot(snap);
+        let mut merged = snap.clone();
+        merged.diag_state = Some(self.diag_monitor.snapshot());
+        let content = format_snapshot(&merged);
         match fs::write(&path, content) {
             Ok(()) => self.set_ok(match lang {
                 Lang::Zh => format!("已保存诊断到 {}", path.display()),
@@ -1686,14 +1692,14 @@ impl QmiApp {
                 }
                 if let Some(ref r) = w.channel_rates {
                     let max_lbl = if r.extended {
-                        tr(lang, "签约/最大速率 (0x23/0x10)", "Max Rate (0x23/0x10)")
+                        tr(lang, "空口硬件最大速率 (0x23/0x10)", "Air HW Max (0x23/0x10)")
                     } else {
-                        tr(lang, "签约/最大速率 (0x23/0x01)", "Max Rate (0x23/0x01)")
+                        tr(lang, "空口硬件最大速率 (0x23/0x01)", "Air HW Max (0x23/0x01)")
                     };
                     let cur_lbl = if r.extended {
-                        tr(lang, "当前速率 (0x23/0x10)", "Cur Rate (0x23/0x10)")
+                        tr(lang, "空口当前速率 (0x23/0x10)", "Air Cur Rate (0x23/0x10)")
                     } else {
-                        tr(lang, "当前速率 (0x23/0x01)", "Cur Rate (0x23/0x01)")
+                        tr(lang, "空口当前速率 (0x23/0x01)", "Air Cur Rate (0x23/0x01)")
                     };
                     kv_row(
                         ui,
@@ -1790,10 +1796,53 @@ impl QmiApp {
                         &format!("{sup} (bound={}, sub={sub})", w.qos_bound),
                     );
                 }
-                kv_row(
-                    ui,
-                    "5QI / Sess-AMBR",
-                    tr(lang, "N/A (标准 QMI 无此字段，需 DIAG)", "N/A (DIAG 0xB800/0xB0E2 only)"),
+                let ds = self.diag_monitor.snapshot();
+                if let Some(ref cap) = ds.last_capture {
+                    let ambr_txt = cap.format_ambr().unwrap_or_else(|| "N/A".to_owned());
+                    kv_row(
+                        ui,
+                        tr(lang, "运营商签约速率 (AMBR)", "Carrier AMBR"),
+                        &format!("{ambr_txt} ({})", cap.source),
+                    );
+                    let qos_txt = cap.format_qos_id().unwrap_or_else(|| "N/A".to_owned());
+                    kv_row(
+                        ui,
+                        tr(lang, "实时 QCI / 5QI", "Live 5QI / QCI"),
+                        &format!("{qos_txt} (ts={})", cap.timestamp_unix),
+                    );
+                    ui.label(RichText::new(&cap.summary).size(10.5).color(TEXT_DIM).monospace());
+                } else {
+                    let wait_txt = if ds.permission_denied {
+                        tr(lang, "需要 root 权限访问 RPMSG DIAG", "Root required for RPMSG DIAG")
+                    } else if ds.connected {
+                        tr(lang, "监听中，等待信令捕获...", "Listening, waiting for OTA...")
+                    } else {
+                        tr(lang, "DIAG 不可用", "DIAG unavailable")
+                    };
+                    kv_row(
+                        ui,
+                        tr(lang, "运营商签约速率 (AMBR)", "Carrier AMBR"),
+                        wait_txt,
+                    );
+                    kv_row(
+                        ui,
+                        tr(lang, "实时 QCI / 5QI", "Live 5QI / QCI"),
+                        wait_txt,
+                    );
+                }
+                ui.label(
+                    RichText::new(tr(
+                        lang,
+                        "提示: 触发一次飞行模式/重连数据即可从 DIAG 捕获最新签约速率与 5QI/QCI",
+                        "Tip: Toggle airplane mode or reconnect data to capture latest AMBR & 5QI/QCI via DIAG",
+                    ))
+                    .size(11.0)
+                    .color(TEXT_DIM),
+                );
+                ui.label(
+                    RichText::new(format!("DIAG: {}", ds.status))
+                        .size(10.5)
+                        .color(if ds.permission_denied { WARN_COLOR } else { TEXT_DIM }),
                 );
                 if let Some(ref note) = w.note {
                     let note_disp = if lang == Lang::Zh && note.starts_with("Not reported") {
@@ -2719,6 +2768,8 @@ impl eframe::App for QmiApp {
             } else {
                 ctx.request_repaint_after(Duration::from_millis(250));
             }
+        } else if self.tab == Tab::Live && self.diag_monitor.snapshot().connected {
+            ctx.request_repaint_after(Duration::from_secs(1));
         }
 
         egui::TopBottomPanel::top("header")

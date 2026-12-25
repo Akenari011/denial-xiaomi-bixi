@@ -3,6 +3,7 @@
 pub mod bands;
 pub mod cli;
 pub mod ctl;
+pub mod diag;
 pub mod dms;
 pub mod modem;
 pub mod nas;
