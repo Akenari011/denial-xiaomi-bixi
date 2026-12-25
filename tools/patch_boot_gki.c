@@ -1,6 +1,6 @@
 /* Zero-dependency GKI v3/v4 boot image patcher with unsigned AVB SHA-256 footer.
  * Mirrors linux-perpetua/devices/boot/android-gki on-device without python3/avbtool.
- * Usage: patch-boot-gki TEMPLATE_BOOT KERNEL_IMAGE OUTPUT_BOOT [--tail TAIL_EROFS]
+ * Usage: patch-boot-gki TEMPLATE_BOOT KERNEL_IMAGE OUTPUT_BOOT [--tail TAIL_EROFS | --keep-tail]
  */
 #include <errno.h>
 #include <stdint.h>
@@ -127,19 +127,23 @@ static uint8_t *read_file(const char *path, size_t *out_len) {
 
 int main(int argc, char **argv) {
     const char *tpl_path = NULL, *krn_path = NULL, *out_path = NULL, *tail_path = NULL;
+    int keep_tail = 0;
     if (argc == 4) {
         tpl_path = argv[1]; krn_path = argv[2]; out_path = argv[3];
+    } else if (argc == 5 && strcmp(argv[4], "--keep-tail") == 0) {
+        tpl_path = argv[1]; krn_path = argv[2]; out_path = argv[3]; keep_tail = 1;
     } else if (argc == 6 && strcmp(argv[4], "--tail") == 0) {
         tpl_path = argv[1]; krn_path = argv[2]; out_path = argv[3]; tail_path = argv[5];
     } else {
-        fprintf(stderr, "usage: %s TEMPLATE_BOOT KERNEL_IMAGE OUTPUT_BOOT [--tail TAIL_EROFS]\n", argv[0]);
+        fprintf(stderr, "usage: %s TEMPLATE_BOOT KERNEL_IMAGE OUTPUT_BOOT [--tail TAIL_EROFS | --keep-tail]\n", argv[0]);
         return 2;
     }
 
     size_t tpl_len = 0, krn_len = 0, tail_len = 0;
     uint8_t *tpl = read_file(tpl_path, &tpl_len);
     uint8_t *krn = read_file(krn_path, &krn_len);
-    uint8_t *tail = tail_path ? read_file(tail_path, &tail_len) : NULL;
+    uint8_t *tail_buf = tail_path ? read_file(tail_path, &tail_len) : NULL;
+    const uint8_t *tail = tail_buf;
 
     if (tpl_len < PAGE_SIZE + AVB_FOOTER_SIZE || memcmp(tpl, "ANDROID!", 8) != 0) {
         fprintf(stderr, "template is not an Android boot image\n"); return 1;
@@ -159,10 +163,32 @@ int main(int argc, char **argv) {
     if (memcmp(ftr, "AVBf", 4) != 0) {
         fprintf(stderr, "template missing AVBf footer\n"); return 1;
     }
+    uint64_t tpl_orig_sz = rd_be64(ftr + 12);
     uint64_t vb_off = rd_be64(ftr + 20);
     uint64_t vb_sz = rd_be64(ftr + 28);
     if (vb_off + AVB_VBMETA_HDR_SIZE > tpl_len || vb_off + vb_sz > tpl_len - AVB_FOOTER_SIZE) {
         fprintf(stderr, "invalid template vbmeta offset/size\n"); return 1;
+    }
+    if (keep_tail) {
+        uint64_t tpl_krn_len = rd_le32(tpl + HDR_KERNEL_SIZE);
+        uint64_t tpl_tail_off = PAGE_SIZE + align_up(tpl_krn_len, PAGE_SIZE);
+        if (tpl_orig_sz > vb_off || tpl_orig_sz <= tpl_tail_off) {
+            fprintf(stderr, "--keep-tail: template has no tail (orig=%llu, kernel_end=%llu, vb_off=%llu)\n",
+                    (unsigned long long)tpl_orig_sz, (unsigned long long)tpl_tail_off, (unsigned long long)vb_off);
+            return 1;
+        }
+        uint64_t kept = tpl_orig_sz - tpl_tail_off;
+        if (kept < PAGE_SIZE || (kept % PAGE_SIZE) != 0) {
+            fprintf(stderr, "--keep-tail: template tail size %llu is not page-aligned\n", (unsigned long long)kept);
+            return 1;
+        }
+        if (rd_le32(tpl + tpl_tail_off + 1024) != 0xe0f5e1e2u) {
+            fprintf(stderr, "--keep-tail: template tail at 0x%llx lacks EROFS magic (got 0x%08x)\n",
+                    (unsigned long long)tpl_tail_off, rd_le32(tpl + tpl_tail_off + 1024));
+            return 1;
+        }
+        tail = tpl + tpl_tail_off;
+        tail_len = (size_t)kept;
     }
     const uint8_t *vbh = tpl + vb_off;
     if (memcmp(vbh, "AVB0", 4) != 0) {
@@ -287,6 +313,6 @@ int main(int argc, char **argv) {
     for (int i = 0; i < 32; i++) printf("%02x", full_sha[i]);
     printf(")\n");
 
-    free(new_descs); free(out); free(tpl); free(krn); free(tail);
+    free(new_descs); free(out); free(tpl); free(krn); free(tail_buf);
     return 0;
 }
