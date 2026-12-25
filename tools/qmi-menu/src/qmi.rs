@@ -14,6 +14,7 @@ pub mod service {
     pub const WDS: u32 = 0x01;
     pub const DMS: u32 = 0x02;
     pub const NAS: u32 = 0x03;
+    pub const QOS: u32 = 0x04;
     pub const WMS: u32 = 0x05;
     pub const VOICE: u32 = 0x09;
     pub const UIM: u32 = 0x0b;
@@ -29,6 +30,7 @@ pub mod service {
             WDS => "WDS",
             DMS => "DMS",
             NAS => "NAS",
+            QOS => "QOS",
             WMS => "WMS",
             VOICE => "VOICE",
             UIM => "UIM",
@@ -52,15 +54,45 @@ pub const ERR_INTERNAL: u16 = 0x0003;
 pub const ERR_ABORTED: u16 = 0x0004;
 pub const ERR_CLIENT_IDS_EXHAUSTED: u16 = 0x0005;
 pub const ERR_INVALID_CLIENT_ID: u16 = 0x0007;
-pub const ERR_NO_NETWORK_FOUND: u16 = 0x000e;
+pub const ERR_INVALID_PROFILE: u16 = 0x000a;
+pub const ERR_NO_NETWORK_FOUND: u16 = 0x000d;
+pub const ERR_CALL_FAILED: u16 = 0x000e;
 pub const ERR_OUT_OF_CALL: u16 = 0x000f;
-pub const ERR_NO_EFFECT: u16 = 0x001a;
+pub const ERR_NOT_PROVISIONED: u16 = 0x0010;
 pub const ERR_MISSING_ARG: u16 = 0x0011;
-pub const ERR_INVALID_ARG: u16 = 0x0030;
-pub const ERR_DEVICE_NOT_READY: u16 = 0x0034;
-pub const ERR_NOT_SUPPORTED: u16 = 0x005e;
-pub const ERR_INFO_UNAVAILABLE: u16 = 0x004a;
+pub const ERR_DEVICE_IN_USE: u16 = 0x0017;
+pub const ERR_NETWORK_UNSUPPORTED: u16 = 0x0018;
+pub const ERR_DEVICE_UNSUPPORTED: u16 = 0x0019;
+pub const ERR_NO_EFFECT: u16 = 0x001a;
+pub const ERR_INVALID_PROFILE_TYPE: u16 = 0x001e;
 pub const ERR_UIM_UNINITIALIZED: u16 = 0x0025;
+pub const ERR_INTERFACE_NOT_FOUND: u16 = 0x002b;
+pub const ERR_INVALID_DATA_FORMAT: u16 = 0x002d;
+pub const ERR_INVALID_ARG: u16 = 0x0030;
+pub const ERR_INVALID_INDEX: u16 = 0x0031;
+pub const ERR_NO_ENTRY: u16 = 0x0032;
+pub const ERR_DEVICE_NOT_READY: u16 = 0x0034;
+pub const ERR_NETWORK_NOT_READY: u16 = 0x0035;
+pub const ERR_INVALID_TRANSITION: u16 = 0x003c;
+pub const ERR_SESSION_INACTIVE: u16 = 0x0041;
+pub const ERR_SESSION_INVALID: u16 = 0x0042;
+pub const ERR_SESSION_OWNERSHIP: u16 = 0x0043;
+pub const ERR_INVALID_OPERATION: u16 = 0x0046;
+pub const ERR_INVALID_QMI_COMMAND: u16 = 0x0047;
+pub const ERR_INFO_UNAVAILABLE: u16 = 0x004a;
+pub const ERR_OPERATION_PARTIAL_FAILURE: u16 = 0x004e;
+pub const ERR_POLICY_MISMATCH: u16 = 0x004f;
+pub const ERR_EXTENDED_INTERNAL: u16 = 0x0051;
+pub const ERR_ACCESS_DENIED: u16 = 0x0052;
+pub const ERR_HARDWARE_RESTRICTED: u16 = 0x0053;
+pub const ERR_INCOMPATIBLE_STATE: u16 = 0x005a;
+pub const ERR_NO_RADIO: u16 = 0x005d;
+pub const ERR_NOT_SUPPORTED: u16 = 0x005e;
+pub const ERR_NO_SUBSCRIPTION: u16 = 0x005f;
+pub const ERR_NO_SIM: u16 = 0x0066;
+pub const ERR_NO_PERMISSION: u16 = 0x0073;
+pub const ERR_TOO_SOON: u16 = 0x0074;
+pub const ERR_OPERATION_IN_PROGRESS: u16 = 0x0076;
 
 pub fn error_name(code: u16) -> &'static str {
     match code {
@@ -71,15 +103,45 @@ pub fn error_name(code: u16) -> &'static str {
         ERR_ABORTED => "Aborted",
         ERR_CLIENT_IDS_EXHAUSTED => "ClientIdsExhausted",
         ERR_INVALID_CLIENT_ID => "InvalidClientId",
+        ERR_INVALID_PROFILE => "InvalidProfile",
         ERR_NO_NETWORK_FOUND => "NoNetworkFound",
+        ERR_CALL_FAILED => "CallFailed",
         ERR_OUT_OF_CALL => "OutOfCall",
+        ERR_NOT_PROVISIONED => "NotProvisioned",
         ERR_MISSING_ARG => "MissingArgument",
+        ERR_DEVICE_IN_USE => "DeviceInUse",
+        ERR_NETWORK_UNSUPPORTED => "NetworkUnsupported",
+        ERR_DEVICE_UNSUPPORTED => "DeviceUnsupported",
         ERR_NO_EFFECT => "NoEffect",
+        ERR_INVALID_PROFILE_TYPE => "InvalidProfileType",
         ERR_UIM_UNINITIALIZED => "UimUninitialized",
+        ERR_INTERFACE_NOT_FOUND => "InterfaceNotFound",
+        ERR_INVALID_DATA_FORMAT => "InvalidDataFormat",
         ERR_INVALID_ARG => "InvalidArgument",
+        ERR_INVALID_INDEX => "InvalidIndex",
+        ERR_NO_ENTRY => "NoEntry",
         ERR_DEVICE_NOT_READY => "DeviceNotReady",
+        ERR_NETWORK_NOT_READY => "NetworkNotReady",
+        ERR_INVALID_TRANSITION => "InvalidTransition",
+        ERR_SESSION_INACTIVE => "SessionInactive",
+        ERR_SESSION_INVALID => "SessionInvalid",
+        ERR_SESSION_OWNERSHIP => "SessionOwnership",
+        ERR_INVALID_OPERATION => "InvalidOperation",
+        ERR_INVALID_QMI_COMMAND => "InvalidQmiCommand",
         ERR_INFO_UNAVAILABLE => "InformationUnavailable",
+        ERR_OPERATION_PARTIAL_FAILURE => "OperationPartialFailure",
+        ERR_POLICY_MISMATCH => "PolicyMismatch",
+        ERR_EXTENDED_INTERNAL => "ExtendedInternal",
+        ERR_ACCESS_DENIED => "AccessDenied",
+        ERR_HARDWARE_RESTRICTED => "HardwareRestricted",
+        ERR_INCOMPATIBLE_STATE => "IncompatibleState",
+        ERR_NO_RADIO => "NoRadio",
         ERR_NOT_SUPPORTED => "NotSupported",
+        ERR_NO_SUBSCRIPTION => "NoSubscription",
+        ERR_NO_SIM => "NoSim",
+        ERR_NO_PERMISSION => "NoPermission",
+        ERR_TOO_SOON => "TooSoon",
+        ERR_OPERATION_IN_PROGRESS => "OperationInProgress",
         _ => "UnknownError",
     }
 }
@@ -293,6 +355,23 @@ impl Error {
             self,
             Error::Qmi(ERR_INFO_UNAVAILABLE | ERR_DEVICE_NOT_READY | ERR_UIM_UNINITIALIZED)
         )
+    }
+
+    pub fn is_no_effect(&self) -> bool {
+        match self {
+            Error::Qmi(ERR_NO_EFFECT) => true,
+            Error::WithContext { source, .. } => source.is_no_effect(),
+            _ => false,
+        }
+    }
+
+    /// True only when the QRTR transport/service itself failed (and cached clients should reconnect).
+    pub fn is_transport_error(&self) -> bool {
+        match self {
+            Error::Io(_) | Error::Timeout | Error::ServiceNotFound(_) => true,
+            Error::WithContext { source, .. } => source.is_transport_error(),
+            _ => false,
+        }
     }
 }
 
@@ -625,5 +704,22 @@ mod tests {
         let wrapped = Error::Qmi(ERR_INVALID_ARG).with_context("step=nr-sa");
         assert!(wrapped.to_string().contains("InvalidArgument"));
         assert!(wrapped.to_string().contains("step=nr-sa"));
+    }
+
+    #[test]
+    fn error_codes_and_classifiers_match_libqmi() {
+        assert_eq!(service::name(service::QOS), "QOS");
+        assert_eq!(ERR_NO_NETWORK_FOUND, 0x000d);
+        assert_eq!(error_name(0x000d), "NoNetworkFound");
+        assert_eq!(ERR_CALL_FAILED, 0x000e);
+        assert_eq!(error_name(0x000e), "CallFailed");
+        assert_eq!(error_name(ERR_ACCESS_DENIED), "AccessDenied");
+        assert_eq!(error_name(ERR_NO_PERMISSION), "NoPermission");
+        assert_eq!(error_name(ERR_INCOMPATIBLE_STATE), "IncompatibleState");
+        assert!(Error::Qmi(ERR_NO_EFFECT).with_context("step=mode").is_no_effect());
+        assert!(!Error::Qmi(ERR_INVALID_ARG).is_no_effect());
+        assert!(!Error::Qmi(ERR_INFO_UNAVAILABLE).is_transport_error());
+        assert!(Error::Timeout.is_transport_error());
+        assert!(Error::ServiceNotFound(service::NAS).is_transport_error());
     }
 }

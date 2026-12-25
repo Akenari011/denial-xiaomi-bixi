@@ -1,14 +1,59 @@
-//! QMI DMS (0x02): Get Band Capabilities (0x0045) and Get Operating Mode (0x002D).
+//! QMI DMS (0x02): Band Capabilities (0x0045), Operating Mode (0x002D),
+//! and read-only Device/Firmware info (0x0021, 0x0022, 0x0023, 0x002C, 0x0051).
 
 use std::time::Duration;
 
 use crate::bands::{bands_to_mask_words, mask64_to_bands};
 use crate::qmi::{Client, Error, Message};
 
+pub const GET_MANUFACTURER: u16 = 0x0021;
+pub const GET_MODEL: u16 = 0x0022;
+pub const GET_REVISION: u16 = 0x0023;
+pub const GET_HW_REVISION: u16 = 0x002c;
 pub const GET_OPERATING_MODE: u16 = 0x002d;
 pub const GET_BAND_CAPABILITIES: u16 = 0x0045;
+/// Verified upstream libqmi ID for DMS Get Software Version (0x0054 is Bind Subscription).
+pub const GET_SW_VERSION: u16 = 0x0051;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Read-only modem hardware and firmware version strings from DMS.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ModemDeviceInfo {
+    /// DMS 0x0021 TLV 0x01.
+    pub manufacturer: Option<String>,
+    /// DMS 0x0022 TLV 0x01.
+    pub model: Option<String>,
+    /// DMS 0x0023 TLV 0x01 (baseband/AMSS revision).
+    pub revision: Option<String>,
+    /// DMS 0x002C TLV 0x01.
+    pub hw_revision: Option<String>,
+    /// DMS 0x0051 TLV 0x01.
+    pub sw_version: Option<String>,
+}
+
+impl ModemDeviceInfo {
+    pub fn is_empty(&self) -> bool {
+        self.manufacturer.is_none()
+            && self.model.is_none()
+            && self.revision.is_none()
+            && self.hw_revision.is_none()
+            && self.sw_version.is_none()
+    }
+}
+
+/// Extract a printable ASCII/UTF-8 string from mandatory DMS string TLV 0x01.
+pub fn parse_string_tlv01(msg: &Message) -> Option<String> {
+    let raw = msg.tlv(0x01)?;
+    let s = std::str::from_utf8(raw).ok()?;
+    let cleaned: String = s
+        .trim_matches(|c: char| c == '\0' || c.is_whitespace())
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    let trimmed = cleaned.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
 
 /// Hardware-supported bands reported by DMS Get Band Capabilities (0x0045).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -117,6 +162,30 @@ pub fn get_operating_mode(dms: &Client) -> Result<Option<u8>, Error> {
     Ok(parse_operating_mode(&reply))
 }
 
+fn query_string(dms: &Client, msg_id: u16, label: &str, warnings: &mut Vec<String>) -> Option<String> {
+    match dms.call(Message::request(msg_id), TIMEOUT) {
+        Ok(reply) => parse_string_tlv01(&reply),
+        Err(Error::Qmi(crate::qmi::ERR_NOT_SUPPORTED | crate::qmi::ERR_INFO_UNAVAILABLE)) => None,
+        Err(e) => {
+            warnings.push(format!("DMS {label} ({msg_id:#06x}): {e}"));
+            None
+        }
+    }
+}
+
+/// Best-effort read-only query of manufacturer, model, baseband revision, HW revision, and SW version.
+pub fn get_device_info(dms: &Client) -> (ModemDeviceInfo, Vec<String>) {
+    let mut warnings = Vec::new();
+    let info = ModemDeviceInfo {
+        manufacturer: query_string(dms, GET_MANUFACTURER, "manufacturer", &mut warnings),
+        model: query_string(dms, GET_MODEL, "model", &mut warnings),
+        revision: query_string(dms, GET_REVISION, "revision", &mut warnings),
+        hw_revision: query_string(dms, GET_HW_REVISION, "hw_rev", &mut warnings),
+        sw_version: query_string(dms, GET_SW_VERSION, "sw_version", &mut warnings),
+    };
+    (info, warnings)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -128,6 +197,28 @@ mod tests {
             out.extend_from_slice(&b.to_le_bytes());
         }
         out
+    }
+
+    #[test]
+    fn parses_device_version_strings() {
+        let mfr = Message::response(1, GET_MANUFACTURER)
+            .with_ok_result()
+            .with(0x01, b"QUALCOMM INCORPORATED\0");
+        assert_eq!(parse_string_tlv01(&mfr).as_deref(), Some("QUALCOMM INCORPORATED"));
+
+        let sw = Message::response(2, GET_SW_VERSION)
+            .with_ok_result()
+            .with(0x01, b"  MPSS.DE.7.0-01234\r\n");
+        assert_eq!(parse_string_tlv01(&sw).as_deref(), Some("MPSS.DE.7.0-01234"));
+
+        let empty = Message::response(3, GET_MODEL).with_ok_result().with(0x01, b"\0\0 ");
+        assert_eq!(parse_string_tlv01(&empty), None);
+
+        let missing = Message::response(4, GET_REVISION).with_ok_result();
+        assert_eq!(parse_string_tlv01(&missing), None);
+
+        assert_eq!(GET_SW_VERSION, 0x0051);
+        assert_ne!(GET_SW_VERSION, 0x0054);
     }
 
     #[test]

@@ -4,12 +4,13 @@ use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::bands::{format_band_list, rat_mode, RatPreset};
-use crate::dms::{self, BandCapabilities};
+use crate::dms::{self, BandCapabilities, ModemDeviceInfo};
 use crate::nas::{
     self, ArfcnList, CellLocationInfo, LteCaInfo, Nr5gState, RfBandEntry, SelectionPreferences,
     SelectionUpdate, ServingSystem, SignalInfo, SystemInfo, Technology,
 };
 use crate::qmi::{service, Client, Error, Message};
+use crate::sysinfo::{self, HostSystemInfo};
 use crate::wds::{self, WdsSessionInfo};
 
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
@@ -18,6 +19,8 @@ const LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
 #[derive(Clone, Debug)]
 pub struct NetworkSnapshot {
     pub timestamp_unix: u64,
+    pub host_info: HostSystemInfo,
+    pub device_info: Option<ModemDeviceInfo>,
     pub operating_mode: Option<u8>,
     pub serving: ServingSystem,
     pub system_info: Option<SystemInfo>,
@@ -72,6 +75,25 @@ pub fn format_snapshot(snap: &NetworkSnapshot) -> String {
     if let Some(m) = snap.operating_mode {
         s.push_str(&format!("Modem Mode      : {} ({m})\n", dms::operating_mode_name(m)));
     }
+    s.push_str("\n--- Host Kernel & Modem Drivers ---\n");
+    s.push_str(&format!(
+        "  Kernel          : {}\n",
+        snap.host_info.kernel_release.as_deref().unwrap_or("N/A")
+    ));
+    for m in &snap.host_info.modules {
+        s.push_str(&format!("  {:<15} : {}\n", m.name, m.summary()));
+    }
+    if let Some(ref di) = snap.device_info {
+        if !di.is_empty() {
+            s.push_str("\n--- Modem Firmware (DMS) ---\n");
+            if let Some(ref v) = di.manufacturer { s.push_str(&format!("  Manufacturer    : {v}\n")); }
+            if let Some(ref v) = di.model { s.push_str(&format!("  Model           : {v}\n")); }
+            if let Some(ref v) = di.revision { s.push_str(&format!("  Revision        : {v}\n")); }
+            if let Some(ref v) = di.hw_revision { s.push_str(&format!("  HW Revision     : {v}\n")); }
+            if let Some(ref v) = di.sw_version { s.push_str(&format!("  SW Version      : {v}\n")); }
+        }
+    }
+    s.push_str("\n--- Serving Network ---\n");
     s.push_str(&format!(
         "Registration    : {} ({})  CS={}  PS={}  Roaming={}\n",
         nas::registration_name(snap.serving.registration),
@@ -94,6 +116,14 @@ pub fn format_snapshot(snap: &NetworkSnapshot) -> String {
         nas::radio_names(&snap.serving.radios)
     ));
     s.push_str(&format!("NR5G / DCNR     : {}\n", nr_state.detail()));
+    if snap.serving.lac.is_some() || snap.serving.cell_id.is_some() || snap.serving.lte_tac.is_some() {
+        s.push_str(&format!(
+            "Serving IDs     : LAC={}  CID={}  LTE_TAC={}\n",
+            snap.serving.lac.map_or("-".into(), |v| v.to_string()),
+            snap.serving.cell_id.map_or("-".into(), |v| format!("{v:#x}")),
+            snap.serving.lte_tac.map_or("-".into(), |v| v.to_string()),
+        ));
+    }
     if let Some(si) = &snap.system_info {
         s.push_str(&format!(
             "System Info     : nr5g_avail={:?} dcnr_restricted={:?} sim_reject={}\n",
@@ -101,6 +131,24 @@ pub fn format_snapshot(snap: &NetworkSnapshot) -> String {
             si.dcnr_restricted,
             nas::sim_reject_name(si.sim_reject_state)
         ));
+        if let Some(ref l) = si.lte_sys {
+            s.push_str(&format!(
+                "  SysInfo LTE   : status={}  domain={}  TAC={}  CID={}\n",
+                l.service_status.map_or("-".into(), |v| nas::nas_service_status_name(v).to_owned()),
+                l.domain.map_or("-".into(), |v| nas::nas_service_domain_name(v).to_owned()),
+                l.tac.map_or("-".into(), |v| v.to_string()),
+                l.cell_id.map_or("-".into(), |v| format!("{v:#x}")),
+            ));
+        }
+        if let Some(ref n) = si.nr5g_sys {
+            s.push_str(&format!(
+                "  SysInfo NR5G  : status={}  domain={}  TAC={}  CID={}\n",
+                n.service_status.map_or("-".into(), |v| nas::nas_service_status_name(v).to_owned()),
+                n.domain.map_or("-".into(), |v| nas::nas_service_domain_name(v).to_owned()),
+                n.tac.map_or("-".into(), |v| v.to_string()),
+                n.cell_id.map_or("-".into(), |v| format!("{v:#x}")),
+            ));
+        }
     }
 
     s.push_str("\n--- Active RF Bands (0x0031) ---\n");
@@ -186,9 +234,28 @@ pub fn format_snapshot(snap: &NetworkSnapshot) -> String {
     }
 
     if let Some(w) = &snap.wds_info {
-        s.push_str("\n--- WDS Session & Rates (0x002D / 0x0023) ---\n");
+        s.push_str("\n--- WDS Session, Rates & QoS (0x002D / 0x0023 / 0x0044 / 0x002B) ---\n");
         if let Some(ref apn) = w.apn {
             s.push_str(&format!("  APN             : {apn}\n"));
+        }
+        if let Some((pt, pi)) = w.profile_id {
+            let pname = w.profile_name.as_deref().unwrap_or("-");
+            s.push_str(&format!("  Profile         : {} #{pi} ({pname})\n", wds::profile_type_name(pt)));
+        }
+        if let Some(pdp) = w.pdp_type {
+            s.push_str(&format!("  PDP Type        : {}\n", wds::pdp_type_name(pdp)));
+        }
+        if let Some(ref db) = w.data_bearer {
+            s.push_str(&format!("  Data Bearer     : {}\n", db.describe()));
+        } else if let Some(et) = w.ext_tech {
+            s.push_str(&format!("  Ext Tech        : {}\n", wds::ext_tech_name(et)));
+        }
+        if let Some(ip4) = w.ipv4_addr {
+            let pref = w.ipv4_prefix.map_or(String::new(), |p| format!("/{p}"));
+            s.push_str(&format!("  IPv4            : {ip4}{pref}\n"));
+        }
+        if let Some((ip6, pref)) = w.ipv6_addr {
+            s.push_str(&format!("  IPv6            : {ip6}/{pref}\n"));
         }
         if let Some(mtu) = w.mtu {
             s.push_str(&format!("  MTU             : {mtu}\n"));
@@ -207,13 +274,34 @@ pub fn format_snapshot(snap: &NetworkSnapshot) -> String {
         }
         if let Some(ref q) = w.granted_qos {
             s.push_str(&format!(
-                "  Granted QoS Max : DL={}  UL={} (class {})\n",
+                "  Granted QoS     : Max DL={} UL={}  GBR DL={} UL={} ({})\n",
                 wds::format_bps(q.max_dl_bps),
                 wds::format_bps(q.max_ul_bps),
-                q.traffic_class
+                wds::format_bps(q.guaranteed_dl_bps),
+                wds::format_bps(q.guaranteed_ul_bps),
+                wds::traffic_class_name(q.traffic_class),
             ));
         }
-        s.push_str("  QCI / 5QI / AMBR: N/A via QMI WDS/QOS (requires DIAG 0xB800/0xB0E2)\n");
+        if let Some(ref prof) = w.active_profile {
+            if let Some(ref lq) = prof.lte_qos {
+                s.push_str(&format!(
+                    "  LTE QoS (0x2E)  : QCI={}  MBR DL={} UL={}  GBR DL={} UL={}\n",
+                    lq.qci,
+                    wds::format_bps(lq.max_dl_bps),
+                    wds::format_bps(lq.max_ul_bps),
+                    wds::format_bps(lq.guaranteed_dl_bps),
+                    wds::format_bps(lq.guaranteed_ul_bps),
+                ));
+            } else {
+                s.push_str("  QCI (Profile)   : N/A\n");
+            }
+        } else {
+            s.push_str("  QCI (Profile)   : N/A\n");
+        }
+        if let Some(qs) = w.qos_supported {
+            s.push_str(&format!("  QoS Svc (0x04)  : {}\n", if qs { "Supported" } else { "Not Supported" }));
+        }
+        s.push_str("  5QI / Sess-AMBR : N/A via standard QMI WDS/QOS (requires DIAG 0xB800/0xB0E2)\n");
         if let Some(ref note) = w.note {
             s.push_str(&format!("  Note            : {note}\n"));
         }
@@ -367,17 +455,23 @@ impl ModemSession {
 
     pub fn query_snapshot(&self) -> Result<NetworkSnapshot, Error> {
         let mut warnings = Vec::new();
-        let operating_mode = match &self.dms {
-            Some(d) => match dms::get_operating_mode(d) {
-                Ok(m) => m,
-                Err(e) => {
-                    warnings.push(format!("DMS operating mode: {e}"));
-                    None
-                }
-            },
+        let host_info = sysinfo::collect_host_info();
+        let (operating_mode, device_info) = match &self.dms {
+            Some(d) => {
+                let mode = match dms::get_operating_mode(d) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        warnings.push(format!("DMS operating mode: {e}"));
+                        None
+                    }
+                };
+                let (di, dw) = dms::get_device_info(d);
+                warnings.extend(dw);
+                (mode, Some(di))
+            }
             None => {
                 warnings.push("DMS service unavailable".to_owned());
-                None
+                (None, None)
             }
         };
 
@@ -435,6 +529,8 @@ impl ModemSession {
 
         Ok(NetworkSnapshot {
             timestamp_unix: unix_now(),
+            host_info,
+            device_info,
             operating_mode,
             serving,
             system_info,
@@ -462,7 +558,18 @@ impl ModemSession {
     }
 
     pub fn apply_update(&self, update: &SelectionUpdate) -> Result<(), Error> {
-        nas::set_selection_preferences(&self.nas, update)
+        let prefer_ext_lte = if update.ext_lte_band_pref.is_some() {
+            nas::get_selection_preferences(&self.nas)
+                .map(|p| p.ext_lte_band_pref.is_some())
+                .unwrap_or(false)
+                || self
+                    .query_band_caps()
+                    .map(|c| c.lte_bands.iter().any(|&b| b > 64))
+                    .unwrap_or(false)
+        } else {
+            false
+        };
+        nas::set_selection_preferences_ext(&self.nas, update, prefer_ext_lte)
     }
 
     pub fn query_lte_cell_lock(&self) -> Result<nas::LteCellLockState, Error> {
@@ -552,6 +659,23 @@ mod tests {
     fn formatted_diag_is_pure_ascii() {
         let snap = NetworkSnapshot {
             timestamp_unix: 1_766_000_000,
+            host_info: HostSystemInfo {
+                kernel_release: Some("7.3.7-bixi".to_owned()),
+                proc_version: Some("Linux version 7.3.7-bixi".to_owned()),
+                modules: vec![sysinfo::ModuleStatus {
+                    name: "qcom_q6v5_pas".to_owned(),
+                    present: true,
+                    state: "live".to_owned(),
+                    refcnt: Some(1),
+                }],
+            },
+            device_info: Some(ModemDeviceInfo {
+                manufacturer: Some("QUALCOMM".to_owned()),
+                model: Some("SDX75".to_owned()),
+                revision: Some("MPSS.DE.7.0".to_owned()),
+                hw_revision: Some("REV1".to_owned()),
+                sw_version: Some("SW7.0".to_owned()),
+            }),
             operating_mode: Some(0),
             serving: ServingSystem {
                 registration: 1,
@@ -563,11 +687,18 @@ mod tests {
                 mcc: Some(460),
                 mnc: Some(11),
                 operator_name: Some("China Telecom".to_owned()),
+                lac: None,
+                cell_id: Some(0x1234),
+                lte_tac: Some(555),
+                service_status: Some(2),
+                service_capability: Some(3),
             },
             system_info: Some(SystemInfo {
                 nr5g_avail: Some(1),
                 dcnr_restricted: Some(0),
                 sim_reject_state: Some(1),
+                lte_sys: None,
+                nr5g_sys: None,
             }),
             rf_bands: vec![
                 RfBandEntry {
@@ -619,9 +750,23 @@ mod tests {
                     max_tx_bps: 150_000_000,
                     max_rx_bps: 1_200_000_000,
                 }),
-                granted_qos: None,
+                active_profile: Some(wds::WdsProfileInfo {
+                    profile_type: 0,
+                    profile_index: 1,
+                    name: Some("internet".to_owned()),
+                    apn: Some("ctnet".to_owned()),
+                    pdp_type: Some(3),
+                    lte_qos: Some(wds::LteQosParameters {
+                        qci: 9,
+                        guaranteed_dl_bps: 0,
+                        max_dl_bps: 1_000_000_000,
+                        guaranteed_ul_bps: 0,
+                        max_ul_bps: 150_000_000,
+                    }),
+                }),
+                qos_supported: Some(true),
                 bound: true,
-                note: None,
+                ..WdsSessionInfo::default()
             }),
             signal: Some(SignalInfo {
                 nr_rsrp_dbm: Some(-90),
@@ -687,8 +832,11 @@ mod tests {
         assert!(text.contains("NR-CA           : 2 carriers"));
         assert!(text.contains("633984, 627264"));
         assert!(text.contains("NR Neighbors    : 155570, 504990"));
-        assert!(text.contains("1200.0 Mbps"));
-        assert!(text.contains("QCI / 5QI / AMBR: N/A via QMI WDS/QOS"));
+        assert!(text.contains("7.3.7-bixi"));
+        assert!(text.contains("MPSS.DE.7.0"));
+        assert!(text.contains("1.20 Gbps"));
+        assert!(text.contains("QCI=9"));
+        assert!(text.contains("5QI / Sess-AMBR : N/A via standard QMI WDS/QOS"));
         assert!(text.contains("SA + NSA"));
         assert!(text.contains("PS Preferred"));
     }

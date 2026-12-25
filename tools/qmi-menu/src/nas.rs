@@ -8,8 +8,12 @@ use crate::bands::{
     active_band_name, bands_to_mask_words, decode_mask_le, dl_bandwidth_mhz, dl_bandwidth_name,
     encode_mask_le, format_mhz, mask64_to_bands, mask_words_to_bands, rat_mode, NrMode,
 };
-use crate::qmi::{summarize_tlvs, Client, Error, Message, ERR_INFO_UNAVAILABLE, ERR_NOT_SUPPORTED};
+use crate::qmi::{
+    summarize_tlvs, Client, Error, Message, ERR_INFO_UNAVAILABLE, ERR_INVALID_ARG,
+    ERR_MALFORMED_MSG, ERR_NOT_SUPPORTED,
+};
 
+/// Verified upstream libqmi ID for NAS Get RF Band Information (0x0066 does not exist in libqmi).
 pub const GET_RF_BAND_INFO: u16 = 0x0031;
 pub const SET_SYSTEM_SELECTION_PREFERENCE: u16 = 0x0033;
 pub const GET_SYSTEM_SELECTION_PREFERENCE: u16 = 0x0034;
@@ -137,6 +141,28 @@ pub fn attach_name(state: u8) -> &'static str {
     }
 }
 
+pub fn nas_service_status_name(v: u8) -> &'static str {
+    match v {
+        0 => "None",
+        1 => "Limited",
+        2 => "Available",
+        3 => "Limited Regional",
+        4 => "Power Save",
+        _ => "Unknown",
+    }
+}
+
+pub fn nas_service_domain_name(v: u8) -> &'static str {
+    match v {
+        0 => "None",
+        1 => "CS",
+        2 => "PS",
+        3 => "CS+PS",
+        4 => "Camped",
+        _ => "Unknown",
+    }
+}
+
 pub fn service_domain_name(v: Option<u32>) -> &'static str {
     match v {
         Some(SERVICE_DOMAIN_CS_ONLY) => "CS Only",
@@ -250,6 +276,16 @@ pub struct ServingSystem {
     pub mcc: Option<u16>,
     pub mnc: Option<u16>,
     pub operator_name: Option<String>,
+    /// TLV 0x1C: 3GPP LAC.
+    pub lac: Option<u16>,
+    /// TLV 0x1D: 3GPP Cell ID.
+    pub cell_id: Option<u32>,
+    /// TLV 0x24: LTE Tracking Area Code.
+    pub lte_tac: Option<u16>,
+    /// TLV 0x21: Detailed service status.
+    pub service_status: Option<u8>,
+    /// TLV 0x21: Detailed service capability (domain).
+    pub service_capability: Option<u8>,
 }
 
 impl ServingSystem {
@@ -298,6 +334,13 @@ pub fn parse_serving_system(msg: &Message) -> Result<ServingSystem, Error> {
             }
         }
     }
+    let lac = msg.tlv(0x1c).and_then(|b| (b.len() == 2).then(|| u16::from_le_bytes([b[0], b[1]])));
+    let cell_id = msg.tlv(0x1d).and_then(|b| (b.len() == 4).then(|| u32::from_le_bytes(b.try_into().unwrap())));
+    let lte_tac = msg.tlv(0x24).and_then(|b| (b.len() == 2).then(|| u16::from_le_bytes([b[0], b[1]])));
+    let (service_status, service_capability) = match msg.tlv(0x21) {
+        Some(b) if b.len() >= 2 => (Some(b[0]), Some(b[1])),
+        _ => (None, None),
+    };
     Ok(ServingSystem {
         registration: v[0],
         cs_attach: v[1],
@@ -308,6 +351,11 @@ pub fn parse_serving_system(msg: &Message) -> Result<ServingSystem, Error> {
         mcc,
         mnc,
         operator_name,
+        lac,
+        cell_id,
+        lte_tac,
+        service_status,
+        service_capability,
     })
 }
 
@@ -354,11 +402,90 @@ impl Nr5gState {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RatSystemInfo {
+    pub service_status: Option<u8>,
+    pub true_service_status: Option<u8>,
+    pub domain: Option<u8>,
+    pub service_capability: Option<u8>,
+    pub roaming: Option<u8>,
+    pub forbidden: Option<bool>,
+    pub lac: Option<u16>,
+    pub cell_id: Option<u32>,
+    pub tac: Option<u32>,
+    pub mcc: Option<String>,
+    pub mnc: Option<String>,
+    pub reject_cause: Option<u8>,
+}
+
+fn parse_ascii_3(bytes: &[u8]) -> Option<String> {
+    let s = std::str::from_utf8(bytes).ok()?.trim_end_matches('\0').trim();
+    (!s.is_empty() && s.is_ascii()).then(|| s.to_owned())
+}
+
+fn parse_rat_sys_info_v2(status_tlv: Option<&[u8]>, info_tlv: Option<&[u8]>, nr_tac_tlv: Option<&[u8]>) -> Option<RatSystemInfo> {
+    if status_tlv.is_none() && info_tlv.is_none() && nr_tac_tlv.is_none() {
+        return None;
+    }
+    let mut r = RatSystemInfo::default();
+    if let Some(st) = status_tlv {
+        if st.len() >= 2 {
+            r.service_status = Some(st[0]);
+            r.true_service_status = Some(st[1]);
+        }
+    }
+    if let Some(b) = info_tlv {
+        if b.len() >= 2 {
+            if b[0] != 0 { r.domain = Some(b[1]); }
+        }
+        if b.len() >= 4 {
+            if b[2] != 0 { r.service_capability = Some(b[3]); }
+        }
+        if b.len() >= 6 {
+            if b[4] != 0 { r.roaming = Some(b[5]); }
+        }
+        if b.len() >= 8 {
+            if b[6] != 0 { r.forbidden = Some(b[7] != 0); }
+        }
+        if b.len() >= 11 {
+            if b[8] != 0 { r.lac = Some(u16::from_le_bytes([b[9], b[10]])); }
+        }
+        if b.len() >= 16 {
+            if b[11] != 0 { r.cell_id = Some(u32::from_le_bytes(b[12..16].try_into().unwrap())); }
+        }
+        if b.len() >= 19 {
+            if b[16] != 0 { r.reject_cause = Some(b[18]); }
+        }
+        if b.len() >= 26 {
+            if b[19] != 0 {
+                r.mcc = parse_ascii_3(&b[20..23]);
+                r.mnc = parse_ascii_3(&b[23..26]);
+            }
+        }
+        if b.len() >= 29 {
+            if b[26] != 0 {
+                r.tac = Some(u16::from_le_bytes([b[27], b[28]]) as u32);
+            }
+        }
+    }
+    // 24-bit NR5G TAC TLV 0x50 (big-endian 3 bytes, overrides 16-bit TAC when present).
+    if let Some(t) = nr_tac_tlv {
+        if t.len() == 3 {
+            r.tac = Some(((t[0] as u32) << 16) | ((t[1] as u32) << 8) | (t[2] as u32));
+        }
+    }
+    Some(r)
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SystemInfo {
     pub nr5g_avail: Option<u8>,
     pub dcnr_restricted: Option<u8>,
     pub sim_reject_state: Option<u32>,
+    /// LTE System Info v2 (TLV 0x14 / 0x19).
+    pub lte_sys: Option<RatSystemInfo>,
+    /// NR5G System Info (TLV 0x4A / 0x4B / 0x50).
+    pub nr5g_sys: Option<RatSystemInfo>,
 }
 
 impl SystemInfo {
@@ -407,10 +534,14 @@ pub fn parse_system_info(msg: &Message) -> SystemInfo {
         Some(&[a, b, c, d]) => Some(u32::from_le_bytes([a, b, c, d])),
         _ => None,
     };
+    let lte_sys = parse_rat_sys_info_v2(msg.tlv(0x14), msg.tlv(0x19), None);
+    let nr5g_sys = parse_rat_sys_info_v2(msg.tlv(0x4a), msg.tlv(0x4b), msg.tlv(0x50));
     SystemInfo {
         nr5g_avail,
         dcnr_restricted,
         sim_reject_state,
+        lte_sys,
+        nr5g_sys,
     }
 }
 
@@ -1442,16 +1573,21 @@ impl SelectionUpdate {
         }
     }
 
-    fn with_lte_band_tlv(msg: Message, lte: [u64; 4]) -> Message {
+    fn with_lte_band_tlv_mode(msg: Message, lte: [u64; 4], force_ext: bool) -> Message {
         // Qualcomm modems reject requests carrying BOTH legacy TLV 0x15 and
         // extended TLV 0x24 together (per qcom-band-menu.c). Use 0x24 alone
-        // when any band > 64 is set; otherwise use legacy 0x15 alone.
+        // when any band > 64 is set or when the modem supports extended LTE masks
+        // (so clearing bands > 64 zeroes the upper 192 bits).
         let has_high = lte[1] != 0 || lte[2] != 0 || lte[3] != 0;
-        if has_high {
+        if has_high || force_ext {
             msg.with(0x24, encode_mask_le(&lte))
         } else {
             msg.with(0x15, lte[0].to_le_bytes())
         }
+    }
+
+    fn with_lte_band_tlv(msg: Message, lte: [u64; 4]) -> Message {
+        Self::with_lte_band_tlv_mode(msg, lte, false)
     }
 
     /// Encode into a single NAS Set System Selection Preference (0x0033) QMI request.
@@ -1491,6 +1627,10 @@ impl SelectionUpdate {
     /// each band family is sent separately with TLV 0x17 (duration), avoiding
     /// firmware rejections on combined multi-mask SET requests.
     pub fn to_incremental_messages(&self) -> Vec<(&'static str, Message)> {
+        self.to_incremental_messages_mode(false)
+    }
+
+    pub fn to_incremental_messages_mode(&self, prefer_ext_lte: bool) -> Vec<(&'static str, Message)> {
         let dur = self.change_duration_byte();
         let base = || {
             Message::request(SET_SYSTEM_SELECTION_PREFERENCE).with(0x17, [dur])
@@ -1516,7 +1656,7 @@ impl SelectionUpdate {
             steps.push(("legacy-bands", base().with(0x12, b.to_le_bytes())));
         }
         if let Some(lte) = self.ext_lte_band_pref {
-            steps.push(("lte-bands", Self::with_lte_band_tlv(base(), lte)));
+            steps.push(("lte-bands", Self::with_lte_band_tlv_mode(base(), lte, prefer_ext_lte)));
         }
         if let Some(sa) = self.nr5g_sa_band_pref {
             steps.push(("nr-sa-bands", base().with(0x2f, encode_mask_le(&sa))));
@@ -1534,11 +1674,47 @@ pub fn get_selection_preferences(nas: &Client) -> Result<SelectionPreferences, E
 }
 
 pub fn set_selection_preferences(nas: &Client, update: &SelectionUpdate) -> Result<(), Error> {
-    let steps = update.to_incremental_messages();
+    set_selection_preferences_ext(nas, update, false)
+}
+
+/// Apply incremental 0x0033 requests. Tolerates `ERR_NO_EFFECT (0x001a)` so
+/// unchanged fields never abort subsequent band/RAT steps. When `prefer_ext_lte`
+/// is true and LTE bands fit in 1..=64, sends 0x24 first to clear upper bands
+/// >64 and falls back to legacy 0x15 only if the modem rejects 0x24.
+pub fn set_selection_preferences_ext(
+    nas: &Client,
+    update: &SelectionUpdate,
+    prefer_ext_lte: bool,
+) -> Result<(), Error> {
+    let dur = update.change_duration_byte();
+    let steps = update.to_incremental_messages_mode(prefer_ext_lte);
     for (step, msg) in steps {
+        let sent_ext_lte = step == "lte-bands" && msg.tlv(0x24).is_some();
         let summary = summarize_tlvs(&msg);
-        if let Err(err) = nas.call(msg, TIMEOUT) {
-            return Err(err.with_context(format!("step={step} {summary}")));
+        match nas.call(msg, TIMEOUT) {
+            Ok(_) => {}
+            Err(err) if err.is_no_effect() => {}
+            Err(err)
+                if sent_ext_lte
+                    && matches!(err, Error::Qmi(ERR_NOT_SUPPORTED | ERR_INVALID_ARG | ERR_MALFORMED_MSG)) =>
+            {
+                if let Some(lte) = update.ext_lte_band_pref {
+                    if lte[1] == 0 && lte[2] == 0 && lte[3] == 0 {
+                        let fallback = Message::request(SET_SYSTEM_SELECTION_PREFERENCE)
+                            .with(0x17, [dur])
+                            .with(0x15, lte[0].to_le_bytes());
+                        let fb_summary = summarize_tlvs(&fallback);
+                        match nas.call(fallback, TIMEOUT) {
+                            Ok(_) => {}
+                            Err(e) if e.is_no_effect() => {}
+                            Err(e) => return Err(e.with_context(format!("step=lte-bands-fallback {fb_summary}"))),
+                        }
+                        continue;
+                    }
+                }
+                return Err(err.with_context(format!("step={step} {summary}")));
+            }
+            Err(err) => return Err(err.with_context(format!("step={step} {summary}"))),
         }
     }
     Ok(())
@@ -1826,7 +2002,11 @@ mod tests {
             .with_ok_result()
             .with(0x01, [1, 1, 1, 2, 2, RADIO_LTE, RADIO_5GNR])
             .with(0x10, [1])
-            .with(0x12, plmn.split_off(0));
+            .with(0x12, plmn.split_off(0))
+            .with(0x1c, 0x1234u16.to_le_bytes())
+            .with(0x1d, 0x00ab_cdefu32.to_le_bytes())
+            .with(0x21, [2u8, 3, 0, 0, 0])
+            .with(0x24, 5432u16.to_le_bytes());
         let s = parse_serving_system(&msg).unwrap();
         assert!(s.registered());
         assert_eq!(s.technology(), Technology::G5);
@@ -1834,6 +2014,11 @@ mod tests {
         assert_eq!(s.mcc, Some(460));
         assert_eq!(s.mnc, Some(11));
         assert_eq!(s.operator_name.as_deref(), Some("China Telecom"));
+        assert_eq!(s.lac, Some(0x1234));
+        assert_eq!(s.cell_id, Some(0x00ab_cdef));
+        assert_eq!(s.lte_tac, Some(5432));
+        assert_eq!(s.service_status, Some(2));
+        assert_eq!(s.service_capability, Some(3));
         assert_eq!(radio_names(&s.radios), "LTE, NR5G");
     }
 
@@ -1857,6 +2042,11 @@ mod tests {
             mcc: None,
             mnc: None,
             operator_name: None,
+            lac: None,
+            cell_id: None,
+            lte_tac: None,
+            service_status: None,
+            service_capability: None,
         };
         let nr = ServingSystem { radios: vec![RADIO_5GNR], ..lte.clone() };
 
@@ -1877,6 +2067,33 @@ mod tests {
         assert_eq!(si_unknown.effective_nr5g(&lte), (Technology::G4, Nr5gState::Unknown));
 
         assert_eq!(si_no_nr.effective_nr5g(&nr), (Technology::G5, Nr5gState::Serving));
+
+        // LTE System Info v2 (0x14/0x19) and NR5G System Info (0x4A/0x4B/0x50).
+        let mut sys_v2 = vec![0u8; 29];
+        sys_v2[0] = 1; sys_v2[1] = 3; // domain valid: CS+PS
+        sys_v2[2] = 1; sys_v2[3] = 2; // svc cap valid: PS
+        sys_v2[11] = 1; sys_v2[12..16].copy_from_slice(&0x0011_2233u32.to_le_bytes());
+        sys_v2[19] = 1; sys_v2[20..23].copy_from_slice(b"460"); sys_v2[23..26].copy_from_slice(b"11\0");
+        sys_v2[26] = 1; sys_v2[27..29].copy_from_slice(&12345u16.to_le_bytes());
+        let si_full = parse_system_info(
+            &Message::response(2, GET_SYSTEM_INFO)
+                .with(0x14, [2u8, 2, 1])
+                .with(0x19, sys_v2.clone())
+                .with(0x4a, [2u8, 2, 1])
+                .with(0x4b, sys_v2)
+                .with(0x50, [0x01u8, 0x02, 0x03]),
+        );
+        let lte_s = si_full.lte_sys.unwrap();
+        assert_eq!(lte_s.service_status, Some(2));
+        assert_eq!(lte_s.domain, Some(3));
+        assert_eq!(lte_s.cell_id, Some(0x0011_2233));
+        assert_eq!(lte_s.tac, Some(12345));
+        assert_eq!(lte_s.mcc.as_deref(), Some("460"));
+        assert_eq!(lte_s.mnc.as_deref(), Some("11"));
+        let nr_s = si_full.nr5g_sys.unwrap();
+        assert_eq!(nr_s.tac, Some(0x010203));
+        assert_eq!(nas_service_status_name(2), "Available");
+        assert_eq!(nas_service_domain_name(3), "CS+PS");
     }
 
     #[test]
@@ -2079,11 +2296,20 @@ mod tests {
         assert_eq!(set_msg.tlv(0x21), Some(&USAGE_DATA_CENTRIC.to_le_bytes()[..]));
         assert_eq!(set_msg.tlv(0x23), Some(&VOICE_PS_PREFERRED.to_le_bytes()[..]));
 
-        // B1..B64 only -> legacy 0x15 ONLY (no 0x24).
+        // B1..B64 only -> legacy 0x15 ONLY (no 0x24) when force_ext is false.
         let low_lte = SelectionUpdate::default().with_lte_bands(&[1, 3, 41]);
         let low_msg = low_lte.to_message();
         assert!(low_msg.tlv(0x15).is_some());
         assert_eq!(low_msg.tlv(0x24), None);
+
+        // When modem supports extended LTE masks (prefer_ext_lte=true), low bands
+        // MUST be sent via 0x24 alone so previously enabled bands > 64 get cleared.
+        let ext_steps = low_lte.to_incremental_messages_mode(true);
+        assert_eq!(ext_steps.len(), 1);
+        assert_eq!(ext_steps[0].1.tlv(0x15), None);
+        let ext_val = ext_steps[0].1.tlv(0x24).unwrap();
+        assert_eq!(ext_val.len(), 32);
+        assert_eq!(decode_mask_le::<4>(ext_val).unwrap()[1..], [0, 0, 0]);
 
         // Incremental steps isolate each band family like qcom-band-menu.c.
         let steps = upd.to_incremental_messages();

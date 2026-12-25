@@ -8,4 +8,5 @@ pub mod modem;
 pub mod nas;
 pub mod qmi;
 pub mod qrtr;
+pub mod sysinfo;
 pub mod wds;

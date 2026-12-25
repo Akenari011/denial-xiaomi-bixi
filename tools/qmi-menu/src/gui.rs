@@ -523,9 +523,9 @@ enum WorkerEvent {
 fn spawn_worker(cmd_rx: Receiver<WorkerCmd>, ev_tx: Sender<WorkerEvent>) {
     thread::spawn(move || {
         let mut session: Option<ModemSession> = None;
-        fn ensure_session(s: &mut Option<ModemSession>) -> Result<&ModemSession, String> {
+        fn ensure_session(s: &mut Option<ModemSession>) -> Result<&ModemSession, bixi_qmi_menu::qmi::Error> {
             if s.is_none() {
-                *s = Some(ModemSession::connect().map_err(|e| e.to_string())?);
+                *s = Some(ModemSession::connect()?);
             }
             Ok(s.as_ref().unwrap())
         }
@@ -533,12 +533,13 @@ fn spawn_worker(cmd_rx: Receiver<WorkerCmd>, ev_tx: Sender<WorkerEvent>) {
         while let Ok(cmd) = cmd_rx.recv() {
             match cmd {
                 WorkerCmd::RefreshSnapshot => {
-                    let res = ensure_session(&mut session)
-                        .and_then(|s| s.query_snapshot().map_err(|e| e.to_string()));
-                    if res.is_err() {
-                        session = None;
+                    let raw = ensure_session(&mut session).and_then(|s| s.query_snapshot());
+                    if let Err(ref e) = raw {
+                        if e.is_transport_error() {
+                            session = None;
+                        }
                     }
-                    let _ = ev_tx.send(WorkerEvent::Snapshot(res));
+                    let _ = ev_tx.send(WorkerEvent::Snapshot(raw.map_err(|e| e.to_string())));
                 }
                 WorkerCmd::LoadCapsAndPrefs => {
                     let (caps, prefs) = match ensure_session(&mut session) {
@@ -547,27 +548,32 @@ fn spawn_worker(cmd_rx: Receiver<WorkerCmd>, ev_tx: Sender<WorkerEvent>) {
                             s.query_prefs().map_err(|e| e.to_string()),
                         ),
                         Err(e) => {
-                            session = None;
-                            (Err(e.clone()), Err(e))
+                            if e.is_transport_error() {
+                                session = None;
+                            }
+                            let msg = e.to_string();
+                            (Err(msg.clone()), Err(msg))
                         }
                     };
                     let _ = ev_tx.send(WorkerEvent::CapsAndPrefs { caps, prefs });
                 }
                 WorkerCmd::ApplyUpdate { label, update } => {
-                    let result = ensure_session(&mut session)
-                        .and_then(|s| s.apply_update(&update).map_err(|e| e.to_string()));
-                    if result.is_err() {
-                        session = None;
+                    let raw = ensure_session(&mut session).and_then(|s| s.apply_update(&update));
+                    if let Err(ref e) = raw {
+                        if e.is_transport_error() {
+                            session = None;
+                        }
                     }
-                    let _ = ev_tx.send(WorkerEvent::Applied { label, result });
+                    let _ = ev_tx.send(WorkerEvent::Applied { label, result: raw.map_err(|e| e.to_string()) });
                 }
                 WorkerCmd::RestoreDefaults { permanent } => {
-                    let result = ensure_session(&mut session)
-                        .and_then(|s| s.restore_defaults(permanent).map_err(|e| e.to_string()));
-                    if result.is_err() {
-                        session = None;
+                    let raw = ensure_session(&mut session).and_then(|s| s.restore_defaults(permanent));
+                    if let Err(ref e) = raw {
+                        if e.is_transport_error() {
+                            session = None;
+                        }
                     }
-                    let _ = ev_tx.send(WorkerEvent::Restored(result));
+                    let _ = ev_tx.send(WorkerEvent::Restored(raw.map_err(|e| e.to_string())));
                 }
                 WorkerCmd::QueryCellLocks => {
                     let (lte, nr) = match ensure_session(&mut session) {
@@ -576,24 +582,28 @@ fn spawn_worker(cmd_rx: Receiver<WorkerCmd>, ev_tx: Sender<WorkerEvent>) {
                             s.query_nr_cell_lock().map_err(|e| e.to_string()),
                         ),
                         Err(e) => {
-                            session = None;
-                            (Err(e.clone()), Err(e))
+                            if e.is_transport_error() {
+                                session = None;
+                            }
+                            let msg = e.to_string();
+                            (Err(msg.clone()), Err(msg))
                         }
                     };
                     let _ = ev_tx.send(WorkerEvent::CellLockStatus { lte, nr });
                 }
                 WorkerCmd::LockLteCell { earfcn, pci } => {
-                    let result = ensure_session(&mut session).and_then(|s| {
+                    let raw = ensure_session(&mut session).and_then(|s| {
                         s.lock_lte_cell(earfcn, pci)
                             .map(|()| format!("EARFCN={earfcn} PCI={pci}"))
-                            .map_err(|e| e.to_string())
                     });
-                    if result.is_err() {
-                        session = None;
+                    if let Err(ref e) = raw {
+                        if e.is_transport_error() {
+                            session = None;
+                        }
                     }
                     let _ = ev_tx.send(WorkerEvent::CellLockDone {
                         label: "LTE".to_owned(),
-                        result,
+                        result: raw.map_err(|e| e.to_string()),
                     });
                 }
                 WorkerCmd::LockNrCellPci {
@@ -602,52 +612,56 @@ fn spawn_worker(cmd_rx: Receiver<WorkerCmd>, ev_tx: Sender<WorkerEvent>) {
                     scs_khz,
                     band,
                 } => {
-                    let result = ensure_session(&mut session).and_then(|s| {
+                    let raw = ensure_session(&mut session).and_then(|s| {
                         s.lock_nr_cell_pci(arfcn, pci, scs_khz, band)
                             .map(|()| format!("ARFCN={arfcn} PCI={pci} SCS={scs_khz}kHz n{band}"))
-                            .map_err(|e| e.to_string())
                     });
-                    if result.is_err() {
-                        session = None;
+                    if let Err(ref e) = raw {
+                        if e.is_transport_error() {
+                            session = None;
+                        }
                     }
                     let _ = ev_tx.send(WorkerEvent::CellLockDone {
                         label: "NR".to_owned(),
-                        result,
+                        result: raw.map_err(|e| e.to_string()),
                     });
                 }
                 WorkerCmd::LockNrCellArfcn { arfcn, scs_khz } => {
-                    let result = ensure_session(&mut session).and_then(|s| {
+                    let raw = ensure_session(&mut session).and_then(|s| {
                         s.lock_nr_cell_arfcn(arfcn, scs_khz)
                             .map(|()| format!("ARFCN={arfcn} SCS={scs_khz}kHz"))
-                            .map_err(|e| e.to_string())
                     });
-                    if result.is_err() {
-                        session = None;
+                    if let Err(ref e) = raw {
+                        if e.is_transport_error() {
+                            session = None;
+                        }
                     }
                     let _ = ev_tx.send(WorkerEvent::CellLockDone {
                         label: "NR".to_owned(),
-                        result,
+                        result: raw.map_err(|e| e.to_string()),
                     });
                 }
                 WorkerCmd::UnlockCells { lte, nr } => {
-                    let result = ensure_session(&mut session).and_then(|s| {
+                    let raw = ensure_session(&mut session).and_then(|s| {
                         let mut msgs = Vec::new();
                         if lte {
-                            s.clear_lte_cell_lock().map_err(|e| e.to_string())?;
+                            s.clear_lte_cell_lock()?;
                             msgs.push("LTE cleared");
                         }
                         if nr {
-                            let sent = s.clear_nr_cell_lock().map_err(|e| e.to_string())?;
+                            let sent = s.clear_nr_cell_lock()?;
                             msgs.push(if sent { "NR cleared" } else { "NR already clear" });
                         }
                         Ok(msgs.join(", "))
                     });
-                    if result.is_err() {
-                        session = None;
+                    if let Err(ref e) = raw {
+                        if e.is_transport_error() {
+                            session = None;
+                        }
                     }
                     let _ = ev_tx.send(WorkerEvent::CellLockDone {
                         label: "Unlock".to_owned(),
-                        result,
+                        result: raw.map_err(|e| e.to_string()),
                     });
                 }
                 WorkerCmd::SendRaw {
@@ -851,8 +865,16 @@ impl QmiApp {
                         }
                         self.prefs = Some(cloned);
                     }
+                    let warn_cnt = snap.warnings.len();
                     self.snapshot = Some(snap);
-                    self.set_ok(tr(lang, "实时网络已更新", "Live network updated"));
+                    if warn_cnt > 0 {
+                        self.set_ok(match lang {
+                            Lang::Zh => format!("实时网络已更新（{warn_cnt} 条告警，见底部）"),
+                            Lang::En => format!("Live updated ({warn_cnt} warning(s), see below)"),
+                        });
+                    } else {
+                        self.set_ok(tr(lang, "实时网络已更新", "Live network updated"));
+                    }
                 }
                 WorkerEvent::Snapshot(Err(e)) => {
                     self.connected = false;
@@ -1114,10 +1136,10 @@ impl QmiApp {
                 .min_size(Vec2::new(w, 44.0));
                 if ui.add(btn).clicked() {
                     self.tab = tab;
-                    if tab == Tab::Bands && !self.busy {
+                    if matches!(tab, Tab::Bands | Tab::Mode) && !self.busy {
                         if self.caps.is_none() {
                             self.send_cmd(WorkerCmd::LoadCapsAndPrefs);
-                        } else if self.lte_cell_lock.is_none() && self.nr_cell_lock.is_none() {
+                        } else if tab == Tab::Bands && self.lte_cell_lock.is_none() && self.nr_cell_lock.is_none() {
                             self.send_cmd(WorkerCmd::QueryCellLocks);
                         }
                     }
@@ -1216,12 +1238,48 @@ impl QmiApp {
                     &format!("{} ({m})", tr_modem_mode(lang, m)),
                 );
             }
+            if snap.serving.lac.is_some() || snap.serving.cell_id.is_some() || snap.serving.lte_tac.is_some() {
+                kv_row(
+                    ui,
+                    tr(lang, "服务 ID (0x0024)", "Serving IDs"),
+                    &format!(
+                        "LAC {} / CID {} / TAC {}",
+                        snap.serving.lac.map_or("-".into(), |v| v.to_string()),
+                        snap.serving.cell_id.map_or("-".into(), |v| format!("{v:#x}")),
+                        snap.serving.lte_tac.map_or("-".into(), |v| v.to_string()),
+                    ),
+                );
+            }
             if let Some(ref si) = snap.system_info {
                 kv_row(
                     ui,
                     tr(lang, "SIM 拒网", "SIM Reject"),
                     tr_sim_reject(lang, si.sim_reject_state),
                 );
+                if let Some(ref l) = si.lte_sys {
+                    kv_row(
+                        ui,
+                        "SysInfo LTE",
+                        &format!(
+                            "{} | TAC {} | CID {}",
+                            l.domain.map_or("-".into(), |v| nas::nas_service_domain_name(v).to_owned()),
+                            l.tac.map_or("-".into(), |v| v.to_string()),
+                            l.cell_id.map_or("-".into(), |v| format!("{v:#x}")),
+                        ),
+                    );
+                }
+                if let Some(ref n) = si.nr5g_sys {
+                    kv_row(
+                        ui,
+                        "SysInfo NR5G",
+                        &format!(
+                            "{} | TAC {} | CID {}",
+                            n.domain.map_or("-".into(), |v| nas::nas_service_domain_name(v).to_owned()),
+                            n.tac.map_or("-".into(), |v| v.to_string()),
+                            n.cell_id.map_or("-".into(), |v| format!("{v:#x}")),
+                        ),
+                    );
+                }
             }
             kv_row(
                 ui,
@@ -1448,6 +1506,12 @@ impl QmiApp {
                 if let Some(r) = sig.wcdma_rscp_dbm {
                     kv_row(ui, "WCDMA RSCP", &format!("{r} dBm"));
                 }
+                if let Some(r) = sig.wcdma_rssi_dbm {
+                    kv_row(ui, "WCDMA RSSI", &format!("{r} dBm"));
+                }
+                if let Some(e) = sig.wcdma_ecio_db {
+                    kv_row(ui, "WCDMA Ec/Io", &format!("{e:.1} dB"));
+                }
                 if let Some(g) = sig.gsm_rssi_dbm {
                     kv_row(ui, "GSM RSSI", &format!("{g} dBm"));
                 }
@@ -1589,10 +1653,33 @@ impl QmiApp {
 
         ui.add_space(8.0);
         card(ui, |ui| {
-            section_title(ui, tr(lang, "数据会话与速率 (WDS)", "DATA SESSION & RATES (WDS)"));
+            section_title(ui, tr(lang, "数据会话、速率与 QCI/QoS (WDS)", "DATA SESSION, RATES & QOS (WDS)"));
             if let Some(ref w) = snap.wds_info {
                 if let Some(ref apn) = w.apn {
                     kv_row(ui, "APN", apn);
+                }
+                if let Some((pt, pi)) = w.profile_id {
+                    let pname = w.profile_name.as_deref().unwrap_or("-");
+                    kv_row(
+                        ui,
+                        tr(lang, "活跃 Profile", "Active Profile"),
+                        &format!("{} #{pi} ({pname})", wds::profile_type_name(pt)),
+                    );
+                }
+                if let Some(ref db) = w.data_bearer {
+                    kv_row(ui, tr(lang, "数据承载", "Data Bearer"), &db.describe());
+                } else if let Some(et) = w.ext_tech {
+                    kv_row(ui, tr(lang, "扩展承载", "Ext Tech"), wds::ext_tech_name(et));
+                }
+                if let Some(pdp) = w.pdp_type {
+                    kv_row(ui, "PDP Type", wds::pdp_type_name(pdp));
+                }
+                if let Some(ip4) = w.ipv4_addr {
+                    let pref = w.ipv4_prefix.map_or(String::new(), |p| format!("/{p}"));
+                    kv_row(ui, "IPv4", &format!("{ip4}{pref}"));
+                }
+                if let Some((ip6, pref)) = w.ipv6_addr {
+                    kv_row(ui, "IPv6", &format!("{ip6}/{pref}"));
                 }
                 if let Some(mtu) = w.mtu {
                     kv_row(ui, "MTU", &mtu.to_string());
@@ -1600,30 +1687,82 @@ impl QmiApp {
                 if let Some(ref r) = w.channel_rates {
                     kv_row(
                         ui,
-                        tr(lang, "最大速率 (0x0023)", "Max Rate (0x0023)"),
+                        tr(lang, "签约/最大速率 (0x23)", "Max Rate (0x23)"),
                         &format!("DL {} / UL {}", wds::format_bps(r.max_rx_bps), wds::format_bps(r.max_tx_bps)),
                     );
                     kv_row(
                         ui,
-                        tr(lang, "当前速率 (0x0023)", "Cur Rate (0x0023)"),
+                        tr(lang, "当前速率 (0x23)", "Cur Rate (0x23)"),
                         &format!("DL {} / UL {}", wds::format_bps(r.rx_bps), wds::format_bps(r.tx_bps)),
                     );
                 }
                 if let Some(ref q) = w.granted_qos {
                     kv_row(
                         ui,
-                        tr(lang, "授予 QoS (0x002D)", "Granted QoS (0x002D)"),
-                        &format!("DL {} / UL {}", wds::format_bps(q.max_dl_bps), wds::format_bps(q.max_ul_bps)),
+                        tr(lang, "授予 QoS Max (0x2D)", "Granted Max (0x2D)"),
+                        &format!(
+                            "DL {} / UL {} ({})",
+                            wds::format_bps(q.max_dl_bps),
+                            wds::format_bps(q.max_ul_bps),
+                            wds::traffic_class_name(q.traffic_class),
+                        ),
+                    );
+                    if q.guaranteed_dl_bps > 0 || q.guaranteed_ul_bps > 0 {
+                        kv_row(
+                            ui,
+                            tr(lang, "授予 QoS GBR", "Granted GBR"),
+                            &format!(
+                                "DL {} / UL {}",
+                                wds::format_bps(q.guaranteed_dl_bps),
+                                wds::format_bps(q.guaranteed_ul_bps),
+                            ),
+                        );
+                    }
+                }
+                if let Some(ref prof) = w.active_profile {
+                    if let Some(ref lq) = prof.lte_qos {
+                        kv_row(
+                            ui,
+                            tr(lang, "Profile QCI (0x2B)", "Profile QCI (0x2B)"),
+                            &format!("QCI {}", lq.qci),
+                        );
+                        kv_row(
+                            ui,
+                            tr(lang, "Profile MBR", "Profile MBR"),
+                            &format!(
+                                "DL {} / UL {}",
+                                wds::format_bps(lq.max_dl_bps),
+                                wds::format_bps(lq.max_ul_bps),
+                            ),
+                        );
+                        if lq.guaranteed_dl_bps > 0 || lq.guaranteed_ul_bps > 0 {
+                            kv_row(
+                                ui,
+                                tr(lang, "Profile GBR", "Profile GBR"),
+                                &format!(
+                                    "DL {} / UL {}",
+                                    wds::format_bps(lq.guaranteed_dl_bps),
+                                    wds::format_bps(lq.guaranteed_ul_bps),
+                                ),
+                            );
+                        }
+                    } else {
+                        kv_row(ui, tr(lang, "Profile QCI (0x2B)", "Profile QCI (0x2B)"), "N/A");
+                    }
+                } else {
+                    kv_row(ui, tr(lang, "Profile QCI (0x2B)", "Profile QCI (0x2B)"), "N/A");
+                }
+                if let Some(qs) = w.qos_supported {
+                    kv_row(
+                        ui,
+                        tr(lang, "QoS 服务 (0x04)", "QoS Svc (0x04)"),
+                        if qs { tr(lang, "支持", "Supported") } else { tr(lang, "不支持", "Unsupported") },
                     );
                 }
                 kv_row(
                     ui,
-                    "QCI / 5QI / AMBR",
-                    tr(
-                        lang,
-                        "未上报 (QMI 无此字段，需 DIAG)",
-                        "N/A (DIAG 0xB800/0xB0E2 only)",
-                    ),
+                    "5QI / Sess-AMBR",
+                    tr(lang, "N/A (标准 QMI 无此字段，需 DIAG)", "N/A (DIAG 0xB800/0xB0E2 only)"),
                 );
                 if let Some(ref note) = w.note {
                     let note_disp = if lang == Lang::Zh && note.starts_with("Not reported") {
@@ -1640,6 +1779,58 @@ impl QmiApp {
                 );
             }
         });
+
+        ui.add_space(8.0);
+        card(ui, |ui| {
+            section_title(ui, tr(lang, "驱动与基带版本", "DRIVER & BASEBAND VERSION"));
+            kv_row(
+                ui,
+                tr(lang, "内核版本", "Kernel"),
+                snap.host_info.kernel_release.as_deref().unwrap_or("N/A"),
+            );
+            for m in &snap.host_info.modules {
+                let st_text = m.summary();
+                let color = if m.present { OK_COLOR } else { WARN_COLOR };
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("{}:", m.name)).size(12.5).color(TEXT_DIM));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(RichText::new(st_text).size(12.5).color(color));
+                    });
+                });
+            }
+            if let Some(ref di) = snap.device_info {
+                if !di.is_empty() {
+                    ui.add_space(4.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+                    if let Some(ref v) = di.manufacturer {
+                        kv_row(ui, tr(lang, "厂商 (0x21)", "Mfr (0x21)"), v);
+                    }
+                    if let Some(ref v) = di.model {
+                        kv_row(ui, tr(lang, "型号 (0x22)", "Model (0x22)"), v);
+                    }
+                    if let Some(ref v) = di.revision {
+                        kv_row(ui, tr(lang, "基带版本 (0x23)", "Revision (0x23)"), v);
+                    }
+                    if let Some(ref v) = di.hw_revision {
+                        kv_row(ui, tr(lang, "硬件版本 (0x2C)", "HW Rev (0x2C)"), v);
+                    }
+                    if let Some(ref v) = di.sw_version {
+                        kv_row(ui, tr(lang, "软件版本 (0x51)", "SW Ver (0x51)"), v);
+                    }
+                }
+            }
+        });
+
+        if !snap.warnings.is_empty() {
+            ui.add_space(8.0);
+            card(ui, |ui| {
+                section_title(ui, tr(lang, "告警与 QMI 错误码", "WARNINGS & QMI ERRORS"));
+                for w in &snap.warnings {
+                    ui.label(RichText::new(format!("! {w}")).size(11.5).color(WARN_COLOR));
+                }
+            });
+        }
     }
 
     fn ui_lte_neighbor_row(
@@ -2153,16 +2344,28 @@ impl QmiApp {
                         }
                     }
                     NrMode::SaOnly => {
-                        if !sa_base.is_empty() {
-                            update.nr5g_sa_band_pref = Some(bands_to_mask_words::<8>(&sa_base));
+                        if sa_base.is_empty() {
+                            self.set_err(tr(
+                                lang,
+                                "请先读取硬件频段能力后再切换仅 SA",
+                                "Read HW Caps first before switching to SA Only",
+                            ));
+                            return;
                         }
+                        update.nr5g_sa_band_pref = Some(bands_to_mask_words::<8>(&sa_base));
                         update.nr5g_nsa_band_pref = Some([0; 8]);
                     }
                     NrMode::NsaOnly => {
-                        update.nr5g_sa_band_pref = Some([0; 8]);
-                        if !nsa_base.is_empty() {
-                            update.nr5g_nsa_band_pref = Some(bands_to_mask_words::<8>(&nsa_base));
+                        if nsa_base.is_empty() {
+                            self.set_err(tr(
+                                lang,
+                                "请先读取硬件频段能力后再切换仅 NSA",
+                                "Read HW Caps first before switching to NSA Only",
+                            ));
+                            return;
                         }
+                        update.nr5g_sa_band_pref = Some([0; 8]);
+                        update.nr5g_nsa_band_pref = Some(bands_to_mask_words::<8>(&nsa_base));
                     }
                 }
             }
@@ -2350,11 +2553,18 @@ impl QmiApp {
                     ("NR ARFCN", "0x03", "0x00d2", ""),
                     ("WDS Set", "0x01", "0x002d", ""),
                     ("WDS Rate", "0x01", "0x0023", ""),
+                    ("WDS Brer", "0x01", "0x0044", ""),
+                    ("DefProf", "0x01", "0x0049", "0x01:0000"),
+                    ("QoS Stat", "0x04", "0x0027", ""),
                     ("Signal", "0x03", "0x004f", ""),
                     ("CellLoc", "0x03", "0x0043", ""),
                     ("LTE Lock?", "0x03", "0x00d7", ""),
                     ("NR Lock?", "0x03", "0x010f", ""),
                     ("GetSSP", "0x03", "0x0034", ""),
+                    ("DMS Mfr", "0x02", "0x0021", ""),
+                    ("DMS Mod", "0x02", "0x0022", ""),
+                    ("DMS Rev", "0x02", "0x0023", ""),
+                    ("DMS SW", "0x02", "0x0051", ""),
                     ("DMS Caps", "0x02", "0x0045", ""),
                     ("DMS Mode", "0x02", "0x002d", ""),
                 ] {
@@ -2375,6 +2585,7 @@ impl QmiApp {
                     ("WDS", "0x01"),
                     ("DMS", "0x02"),
                     ("NAS", "0x03"),
+                    ("QOS", "0x04"),
                     ("VOICE", "0x09"),
                     ("UIM", "0x0b"),
                 ] {
@@ -2540,12 +2751,24 @@ fn section_title(ui: &mut egui::Ui, text: &str) {
 }
 
 fn kv_row(ui: &mut egui::Ui, key: &str, val: &str) {
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(format!("{key}:")).size(13.0).color(TEXT_DIM));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(RichText::new(val).size(13.0).color(Color32::WHITE));
+    if val.len() > 26 || ui.available_width() < 340.0 {
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 1.0;
+            ui.label(RichText::new(format!("{key}:")).size(11.5).color(TEXT_DIM));
+            ui.add(
+                egui::Label::new(RichText::new(val).size(12.5).color(Color32::WHITE)).wrap(),
+            );
         });
-    });
+    } else {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(format!("{key}:")).size(12.5).color(TEXT_DIM));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add(
+                    egui::Label::new(RichText::new(val).size(12.5).color(Color32::WHITE)).wrap(),
+                );
+            });
+        });
+    }
 }
 
 fn touch_button(ui: &mut egui::Ui, label: &str, fill: Color32, w: f32, h: f32) -> bool {
