@@ -256,7 +256,8 @@ write_hostapd_conf() {
             "ctrl_interface=$RUN_DIR/hostapd" \
             "ssid=$ssid" \
             "utf8_ssid=1" \
-            "wmm_enabled=1"
+            "wmm_enabled=1" \
+            "uapsd_advertisement_enabled=0"
         # hostapd rejects country_code=00 and ieee80211d=1 without a country.
         if [ "$country" != "00" ]; then
             printf '%s\n' "country_code=$country" "ieee80211d=1"
@@ -534,6 +535,9 @@ cmd_start() {
         done
     fi
     ip link set dev "$IFACE" up 2>/dev/null || true
+    if command -v iw >/dev/null 2>&1; then
+        iw dev "$IFACE" set power_save off 2>/dev/null || true
+    fi
     ip -4 addr flush dev "$IFACE" 2>/dev/null || true
     ip addr add "$ADDR" dev "$IFACE"
     if ! start_dnsmasq; then
