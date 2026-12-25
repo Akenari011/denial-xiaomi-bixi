@@ -470,6 +470,7 @@ impl AutoRefresh {
 }
 
 enum WorkerCmd {
+    SetSimSlot(u8),
     RefreshSnapshot,
     LoadCapsAndPrefs,
     ApplyUpdate {
@@ -530,20 +531,34 @@ enum WorkerEvent {
     RawResult(Result<String, String>),
 }
 
-fn spawn_worker(cmd_rx: Receiver<WorkerCmd>, ev_tx: Sender<WorkerEvent>) {
+fn spawn_worker(cmd_rx: Receiver<WorkerCmd>, ev_tx: Sender<WorkerEvent>, initial_slot: u8) {
     thread::spawn(move || {
         let mut session: Option<ModemSession> = None;
-        fn ensure_session(s: &mut Option<ModemSession>) -> Result<&ModemSession, bixi_qmi_menu::qmi::Error> {
-            if s.is_none() {
-                *s = Some(ModemSession::connect()?);
+        let mut active_slot: u8 = if initial_slot == 2 { 2 } else { 1 };
+        fn ensure_session(s: &mut Option<ModemSession>, slot: u8) -> Result<&ModemSession, bixi_qmi_menu::qmi::Error> {
+            if s.as_ref().is_none_or(|cur| cur.sim_slot() != slot) {
+                *s = Some(ModemSession::connect_for_slot(slot)?);
             }
             Ok(s.as_ref().unwrap())
         }
 
         while let Ok(cmd) = cmd_rx.recv() {
             match cmd {
+                WorkerCmd::SetSimSlot(slot) => {
+                    active_slot = if slot == 2 { 2 } else { 1 };
+                    let raw = match session.as_mut() {
+                        Some(s) => s.set_sim_slot(active_slot).and_then(|()| s.query_snapshot()),
+                        None => ensure_session(&mut session, active_slot).and_then(|s| s.query_snapshot()),
+                    };
+                    if let Err(ref e) = raw {
+                        if e.is_transport_error() {
+                            session = None;
+                        }
+                    }
+                    let _ = ev_tx.send(WorkerEvent::Snapshot(raw.map_err(|e| e.to_string())));
+                }
                 WorkerCmd::RefreshSnapshot => {
-                    let raw = ensure_session(&mut session).and_then(|s| s.query_snapshot());
+                    let raw = ensure_session(&mut session, active_slot).and_then(|s| s.query_snapshot());
                     if let Err(ref e) = raw {
                         if e.is_transport_error() {
                             session = None;
@@ -552,7 +567,7 @@ fn spawn_worker(cmd_rx: Receiver<WorkerCmd>, ev_tx: Sender<WorkerEvent>) {
                     let _ = ev_tx.send(WorkerEvent::Snapshot(raw.map_err(|e| e.to_string())));
                 }
                 WorkerCmd::LoadCapsAndPrefs => {
-                    let (caps, prefs) = match ensure_session(&mut session) {
+                    let (caps, prefs) = match ensure_session(&mut session, active_slot) {
                         Ok(s) => (
                             s.query_band_caps().map_err(|e| e.to_string()),
                             s.query_prefs().map_err(|e| e.to_string()),
@@ -568,7 +583,7 @@ fn spawn_worker(cmd_rx: Receiver<WorkerCmd>, ev_tx: Sender<WorkerEvent>) {
                     let _ = ev_tx.send(WorkerEvent::CapsAndPrefs { caps, prefs });
                 }
                 WorkerCmd::ApplyUpdate { label, update } => {
-                    let (result, mismatches, readback) = match ensure_session(&mut session) {
+                    let (result, mismatches, readback) = match ensure_session(&mut session, active_slot) {
                         Ok(s) => match s.apply_update(&update) {
                             Ok(()) => {
                                 let rb = s.query_prefs().ok();
@@ -600,7 +615,7 @@ fn spawn_worker(cmd_rx: Receiver<WorkerCmd>, ev_tx: Sender<WorkerEvent>) {
                     });
                 }
                 WorkerCmd::RestoreDefaults { permanent } => {
-                    let raw = ensure_session(&mut session).and_then(|s| s.restore_defaults(permanent));
+                    let raw = ensure_session(&mut session, active_slot).and_then(|s| s.restore_defaults(permanent));
                     if let Err(ref e) = raw {
                         if e.is_transport_error() {
                             session = None;
@@ -609,7 +624,7 @@ fn spawn_worker(cmd_rx: Receiver<WorkerCmd>, ev_tx: Sender<WorkerEvent>) {
                     let _ = ev_tx.send(WorkerEvent::Restored(raw.map_err(|e| e.to_string())));
                 }
                 WorkerCmd::QueryCellLocks => {
-                    let (lte, nr) = match ensure_session(&mut session) {
+                    let (lte, nr) = match ensure_session(&mut session, active_slot) {
                         Ok(s) => (
                             s.query_lte_cell_lock().map_err(|e| e.to_string()),
                             s.query_nr_cell_lock().map_err(|e| e.to_string()),
@@ -625,7 +640,7 @@ fn spawn_worker(cmd_rx: Receiver<WorkerCmd>, ev_tx: Sender<WorkerEvent>) {
                     let _ = ev_tx.send(WorkerEvent::CellLockStatus { lte, nr });
                 }
                 WorkerCmd::LockLteCell { earfcn, pci } => {
-                    let raw = ensure_session(&mut session).and_then(|s| {
+                    let raw = ensure_session(&mut session, active_slot).and_then(|s| {
                         s.lock_lte_cell(earfcn, pci)
                             .map(|()| format!("EARFCN={earfcn} PCI={pci}"))
                     });
@@ -645,7 +660,7 @@ fn spawn_worker(cmd_rx: Receiver<WorkerCmd>, ev_tx: Sender<WorkerEvent>) {
                     scs_khz,
                     band,
                 } => {
-                    let raw = ensure_session(&mut session).and_then(|s| {
+                    let raw = ensure_session(&mut session, active_slot).and_then(|s| {
                         s.lock_nr_cell_pci(arfcn, pci, scs_khz, band)
                             .map(|()| format!("ARFCN={arfcn} PCI={pci} SCS={scs_khz}kHz n{band}"))
                     });
@@ -660,7 +675,7 @@ fn spawn_worker(cmd_rx: Receiver<WorkerCmd>, ev_tx: Sender<WorkerEvent>) {
                     });
                 }
                 WorkerCmd::LockNrCellArfcn { arfcn, scs_khz } => {
-                    let raw = ensure_session(&mut session).and_then(|s| {
+                    let raw = ensure_session(&mut session, active_slot).and_then(|s| {
                         s.lock_nr_cell_arfcn(arfcn, scs_khz)
                             .map(|()| format!("ARFCN={arfcn} SCS={scs_khz}kHz"))
                     });
@@ -675,7 +690,7 @@ fn spawn_worker(cmd_rx: Receiver<WorkerCmd>, ev_tx: Sender<WorkerEvent>) {
                     });
                 }
                 WorkerCmd::UnlockCells { lte, nr } => {
-                    let raw = ensure_session(&mut session).and_then(|s| {
+                    let raw = ensure_session(&mut session, active_slot).and_then(|s| {
                         let mut msgs = Vec::new();
                         if lte {
                             s.clear_lte_cell_lock()?;
@@ -726,6 +741,7 @@ struct QmiApp {
     lang: Lang,
     tab: Tab,
     band_tab: BandTab,
+    sim_slot: u8,
     busy: bool,
     connected: bool,
     status_msg: String,
@@ -773,15 +789,16 @@ struct QmiApp {
 }
 
 impl QmiApp {
-    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, initial_sim_slot: u8) -> Self {
         let cjk_font = install_cjk_font(&cc.egui_ctx);
         let has_cjk_font = cjk_font.is_some();
         let lang = if has_cjk_font { Lang::Zh } else { Lang::En };
         configure_theme(&cc.egui_ctx);
 
+        let sim_slot = if initial_sim_slot == 2 { 2 } else { 1 };
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (ev_tx, ev_rx) = mpsc::channel();
-        spawn_worker(cmd_rx, ev_tx);
+        spawn_worker(cmd_rx, ev_tx, sim_slot);
         let diag_monitor = DiagMonitor::disabled();
 
         let status_msg = if has_cjk_font {
@@ -804,6 +821,7 @@ impl QmiApp {
             lang,
             tab: Tab::Live,
             band_tab: BandTab::Lte,
+            sim_slot,
             busy: false,
             connected: false,
             status_msg,
@@ -842,6 +860,34 @@ impl QmiApp {
         };
         app.send_cmd(WorkerCmd::RefreshSnapshot);
         app
+    }
+
+    fn switch_sim_slot(&mut self, slot: u8) {
+        let target = if slot == 2 { 2 } else { 1 };
+        if target == self.sim_slot {
+            return;
+        }
+        self.sim_slot = target;
+        self.snapshot = None;
+        self.cell_loc_cached = false;
+        self.prefs = None;
+        self.caps = None;
+        self.sel_lte_bands.clear();
+        self.sel_nr_sa_bands.clear();
+        self.sel_nr_nsa_bands.clear();
+        self.lte_cell_lock = None;
+        self.nr_cell_lock = None;
+        self.pending_quick_lock = None;
+        self.confirm_empty_band_lock = false;
+        let lang = self.lang;
+        self.set_ok(match lang {
+            Lang::Zh => format!("正在切换到 SIM {target}..."),
+            Lang::En => format!("Switching to SIM {target}..."),
+        });
+        self.send_cmd(WorkerCmd::SetSimSlot(target));
+        if matches!(self.tab, Tab::Mode | Tab::Bands) {
+            self.send_cmd(WorkerCmd::LoadCapsAndPrefs);
+        }
     }
 
     fn send_cmd(&mut self, cmd: WorkerCmd) {
@@ -1057,11 +1103,11 @@ impl QmiApp {
                     self.sel_nr_sa_bands = c.nr5g_bands.iter().copied().collect();
                     self.sel_nr_nsa_bands = c.nr5g_bands.iter().copied().collect();
                     self.caps = Some(c);
-                    self.set_ok(tr(
-                        lang,
-                        "已恢复硬件默认频段与自动模式",
-                        "Restored hardware default bands & Auto RAT",
-                    ));
+                    let slot = self.sim_slot;
+                    self.set_ok(match lang {
+                        Lang::Zh => format!("SIM {slot}: 已恢复硬件默认频段与自动模式"),
+                        Lang::En => format!("SIM {slot}: Restored hardware default bands & Auto RAT"),
+                    });
                     self.send_cmd(WorkerCmd::RefreshSnapshot);
                 }
                 WorkerEvent::Restored(Err(e)) => {
@@ -1232,6 +1278,11 @@ impl QmiApp {
                 }
             }
         }
+        ui.add_space(6.0);
+        let sim_labels = ["SIM 1", "SIM 2"];
+        if let Some(new_sim) = m3_segmented_bar(ui, &sim_labels, usize::from(self.sim_slot == 2), 34.0) {
+            self.switch_sim_slot((new_sim + 1) as u8);
+        }
     }
 
     fn ui_live(&mut self, ui: &mut egui::Ui, card_w: f32) {
@@ -1311,7 +1362,7 @@ impl QmiApp {
                     (format!("{pct}%"), c)
                 })
             };
-            let head_w = if badge.is_some() { (inner_w - 64.0).max(100.0) } else { inner_w };
+            let head_w = (inner_w - 72.0).max(100.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 ui.allocate_ui_with_layout(
@@ -1351,11 +1402,16 @@ impl QmiApp {
                         );
                     },
                 );
-                if let Some((b_txt, b_col)) = badge {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                        m3_badge(ui, &b_txt, b_col);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        let sim_col = if snap.sim_slot == 2 { WARN_COLOR } else { ACCENT };
+                        m3_badge(ui, &format!("SIM {}", snap.sim_slot), sim_col);
+                        if let Some((b_txt, b_col)) = badge {
+                            m3_badge(ui, &b_txt, b_col);
+                        }
                     });
-                }
+                });
             });
 
             // 3 equal-width M3 RF Signal Metric Tiles (RSRP / RSRQ / SINR)
@@ -2465,7 +2521,7 @@ impl QmiApp {
                 }
             }
             self.send_cmd(WorkerCmd::ApplyUpdate {
-                label: tr_rat_preset(lang, self.sel_rat).to_owned(),
+                label: format!("SIM {} · {}", self.sim_slot, tr_rat_preset(lang, self.sel_rat)),
                 update,
             });
         }
@@ -2605,8 +2661,8 @@ impl QmiApp {
             let cur_mode = self.prefs.as_ref().and_then(|p| p.mode_pref);
             let update = build_band_lock_update(&lte, &sa, &nsa, cur_mode, self.permanent);
             let label = match lang {
-                Lang::Zh => format!("锁频 ({} LTE, {} SA, {} NSA)", lte.len(), sa.len(), nsa.len()),
-                Lang::En => format!("Band lock ({} LTE, {} SA, {} NSA)", lte.len(), sa.len(), nsa.len()),
+                Lang::Zh => format!("SIM {} · 锁频 ({} LTE, {} SA, {} NSA)", self.sim_slot, lte.len(), sa.len(), nsa.len()),
+                Lang::En => format!("SIM {} · Band lock ({} LTE, {} SA, {} NSA)", self.sim_slot, lte.len(), sa.len(), nsa.len()),
             };
             self.send_cmd(WorkerCmd::ApplyUpdate { label, update });
         }
@@ -3364,7 +3420,7 @@ fn check_update_readback(update: &SelectionUpdate, actual: &SelectionPreferences
     mismatches
 }
 
-pub fn run() -> Result<(), eframe::Error> {
+pub fn run_with_sim(initial_sim_slot: u8) -> Result<(), eframe::Error> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Bixi QMI Menu")
@@ -3376,7 +3432,7 @@ pub fn run() -> Result<(), eframe::Error> {
     eframe::run_native(
         "Bixi QMI Menu",
         options,
-        Box::new(|cc| Ok(Box::new(QmiApp::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(QmiApp::new(cc, initial_sim_slot)))),
     )
 }
 

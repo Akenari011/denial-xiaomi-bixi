@@ -18,6 +18,7 @@ pub const GET_RF_BAND_INFO: u16 = 0x0031;
 pub const SET_SYSTEM_SELECTION_PREFERENCE: u16 = 0x0033;
 pub const GET_SYSTEM_SELECTION_PREFERENCE: u16 = 0x0034;
 pub const GET_CELL_LOCATION_INFO: u16 = 0x0043;
+pub const BIND_SUBSCRIPTION: u16 = 0x0045;
 pub const GET_SERVING_SYSTEM: u16 = 0x0024;
 pub const GET_SYSTEM_INFO: u16 = 0x004d;
 pub const GET_SIGNAL_INFO: u16 = 0x004f;
@@ -33,6 +34,10 @@ pub const NRCELL_TYPE_ARFCN: u32 = 1;
 pub const NRCELL_TYPE_NONE: u32 = 2;
 pub const NRCELL_TYPE_MULTI: u32 = 3;
 pub const NRCELL_TYPE_GNB: u32 = 4;
+
+// QMI NAS Bind Subscription (0x0045): TLV 0x01 is 1-byte enum (0 = primary, 1 = secondary).
+pub const SUBSCRIPTION_PRIMARY: u8 = 0;
+pub const SUBSCRIPTION_SECONDARY: u8 = 1;
 
 const TIMEOUT: Duration = Duration::from_secs(8);
 
@@ -259,6 +264,27 @@ pub fn decode_bcd_plmn(plmn: &[u8; 3]) -> (String, String) {
         format!("{}{}{}", d(plmn[2] & 0x0f), d(plmn[2] >> 4), d(mnc3))
     };
     (mcc, mnc)
+}
+
+/// Build a NAS Bind Subscription (0x0045) request (TLV 0x01 = 0 primary / 1 secondary).
+pub fn bind_subscription_request(subscription: u8) -> Message {
+    Message::request(BIND_SUBSCRIPTION).with(0x01, [subscription])
+}
+
+/// Bind a NAS client to the requested subscription enum (0 = SIM 1, 1 = SIM 2).
+pub fn bind_subscription(nas: &Client, subscription: u8) -> Result<(), Error> {
+    nas.call(bind_subscription_request(subscription), TIMEOUT)
+        .map(drop)
+}
+
+/// Bind a NAS client to SIM slot `1` (primary=0) or `2` (secondary=1).
+pub fn bind_subscription_for_slot(nas: &Client, slot: u8) -> Result<(), Error> {
+    let sub = match slot {
+        1 => SUBSCRIPTION_PRIMARY,
+        2 => SUBSCRIPTION_SECONDARY,
+        _ => return Err(Error::InvalidInput(format!("SIM slot must be 1 or 2, got {slot}"))),
+    };
+    bind_subscription(nas, sub)
 }
 
 // ---------------------------------------------------------------------------
@@ -2571,6 +2597,17 @@ mod tests {
         assert!(nr_cell_lock_pci_request(633984, 100, 25, 78).is_err());
         assert!(nr_cell_lock_pci_request(633984, 100, 30, 0).is_err());
         assert!(nr_cell_lock_arfcn_request(633984, 99).is_err());
+    }
+
+    #[test]
+    fn encodes_nas_bind_subscription_0x0045() {
+        let p = bind_subscription_request(SUBSCRIPTION_PRIMARY);
+        assert_eq!(p.id, 0x0045);
+        assert_eq!(p.tlv(0x01), Some(&[0u8][..]));
+
+        let s = bind_subscription_request(SUBSCRIPTION_SECONDARY);
+        assert_eq!(s.id, 0x0045);
+        assert_eq!(s.tlv(0x01), Some(&[1u8][..]));
     }
 
     #[test]

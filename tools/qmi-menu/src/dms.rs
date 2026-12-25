@@ -14,8 +14,34 @@ pub const GET_OPERATING_MODE: u16 = 0x002d;
 pub const GET_BAND_CAPABILITIES: u16 = 0x0045;
 /// Verified upstream libqmi ID for DMS Get Software Version (0x0054 is Bind Subscription).
 pub const GET_SW_VERSION: u16 = 0x0051;
+pub const BIND_SUBSCRIPTION: u16 = 0x0054;
+
+// QMI DMS Bind Subscription (0x0054): TLV 0x01 is u32 LE (1 = primary / SIM 1, 2 = secondary / SIM 2).
+pub const SUBSCRIPTION_PRIMARY: u32 = 1;
+pub const SUBSCRIPTION_SECONDARY: u32 = 2;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Build a DMS Bind Subscription (0x0054) request (TLV 0x01 = u32 LE 1 or 2).
+pub fn bind_subscription_request(subscription: u32) -> Message {
+    Message::request(BIND_SUBSCRIPTION).with(0x01, subscription.to_le_bytes())
+}
+
+/// Bind a DMS client to the requested subscription (1 = SIM 1, 2 = SIM 2).
+pub fn bind_subscription(dms: &Client, subscription: u32) -> Result<(), Error> {
+    dms.call(bind_subscription_request(subscription), TIMEOUT)
+        .map(drop)
+}
+
+/// Bind a DMS client to SIM slot `1` or `2`.
+pub fn bind_subscription_for_slot(dms: &Client, slot: u8) -> Result<(), Error> {
+    let sub = match slot {
+        1 => SUBSCRIPTION_PRIMARY,
+        2 => SUBSCRIPTION_SECONDARY,
+        _ => return Err(Error::InvalidInput(format!("SIM slot must be 1 or 2, got {slot}"))),
+    };
+    bind_subscription(dms, sub)
+}
 
 /// Read-only modem hardware and firmware version strings from DMS.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -260,5 +286,16 @@ mod tests {
         assert_eq!(parse_operating_mode(&msg), Some(0));
         assert_eq!(operating_mode_name(0), "Online");
         assert_eq!(operating_mode_name(1), "Low Power (Airplane)");
+    }
+
+    #[test]
+    fn encodes_dms_bind_subscription_0x0054() {
+        let p = bind_subscription_request(SUBSCRIPTION_PRIMARY);
+        assert_eq!(p.id, 0x0054);
+        assert_eq!(p.tlv(0x01), Some(&1u32.to_le_bytes()[..]));
+
+        let s = bind_subscription_request(SUBSCRIPTION_SECONDARY);
+        assert_eq!(s.id, 0x0054);
+        assert_eq!(s.tlv(0x01), Some(&2u32.to_le_bytes()[..]));
     }
 }

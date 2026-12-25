@@ -2,7 +2,7 @@
 //!
 //! Strictly read-only and manual-opt-in: never touches `/dev/rpmsg*`, never calls
 //! `RPMSG_CREATE_EPT_IOCTL`, never writes NV/MBN/EFS. On SM8750, publishes QRTR
-//! service `4097` (`CNTL=0`, `DATA=2`) and looks up `CMD=1` per `linux-msm/diag`
+//! service `4097` (`CNTL=0`, `DATA=2`, `DCI=4`) and looks up `CMD=1` per `linux-msm/diag`
 //! `router/peripheral-qrtr.c`. Waits for modem-initiated `FEATURE_MASK (8)` and
 //! `DIAG_ID (33)` handshake before sending read-only log masks.
 
@@ -20,6 +20,7 @@ pub const DIAG_QRTR_MODEM_BASE: u16 = 0;
 pub const DIAG_QRTR_INST_CNTL: u16 = 0;
 pub const DIAG_QRTR_INST_CMD: u16 = 1;
 pub const DIAG_QRTR_INST_DATA: u16 = 2;
+pub const DIAG_QRTR_INST_DCI: u16 = 4;
 
 pub const DIAG_DISABLED_REASON: &str = "DIAG off (manual QRTR 4097 toggle)";
 
@@ -207,7 +208,7 @@ impl DiagMonitor {
             handshake_done: false,
             permission_denied: false,
             transport: Some("QRTR 4097".to_owned()),
-            status: "Publishing QRTR 4097 (CNTL=0, DATA=2), waiting for modem...".to_owned(),
+            status: "Publishing QRTR 4097 (CNTL=0, DATA=2, DCI=4), waiting...".to_owned(),
             packets_seen: 0,
             last_capture: None,
             nr_neighbors: Vec::new(),
@@ -1240,6 +1241,7 @@ pub fn decode_diag_log_packet(pkt: &[u8], now_unix: u64) -> Option<DiagCapture> 
 
 struct DiagQrtrSession {
     cntl_peer: Option<Addr>,
+    data_peer: Option<Addr>,
     cmd_peer: Option<Addr>,
     agreed_features: u32,
     feature_done: bool,
@@ -1248,12 +1250,15 @@ struct DiagQrtrSession {
     diag_id: u8,
     next_diag_id: u32,
     diag_ids: Vec<(String, u32)>,
+    cntl_rx: u64,
+    last_cntl_cmd: Option<u32>,
 }
 
 impl Default for DiagQrtrSession {
     fn default() -> Self {
         Self {
             cntl_peer: None,
+            data_peer: None,
             cmd_peer: None,
             agreed_features: 0,
             feature_done: false,
@@ -1262,6 +1267,8 @@ impl Default for DiagQrtrSession {
             diag_id: 0,
             next_diag_id: 1, // DIAG_ID_APPS = 1; first assigned remote ID is 2.
             diag_ids: Vec::new(),
+            cntl_rx: 0,
+            last_cntl_cmd: None,
         }
     }
 }
@@ -1269,6 +1276,7 @@ impl Default for DiagQrtrSession {
 impl DiagQrtrSession {
     fn reset_cntl(&mut self) {
         self.cntl_peer = None;
+        self.data_peer = None;
         self.agreed_features = 0;
         self.feature_done = false;
         self.diag_id_done = false;
@@ -1276,6 +1284,55 @@ impl DiagQrtrSession {
         self.diag_id = 0;
         self.next_diag_id = 1;
         self.diag_ids.clear();
+    }
+
+    /// True only when a QRTR `PORT_CTRL` client notification targets our active CNTL peer.
+    fn matches_cntl_disconnect(&self, cmd: u32, client: Addr) -> bool {
+        match cmd {
+            qrtr::TYPE_BYE => self.cntl_peer.is_some_and(|p| p.node == client.node),
+            qrtr::TYPE_DEL_CLIENT => self.cntl_peer == Some(client),
+            _ => false,
+        }
+    }
+
+    /// True only when a QRTR `PORT_CTRL` client notification targets our active DATA peer / modem node.
+    fn matches_data_disconnect(&self, cmd: u32, client: Addr) -> bool {
+        match cmd {
+            qrtr::TYPE_BYE => self
+                .data_peer
+                .or(self.cntl_peer)
+                .is_some_and(|p| p.node == client.node),
+            qrtr::TYPE_DEL_CLIENT => {
+                self.data_peer == Some(client)
+                    || (self.data_peer.is_none() && self.cntl_peer == Some(client))
+            }
+            _ => false,
+        }
+    }
+
+    /// True only when a QRTR `PORT_CTRL` `TYPE_DEL_SERVER`/`TYPE_BYE` matches `cmd_peer`.
+    fn matches_cmd_server_gone(&self, cmd: u32, raw_ctrl: &[u8]) -> bool {
+        match cmd {
+            qrtr::TYPE_DEL_SERVER => qrtr::try_parse_raw_ctrl(raw_ctrl)
+                .is_some_and(|(_, _, _, srv_addr)| self.cmd_peer == Some(srv_addr)),
+            qrtr::TYPE_BYE => parse_qrtr_client_ctrl(raw_ctrl)
+                .is_some_and(|(_, client)| self.cmd_peer.is_some_and(|p| p.node == client.node)),
+            _ => false,
+        }
+    }
+
+    fn waiting_status(&self) -> String {
+        let cmd_s = if self.cmd_peer.is_some() { "yes" } else { "no" };
+        match self.last_cntl_cmd {
+            Some(cmd) => format!(
+                "Waiting QRTR 4097 (cntl_rx={}, cmd={cmd_s}, last_cmd={cmd})",
+                self.cntl_rx
+            ),
+            None => format!(
+                "Waiting QRTR 4097 (cntl_rx={}, cmd={cmd_s})",
+                self.cntl_rx
+            ),
+        }
     }
 
     fn assign_diag_id(&mut self, process_name: &str, version: u32, req_diag_id: u32) -> u32 {
@@ -1305,6 +1362,23 @@ impl DiagQrtrSession {
             true
         }
     }
+}
+
+/// Parse `struct qrtr_ctrl_pkt::client` (Linux `uapi/linux/qrtr.h:42-45`):
+/// `cmd` at bytes 0..4, `client.node` at bytes 4..8, `client.port` at bytes 8..12.
+/// Used for `QRTR_TYPE_BYE` (port=0) and `QRTR_TYPE_DEL_CLIENT`.
+pub fn parse_qrtr_client_ctrl(pkt: &[u8]) -> Option<(u32, Addr)> {
+    if pkt.len() < 12 {
+        return None;
+    }
+    let word = |i: usize| u32::from_le_bytes(pkt[i * 4..i * 4 + 4].try_into().unwrap());
+    Some((
+        word(0),
+        Addr {
+            node: word(1),
+            port: word(2),
+        },
+    ))
 }
 
 fn send_read_only_masks(
@@ -1406,9 +1480,19 @@ fn run_qrtr_diag_loop(stop: Arc<AtomicBool>, state: Arc<Mutex<DiagState>>) {
             return;
         }
     };
+    let dci_sock = match Socket::new() {
+        Ok(s) => s,
+        Err(e) => {
+            update_state(&state, |s| {
+                s.enabled = false;
+                s.status = format!("QRTR DCI socket failed: {e}");
+            });
+            return;
+        }
+    };
 
     // Follow linux-msm/diag router/peripheral-qrtr.c:317-320 exactly:
-    // publish CNTL(0) and DATA(2), lookup modem CMD(1), passing DIAG instance in `version`.
+    // publish CNTL(0), DATA(2), and DCI(4); lookup modem CMD(1), passing DIAG instance in `version`.
     if let Err(e) = cntl_sock.publish_raw(
         DIAG_QRTR_SERVICE_ID,
         DIAG_QRTR_MODEM_BASE + DIAG_QRTR_INST_CNTL,
@@ -1436,6 +1520,27 @@ fn run_qrtr_diag_loop(stop: Arc<AtomicBool>, state: Arc<Mutex<DiagState>>) {
         });
         return;
     }
+    if let Err(e) = dci_sock.publish_raw(
+        DIAG_QRTR_SERVICE_ID,
+        DIAG_QRTR_MODEM_BASE + DIAG_QRTR_INST_DCI,
+        0,
+    ) {
+        let _ = data_sock.unpublish_raw(
+            DIAG_QRTR_SERVICE_ID,
+            DIAG_QRTR_MODEM_BASE + DIAG_QRTR_INST_DATA,
+            0,
+        );
+        let _ = cntl_sock.unpublish_raw(
+            DIAG_QRTR_SERVICE_ID,
+            DIAG_QRTR_MODEM_BASE + DIAG_QRTR_INST_CNTL,
+            0,
+        );
+        update_state(&state, |s| {
+            s.enabled = false;
+            s.status = format!("QRTR publish DCI(4) failed: {e}");
+        });
+        return;
+    }
     let _ = cmd_sock.lookup_raw(
         DIAG_QRTR_SERVICE_ID,
         DIAG_QRTR_MODEM_BASE + DIAG_QRTR_INST_CMD,
@@ -1445,6 +1550,9 @@ fn run_qrtr_diag_loop(stop: Arc<AtomicBool>, state: Arc<Mutex<DiagState>>) {
     let mut session = DiagQrtrSession::default();
     let mut hdlc = HdlcDecoder::default();
     let mut buf = vec![0u8; 16384];
+    update_state(&state, |s| {
+        s.status = session.waiting_status();
+    });
 
     while !stop.load(Ordering::Relaxed) {
         let mut pfds = [
@@ -1463,8 +1571,13 @@ fn run_qrtr_diag_loop(stop: Arc<AtomicBool>, state: Arc<Mutex<DiagState>>) {
                 events: libc::POLLIN,
                 revents: 0,
             },
+            libc::pollfd {
+                fd: dci_sock.raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
         ];
-        // SAFETY: pfds points to 3 valid pollfd structs.
+        // SAFETY: pfds points to 4 valid pollfd structs.
         let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, 200) };
         if rc < 0 {
             let err = std::io::Error::last_os_error();
@@ -1481,23 +1594,35 @@ fn run_qrtr_diag_loop(stop: Arc<AtomicBool>, state: Arc<Mutex<DiagState>>) {
         if (pfds[0].revents & libc::POLLIN) != 0 {
             if let Ok((n, from)) = cntl_sock.recv_from(&mut buf) {
                 if from.port == qrtr::PORT_CTRL {
-                    if let Some((cmd, _, _, _)) = qrtr::try_parse_raw_ctrl(&buf[..n]) {
-                        if cmd == qrtr::TYPE_BYE || cmd == qrtr::TYPE_DEL_CLIENT {
+                    if let Some((cmd, client)) = parse_qrtr_client_ctrl(&buf[..n]) {
+                        if session.matches_cntl_disconnect(cmd, client) {
                             session.reset_cntl();
+                            let waiting = session.waiting_status();
                             update_state(&state, |s| {
                                 s.connected = false;
                                 s.handshake_done = false;
-                                s.status = "Modem disconnected, waiting on QRTR 4097...".to_owned();
+                                s.status = format!("Modem disconnected; {waiting}");
                             });
                         }
                     }
-                } else if n >= 8 {
+                } else if n > 0 {
+                    session.cntl_rx = session.cntl_rx.saturating_add(1);
                     session.cntl_peer = Some(from);
+                    let mut saw_known_step = false;
+                    if n < 8 {
+                        let waiting = session.waiting_status();
+                        update_state(&state, |s| {
+                            s.connected = true;
+                            s.status = format!("{waiting} (short={n}B)");
+                        });
+                    }
                     for sub in split_cntl_packets(&buf[..n]) {
                         let cmd = u32::from_le_bytes(sub[0..4].try_into().unwrap());
+                        session.last_cntl_cmd = Some(cmd);
                         match cmd {
                             DIAG_CNTL_CMD_FEATURE_MASK => {
                                 if let Some(modem_mask) = parse_cntl_feature_mask(sub) {
+                                    saw_known_step = true;
                                     let agreed = negotiate_feature_mask(
                                         modem_mask,
                                         session.cmd_peer.is_some(),
@@ -1509,7 +1634,8 @@ fn run_qrtr_diag_loop(stop: Arc<AtomicBool>, state: Arc<Mutex<DiagState>>) {
                                     update_state(&state, |s| {
                                         s.connected = true;
                                         s.status = format!(
-                                            "Handshake: FEATURE_MASK {agreed:#x} (waiting DIAG_ID)"
+                                            "Handshake: FEATURE_MASK {agreed:#x} (cntl_rx={}, wait DIAG_ID)",
+                                            session.cntl_rx
                                         );
                                     });
                                 }
@@ -1518,6 +1644,7 @@ fn run_qrtr_diag_loop(stop: Arc<AtomicBool>, state: Arc<Mutex<DiagState>>) {
                                 if let Some((ver, req_id, proc_name)) =
                                     parse_diag_id_req(sub, session.agreed_features)
                                 {
+                                    saw_known_step = true;
                                     let assigned = session.assign_diag_id(&proc_name, ver, req_id);
                                     session.diag_id = u8::try_from(assigned).unwrap_or(0);
                                     session.diag_id_done = true;
@@ -1526,7 +1653,8 @@ fn run_qrtr_diag_loop(stop: Arc<AtomicBool>, state: Arc<Mutex<DiagState>>) {
                                     update_state(&state, |s| {
                                         s.connected = true;
                                         s.status = format!(
-                                            "Handshake: DIAG_ID={assigned} ({proc_name})"
+                                            "Handshake: DIAG_ID={assigned} ({proc_name}, cntl_rx={})",
+                                            session.cntl_rx
                                         );
                                     });
                                 }
@@ -1534,8 +1662,26 @@ fn run_qrtr_diag_loop(stop: Arc<AtomicBool>, state: Arc<Mutex<DiagState>>) {
                             DIAG_CNTL_CMD_REGISTER
                             | DIAG_CNTL_CMD_NUM_PRESETS
                             | DIAG_CNTL_CMD_DEREGISTER => {}
-                            _ => {}
+                            other => {
+                                if !session.masks_sent {
+                                    let cmd_s = if session.cmd_peer.is_some() { "yes" } else { "no" };
+                                    update_state(&state, |s| {
+                                        s.connected = true;
+                                        s.status = format!(
+                                            "CNTL rx={} cmd={cmd_s} last_cmd={other}",
+                                            session.cntl_rx
+                                        );
+                                    });
+                                }
+                            }
                         }
+                    }
+                    if n >= 8 && !saw_known_step && !session.masks_sent {
+                        let waiting = session.waiting_status();
+                        update_state(&state, |s| {
+                            s.connected = true;
+                            s.status = waiting;
+                        });
                     }
 
                     if session.ready_for_masks() {
@@ -1565,14 +1711,16 @@ fn run_qrtr_diag_loop(stop: Arc<AtomicBool>, state: Arc<Mutex<DiagState>>) {
         if (pfds[1].revents & libc::POLLIN) != 0 {
             if let Ok((n, from)) = data_sock.recv_from(&mut buf) {
                 if from.port == qrtr::PORT_CTRL {
-                    if let Some((cmd, _, _, _)) = qrtr::try_parse_raw_ctrl(&buf[..n]) {
-                        if cmd == qrtr::TYPE_BYE || cmd == qrtr::TYPE_DEL_CLIENT {
+                    if let Some((cmd, client)) = parse_qrtr_client_ctrl(&buf[..n]) {
+                        if session.matches_data_disconnect(cmd, client) {
+                            session.data_peer = None;
                             update_state(&state, |s| {
                                 s.connected = false;
                             });
                         }
                     }
                 } else if n > 0 {
+                    session.data_peer = Some(from);
                     apply_data_chunk(&buf[..n], &mut hdlc, &state);
                 }
             }
@@ -1595,10 +1743,23 @@ fn run_qrtr_diag_loop(stop: Arc<AtomicBool>, state: Arc<Mutex<DiagState>>) {
                                         hdlc_encode(&log_cmd)
                                     };
                                     let _ = cmd_sock.send_to(&framed, addr);
+                                } else {
+                                    let waiting = session.waiting_status();
+                                    update_state(&state, |s| {
+                                        s.status = waiting;
+                                    });
                                 }
                             }
-                            qrtr::TYPE_DEL_SERVER | qrtr::TYPE_BYE => {
+                            qrtr::TYPE_DEL_SERVER | qrtr::TYPE_BYE
+                                if session.matches_cmd_server_gone(cmd, &buf[..n]) =>
+                            {
                                 session.cmd_peer = None;
+                                if !session.masks_sent {
+                                    let waiting = session.waiting_status();
+                                    update_state(&state, |s| {
+                                        s.status = waiting;
+                                    });
+                                }
                             }
                             _ => {}
                         }
@@ -1608,12 +1769,22 @@ fn run_qrtr_diag_loop(stop: Arc<AtomicBool>, state: Arc<Mutex<DiagState>>) {
                 }
             }
         }
+
+        // 4) DCI socket: drain traffic silently (published solely to match diag-router).
+        if (pfds[3].revents & libc::POLLIN) != 0 {
+            let _ = dci_sock.recv_from(&mut buf);
+        }
     }
 
     // Always unpublish and remove lookup on clean stop.
     let _ = cmd_sock.remove_lookup_raw(
         DIAG_QRTR_SERVICE_ID,
         DIAG_QRTR_MODEM_BASE + DIAG_QRTR_INST_CMD,
+        0,
+    );
+    let _ = dci_sock.unpublish_raw(
+        DIAG_QRTR_SERVICE_ID,
+        DIAG_QRTR_MODEM_BASE + DIAG_QRTR_INST_DCI,
         0,
     );
     let _ = data_sock.unpublish_raw(
@@ -1904,5 +2075,83 @@ mod tests {
         assert!(st.last_capture.is_none());
         assert!(st.nr_neighbors.is_empty());
         assert_eq!(st.status, DIAG_DISABLED_REASON);
+    }
+
+    #[test]
+    fn ignores_unrelated_qrtr_del_client_and_bye_and_matches_exact_peer() {
+        assert_eq!(DIAG_QRTR_INST_DCI, 4);
+
+        let modem_cntl = Addr { node: 3, port: 42 };
+        let modem_data = Addr { node: 3, port: 43 };
+        let modem_cmd = Addr { node: 3, port: 44 };
+
+        let mut sess = DiagQrtrSession {
+            cntl_peer: Some(modem_cntl),
+            data_peer: Some(modem_data),
+            cmd_peer: Some(modem_cmd),
+            agreed_features: DIAG_FEATURE_FEATURE_MASK_SUPPORT,
+            feature_done: true,
+            diag_id_done: true,
+            masks_sent: true,
+            diag_id: 2,
+            cntl_rx: 2,
+            last_cntl_cmd: Some(DIAG_CNTL_CMD_DIAG_ID),
+            ..DiagQrtrSession::default()
+        };
+
+        // Unrelated local temporary QMI socket closing (struct qrtr_ctrl_pkt::client layout).
+        let unrelated_del = qrtr::build_ctrl_packet(qrtr::TYPE_DEL_CLIENT, 1, 0x4005, 0, 0);
+        let (cmd, client) = parse_qrtr_client_ctrl(&unrelated_del).unwrap();
+        assert_eq!(cmd, qrtr::TYPE_DEL_CLIENT);
+        assert_eq!(client, Addr { node: 1, port: 0x4005 });
+        assert!(!sess.matches_cntl_disconnect(cmd, client));
+        assert!(!sess.matches_data_disconnect(cmd, client));
+
+        // Different port on the modem node must NOT reset CNTL/DATA.
+        let other_modem_port = qrtr::build_ctrl_packet(qrtr::TYPE_DEL_CLIENT, 3, 99, 0, 0);
+        let (cmd, client) = parse_qrtr_client_ctrl(&other_modem_port).unwrap();
+        assert!(!sess.matches_cntl_disconnect(cmd, client));
+        assert!(!sess.matches_data_disconnect(cmd, client));
+        assert!(sess.feature_done && sess.diag_id_done && sess.masks_sent);
+
+        // Unrelated node BYE must NOT reset CNTL/DATA/CMD.
+        let other_bye = qrtr::build_ctrl_packet(qrtr::TYPE_BYE, 7, 0, 0, 0);
+        let (cmd, client) = parse_qrtr_client_ctrl(&other_bye).unwrap();
+        assert!(!sess.matches_cntl_disconnect(cmd, client));
+        assert!(!sess.matches_data_disconnect(cmd, client));
+        assert!(!sess.matches_cmd_server_gone(cmd, &other_bye));
+
+        // Unrelated DEL_SERVER must NOT clear cmd_peer.
+        let other_del_srv = qrtr::build_ctrl_packet(qrtr::TYPE_DEL_SERVER, 4097, 1, 3, 999);
+        assert!(!sess.matches_cmd_server_gone(qrtr::TYPE_DEL_SERVER, &other_del_srv));
+        let matching_del_srv = qrtr::build_ctrl_packet(qrtr::TYPE_DEL_SERVER, 4097, 1, 3, 44);
+        assert!(sess.matches_cmd_server_gone(qrtr::TYPE_DEL_SERVER, &matching_del_srv));
+
+        // Exact modem CNTL DEL_CLIENT and modem node BYE MUST match.
+        let exact_del_cntl = qrtr::build_ctrl_packet(qrtr::TYPE_DEL_CLIENT, 3, 42, 0, 0);
+        let (cmd, client) = parse_qrtr_client_ctrl(&exact_del_cntl).unwrap();
+        assert!(sess.matches_cntl_disconnect(cmd, client));
+        assert!(!sess.matches_data_disconnect(cmd, client));
+
+        let exact_del_data = qrtr::build_ctrl_packet(qrtr::TYPE_DEL_CLIENT, 3, 43, 0, 0);
+        let (cmd, client) = parse_qrtr_client_ctrl(&exact_del_data).unwrap();
+        assert!(sess.matches_data_disconnect(cmd, client));
+
+        let modem_bye = qrtr::build_ctrl_packet(qrtr::TYPE_BYE, 3, 0, 0, 0);
+        let (cmd, client) = parse_qrtr_client_ctrl(&modem_bye).unwrap();
+        assert!(sess.matches_cntl_disconnect(cmd, client));
+        assert!(sess.matches_data_disconnect(cmd, client));
+        assert!(sess.matches_cmd_server_gone(cmd, &modem_bye));
+
+        let status = sess.waiting_status();
+        assert!(status.contains("cntl_rx=2"));
+        assert!(status.contains("cmd=yes"));
+        assert!(status.contains("last_cmd=33"));
+
+        sess.reset_cntl();
+        assert_eq!(sess.cntl_peer, None);
+        assert_eq!(sess.data_peer, None);
+        assert!(!sess.feature_done && !sess.diag_id_done && !sess.masks_sent);
+        assert!(sess.waiting_status().contains("cntl_rx=2, cmd=yes, last_cmd=33"));
     }
 }

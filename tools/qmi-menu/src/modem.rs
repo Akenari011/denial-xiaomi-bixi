@@ -61,6 +61,7 @@ fn strip_rat_prefix(s: &str) -> &str {
 /// Complete live network diagnostic snapshot.
 #[derive(Clone, Debug)]
 pub struct NetworkSnapshot {
+    pub sim_slot: u8,
     pub timestamp_unix: u64,
     pub host_info: HostSystemInfo,
     pub device_info: Option<ModemDeviceInfo>,
@@ -317,6 +318,7 @@ pub fn format_snapshot(snap: &NetworkSnapshot) -> String {
     let (shown_tech, nr_state) = snap.effective_tech();
     let mut s = String::new();
     s.push_str("=== BIXI QMI DIAGNOSTIC REPORT ===\n");
+    s.push_str(&format!("Active SIM Slot : SIM {}\n", snap.sim_slot));
     s.push_str(&format!("Timestamp (unix): {}\n", snap.timestamp_unix));
     if let Some(m) = snap.operating_mode {
         s.push_str(&format!("Modem Mode      : {} ({m})\n", dms::operating_mode_name(m)));
@@ -808,19 +810,55 @@ pub fn format_prefs(p: &SelectionPreferences) -> String {
 
 /// Live QRTR connection holding DMS and NAS service clients.
 pub struct ModemSession {
+    sim_slot: u8,
     nas: Client,
     dms: Option<Client>,
+    bind_warnings: Vec<String>,
 }
 
 impl ModemSession {
     pub fn connect() -> Result<Self, Error> {
+        Self::connect_for_slot(1)
+    }
+
+    /// Connect NAS & DMS clients bound to SIM slot `1` (primary) or `2` (secondary).
+    /// Gracefully records a warning instead of failing if subscription binding is unsupported.
+    pub fn connect_for_slot(slot: u8) -> Result<Self, Error> {
+        if slot != 1 && slot != 2 {
+            return Err(Error::InvalidInput(format!("SIM slot must be 1 or 2, got {slot}")));
+        }
         let nas = Client::connect(service::NAS, LOOKUP_TIMEOUT)?;
         let dms = Client::connect(service::DMS, LOOKUP_TIMEOUT).ok();
-        Ok(Self { nas, dms })
+        let mut bind_warnings = Vec::new();
+        if let Err(e) = nas::bind_subscription_for_slot(&nas, slot) {
+            bind_warnings.push(format!("NAS bind SIM {slot} (0x0045): {e}"));
+        }
+        if let Some(ref d) = dms {
+            if let Err(e) = dms::bind_subscription_for_slot(d, slot) {
+                bind_warnings.push(format!("DMS bind SIM {slot} (0x0054): {e}"));
+            }
+        }
+        Ok(Self {
+            sim_slot: slot,
+            nas,
+            dms,
+            bind_warnings,
+        })
+    }
+
+    pub fn sim_slot(&self) -> u8 {
+        self.sim_slot
+    }
+
+    /// Switch active SIM slot by re-opening and re-binding NAS/DMS clients for the new slot.
+    pub fn set_sim_slot(&mut self, slot: u8) -> Result<(), Error> {
+        let next = Self::connect_for_slot(slot)?;
+        *self = next;
+        Ok(())
     }
 
     pub fn query_snapshot(&self) -> Result<NetworkSnapshot, Error> {
-        let mut warnings = Vec::new();
+        let mut warnings = self.bind_warnings.clone();
         let host_info = sysinfo::collect_host_info();
         let (operating_mode, device_info) = match &self.dms {
             Some(d) => {
@@ -870,7 +908,7 @@ impl ModemSession {
                 None
             }
         };
-        let wds_info = Some(wds::query_session_info());
+        let wds_info = Some(wds::query_wds_info_for_slot(self.sim_slot));
         let signal = match nas::get_signal_info(&self.nas) {
             Ok(sig) => sig,
             Err(e) => {
@@ -894,6 +932,7 @@ impl ModemSession {
         };
 
         Ok(NetworkSnapshot {
+            sim_slot: self.sim_slot,
             timestamp_unix: unix_now(),
             host_info,
             device_info,
@@ -1038,6 +1077,7 @@ mod tests {
     #[test]
     fn formatted_diag_is_pure_ascii() {
         let snap = NetworkSnapshot {
+            sim_slot: 1,
             timestamp_unix: 1_766_000_000,
             host_info: HostSystemInfo {
                 kernel_release: Some("7.3.7-bixi".to_owned()),
@@ -1235,6 +1275,7 @@ mod tests {
         };
         let text = format_snapshot(&snap);
         assert!(text.is_ascii(), "diag report must be pure ASCII");
+        assert!(text.contains("Active SIM Slot : SIM 1"));
         assert!(text.contains("China Telecom"));
         assert!(text.contains("NR n78"));
         assert!(text.contains("NR 100 MHz"));
@@ -1269,6 +1310,7 @@ mod tests {
     #[test]
     fn effective_cell_summary_falls_back_to_rf_band_sysinfo_and_serving() {
         let snap = NetworkSnapshot {
+            sim_slot: 1,
             timestamp_unix: 1_766_000_000,
             host_info: HostSystemInfo::default(),
             device_info: None,
@@ -1338,6 +1380,7 @@ mod tests {
     #[test]
     fn effective_carriers_fuses_nr_ca_from_arfcn_list() {
         let snap = NetworkSnapshot {
+            sim_slot: 2,
             timestamp_unix: 1_766_000_000,
             host_info: HostSystemInfo::default(),
             device_info: None,

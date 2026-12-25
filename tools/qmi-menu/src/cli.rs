@@ -54,8 +54,8 @@ pub fn help_text() -> &'static str {
 USAGE:
   bixi-qmi-menu                          Launch touch Wayland GUI
   bixi-qmi-menu --gui                    Launch touch Wayland GUI
-  bixi-qmi-menu status                   Show live network status & signal
-  bixi-qmi-menu prefs                    Show current System Selection Preferences
+  bixi-qmi-menu status [--sim <1|2>]      Show live network status & signal
+  bixi-qmi-menu prefs [--sim <1|2>]       Show current System Selection Preferences
   bixi-qmi-menu set-mode <preset> [opts] Set RAT/NR/domain preferences
       presets: auto | nr-only | nr-lte | lte-only
       --nr <sa+nsa|sa|nsa>
@@ -74,6 +74,7 @@ USAGE:
       example: bixi-qmi-menu raw 0x03 0x0033 0x17:00 0x21:02000000
   bixi-qmi-menu -h | --help              Show this help
   bixi-qmi-menu -V | --version           Show version
+  Global flag: --sim <1|2> (or env SIM=1|2) selects active SIM slot (default: 1).
 "
 }
 
@@ -102,6 +103,50 @@ fn parse_usage(s: &str) -> Result<u32, Error> {
         "voice" | "voice-centric" => Ok(nas::USAGE_VOICE_CENTRIC),
         _ => Err(Error::InvalidInput(format!("unknown usage setting '{s}'"))),
     }
+}
+
+pub fn parse_sim_slot(s: &str) -> Result<u8, Error> {
+    match s.trim() {
+        "1" => Ok(1),
+        "2" => Ok(2),
+        other => Err(Error::InvalidInput(format!("invalid SIM slot '{other}' (expected 1 or 2)"))),
+    }
+}
+
+pub fn resolve_sim_slot(cli_slot: Option<u8>) -> Result<u8, Error> {
+    if let Some(slot) = cli_slot {
+        return match slot {
+            1 | 2 => Ok(slot),
+            _ => Err(Error::InvalidInput(format!("invalid SIM slot '{slot}' (expected 1 or 2)"))),
+        };
+    }
+    match std::env::var("SIM") {
+        Ok(val) if !val.trim().is_empty() => parse_sim_slot(&val),
+        _ => Ok(1),
+    }
+}
+
+pub fn parse_args_with_sim(args: &[String]) -> Result<(Command, Option<u8>), Error> {
+    let mut filtered = Vec::with_capacity(args.len());
+    let mut sim_slot = None;
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--sim" {
+            let v = args
+                .get(i + 1)
+                .ok_or_else(|| Error::InvalidInput("missing --sim value (1 or 2)".to_owned()))?;
+            sim_slot = Some(parse_sim_slot(v)?);
+            i += 2;
+        } else if let Some(v) = args[i].strip_prefix("--sim=") {
+            sim_slot = Some(parse_sim_slot(v)?);
+            i += 1;
+        } else {
+            filtered.push(args[i].clone());
+            i += 1;
+        }
+    }
+    let cmd = parse_args(&filtered)?;
+    Ok((cmd, sim_slot))
 }
 
 pub fn parse_args(args: &[String]) -> Result<Command, Error> {
@@ -281,6 +326,11 @@ pub fn parse_args(args: &[String]) -> Result<Command, Error> {
 }
 
 pub fn run_command(cmd: Command) -> Result<(), Error> {
+    let sim_slot = resolve_sim_slot(None)?;
+    run_command_for_slot(cmd, sim_slot)
+}
+
+pub fn run_command_for_slot(cmd: Command, sim_slot: u8) -> Result<(), Error> {
     match cmd {
         Command::Gui => Ok(()),
         Command::Help => {
@@ -292,13 +342,13 @@ pub fn run_command(cmd: Command) -> Result<(), Error> {
             Ok(())
         }
         Command::Status => {
-            let session = ModemSession::connect()?;
+            let session = ModemSession::connect_for_slot(sim_slot)?;
             let snap = session.query_snapshot()?;
             print!("{}", format_snapshot(&snap));
             Ok(())
         }
         Command::Prefs => {
-            let session = ModemSession::connect()?;
+            let session = ModemSession::connect_for_slot(sim_slot)?;
             let prefs = session.query_prefs()?;
             print!("{}", format_prefs(&prefs));
             Ok(())
@@ -311,7 +361,7 @@ pub fn run_command(cmd: Command) -> Result<(), Error> {
             usage_setting,
             permanent,
         } => {
-            let session = ModemSession::connect()?;
+            let session = ModemSession::connect_for_slot(sim_slot)?;
             let mut update = SelectionUpdate {
                 mode_pref: Some(preset.mode_mask()),
                 service_domain,
@@ -347,7 +397,7 @@ pub fn run_command(cmd: Command) -> Result<(), Error> {
             Ok(())
         }
         Command::Restore { permanent } => {
-            let session = ModemSession::connect()?;
+            let session = ModemSession::connect_for_slot(sim_slot)?;
             let caps = session.restore_defaults(permanent)?;
             println!(
                 "Restored Auto RAT and hardware defaults ({} LTE, {} NR5G bands, {})",
@@ -358,7 +408,7 @@ pub fn run_command(cmd: Command) -> Result<(), Error> {
             Ok(())
         }
         Command::CellLockStatus => {
-            let session = ModemSession::connect()?;
+            let session = ModemSession::connect_for_slot(sim_slot)?;
             match session.query_lte_cell_lock() {
                 Ok(lte) if lte.entries.is_empty() => println!("LTE Cell Lock : unlocked"),
                 Ok(lte) => {
@@ -394,13 +444,13 @@ pub fn run_command(cmd: Command) -> Result<(), Error> {
             Ok(())
         }
         Command::LockLte { earfcn, pci } => {
-            let session = ModemSession::connect()?;
+            let session = ModemSession::connect_for_slot(sim_slot)?;
             session.lock_lte_cell(earfcn, pci)?;
             println!("Locked LTE cell: EARFCN={earfcn} PCI={pci}");
             Ok(())
         }
         Command::LockNr { arfcn, pci, scs_khz, band } => {
-            let session = ModemSession::connect()?;
+            let session = ModemSession::connect_for_slot(sim_slot)?;
             if let (Some(p), Some(b)) = (pci, band) {
                 session.lock_nr_cell_pci(arfcn, p, scs_khz, b)?;
                 println!("Locked NR cell: ARFCN={arfcn} PCI={p} SCS={scs_khz}kHz Band=n{b}");
@@ -411,7 +461,7 @@ pub fn run_command(cmd: Command) -> Result<(), Error> {
             Ok(())
         }
         Command::UnlockCell { lte, nr } => {
-            let session = ModemSession::connect()?;
+            let session = ModemSession::connect_for_slot(sim_slot)?;
             if lte {
                 session.clear_lte_cell_lock()?;
                 println!("LTE cell lock cleared.");
@@ -497,5 +547,11 @@ mod tests {
         assert_eq!(parse_args(&s(&["unlock-cell", "lte"])).unwrap(), Command::UnlockCell { lte: true, nr: false });
         assert_eq!(parse_args(&s(&["unlock-cell", "nr"])).unwrap(), Command::UnlockCell { lte: false, nr: true });
         assert!(parse_args(&s(&["unlock-cell", "gsm"])).is_err());
+
+        assert_eq!(parse_args_with_sim(&s(&["status", "--sim", "2"])).unwrap(), (Command::Status, Some(2)));
+        assert_eq!(parse_args_with_sim(&s(&["--sim", "1", "prefs"])).unwrap(), (Command::Prefs, Some(1)));
+        assert_eq!(parse_args_with_sim(&s(&["status", "--sim=2"])).unwrap(), (Command::Status, Some(2)));
+        assert!(parse_args_with_sim(&s(&["status", "--sim", "3"])).is_err());
+        assert!(parse_args_with_sim(&s(&["status", "--sim"])).is_err());
     }
 }

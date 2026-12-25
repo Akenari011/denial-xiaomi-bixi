@@ -82,6 +82,16 @@ pub const ENDPOINT_EMBEDDED: u32 = 4;
 pub const DEFAULT_IFACE: u32 = 1;
 pub const DEFAULT_MUX_ID: u8 = 1;
 pub const SUBSCRIPTION_PRIMARY: u32 = 1;
+pub const SUBSCRIPTION_SECONDARY: u32 = 2;
+
+/// Map SIM slot (`1` or `2`) to `(mux_id, subscription)` matching dmail DSDS (`rmnet_data0/1`).
+pub fn slot_mux_and_subscription(slot: u8) -> (u8, u32) {
+    if slot == 2 {
+        (2, SUBSCRIPTION_SECONDARY)
+    } else {
+        (DEFAULT_MUX_ID, SUBSCRIPTION_PRIMARY)
+    }
+}
 
 const MAX_PROFILE_SCAN: usize = 16;
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
@@ -812,22 +822,29 @@ pub fn qos_bind_subscription_request(subscription: u32) -> Message {
     Message::request(QOS_BIND_SUBSCRIPTION).with(0x01, subscription.to_le_bytes())
 }
 
-fn bind_wds_client(wds: &Client, ip_family: u8, label: &str, diag: &mut Vec<String>) -> (bool, bool) {
+fn bind_wds_client(
+    wds: &Client,
+    mux_id: u8,
+    subscription: u32,
+    ip_family: u8,
+    label: &str,
+    diag: &mut Vec<String>,
+) -> (bool, bool) {
     let mux_res = wds.call(
-        bind_mux_request(ENDPOINT_EMBEDDED, DEFAULT_IFACE, DEFAULT_MUX_ID),
+        bind_mux_request(ENDPOINT_EMBEDDED, DEFAULT_IFACE, mux_id),
         TIMEOUT,
     );
     let mux_ok = mux_res.is_ok();
     diag.push(match mux_res {
-        Ok(_) => format!("{label} 0x00A2(ep={ENDPOINT_EMBEDDED},if={DEFAULT_IFACE},mux={DEFAULT_MUX_ID}): OK"),
-        Err(e) => format!("{label} 0x00A2(ep={ENDPOINT_EMBEDDED},if={DEFAULT_IFACE},mux={DEFAULT_MUX_ID}): {e}"),
+        Ok(_) => format!("{label} 0x00A2(ep={ENDPOINT_EMBEDDED},if={DEFAULT_IFACE},mux={mux_id}): OK"),
+        Err(e) => format!("{label} 0x00A2(ep={ENDPOINT_EMBEDDED},if={DEFAULT_IFACE},mux={mux_id}): {e}"),
     });
 
-    let sub_res = wds.call(bind_subscription_request(SUBSCRIPTION_PRIMARY), TIMEOUT);
+    let sub_res = wds.call(bind_subscription_request(subscription), TIMEOUT);
     let sub_ok = sub_res.is_ok();
     diag.push(match sub_res {
-        Ok(_) => format!("{label} 0x00AF(sub={SUBSCRIPTION_PRIMARY}): OK"),
-        Err(e) => format!("{label} 0x00AF(sub={SUBSCRIPTION_PRIMARY}): {e}"),
+        Ok(_) => format!("{label} 0x00AF(sub={subscription}): OK"),
+        Err(e) => format!("{label} 0x00AF(sub={subscription}): {e}"),
     });
 
     let fam_res = wds.call(set_ip_family_request(ip_family), TIMEOUT);
@@ -1094,7 +1111,7 @@ fn query_profile_info(wds: &Client, info: &mut WdsSessionInfo, notes: &mut Vec<S
     }
 }
 
-fn query_qos_service(info: &mut WdsSessionInfo) {
+fn query_qos_service(info: &mut WdsSessionInfo, mux_id: u8, subscription: u32) {
     let qos = match Client::connect(service::QOS, Duration::from_millis(800)) {
         Ok(c) => c,
         Err(e) => {
@@ -1104,23 +1121,23 @@ fn query_qos_service(info: &mut WdsSessionInfo) {
     };
 
     let mux_res = qos.call(
-        qos_bind_mux_request(ENDPOINT_EMBEDDED, DEFAULT_IFACE, DEFAULT_MUX_ID),
+        qos_bind_mux_request(ENDPOINT_EMBEDDED, DEFAULT_IFACE, mux_id),
         Duration::from_secs(2),
     );
     let mux_ok = mux_res.is_ok();
     info.diagnostics.push(match mux_res {
-        Ok(_) => format!("QOS 0x002B(ep={ENDPOINT_EMBEDDED},if={DEFAULT_IFACE},mux={DEFAULT_MUX_ID}): OK"),
-        Err(e) => format!("QOS 0x002B(ep={ENDPOINT_EMBEDDED},if={DEFAULT_IFACE},mux={DEFAULT_MUX_ID}): {e}"),
+        Ok(_) => format!("QOS 0x002B(ep={ENDPOINT_EMBEDDED},if={DEFAULT_IFACE},mux={mux_id}): OK"),
+        Err(e) => format!("QOS 0x002B(ep={ENDPOINT_EMBEDDED},if={DEFAULT_IFACE},mux={mux_id}): {e}"),
     });
 
     let sub_res = qos.call(
-        qos_bind_subscription_request(SUBSCRIPTION_PRIMARY),
+        qos_bind_subscription_request(subscription),
         Duration::from_secs(2),
     );
     let sub_ok = sub_res.is_ok();
     info.diagnostics.push(match sub_res {
-        Ok(_) => format!("QOS 0x002D(sub={SUBSCRIPTION_PRIMARY}): OK"),
-        Err(e) => format!("QOS 0x002D(sub={SUBSCRIPTION_PRIMARY}): {e}"),
+        Ok(_) => format!("QOS 0x002D(sub={subscription}): OK"),
+        Err(e) => format!("QOS 0x002D(sub={subscription}): {e}"),
     });
     info.qos_bound = mux_ok || sub_ok;
 
@@ -1153,6 +1170,12 @@ fn query_qos_service(info: &mut WdsSessionInfo) {
 /// data bearer tech (0x0044), default/active profile settings (0x0049/0x002A/0x002B),
 /// and bound QMI QoS (0x04) status (0x002B/0x002D/0x002E/0x0027).
 pub fn query_session_info() -> WdsSessionInfo {
+    query_wds_info_for_slot(1)
+}
+
+/// Slot-aware read-only WDS/QoS query (`slot=1` -> mux=1/sub=1, `slot=2` -> mux=2/sub=2).
+pub fn query_wds_info_for_slot(slot: u8) -> WdsSessionInfo {
+    let (mux_id, subscription) = slot_mux_and_subscription(slot);
     let wds4 = match Client::connect(service::WDS, LOOKUP_TIMEOUT) {
         Ok(c) => c,
         Err(e) => {
@@ -1167,8 +1190,15 @@ pub fn query_session_info() -> WdsSessionInfo {
     let mut info = WdsSessionInfo::default();
     let mut notes = Vec::new();
 
-    // 1) Bound IPv4 WDS probe (matches dmail on bixi: ep=4, iface=1, mux=1, sub=1, fam=4).
-    let (b4_ok, f4_ok) = bind_wds_client(&wds4, IP_FAMILY_IPV4, "WDSv4", &mut info.diagnostics);
+    // 1) Bound IPv4 WDS probe (matches dmail DSDS on bixi: ep=4, iface=1, mux=1|2, sub=1|2, fam=4).
+    let (b4_ok, f4_ok) = bind_wds_client(
+        &wds4,
+        mux_id,
+        subscription,
+        IP_FAMILY_IPV4,
+        "WDSv4",
+        &mut info.diagnostics,
+    );
     if b4_ok {
         info.bound = true;
     }
@@ -1179,7 +1209,14 @@ pub fn query_session_info() -> WdsSessionInfo {
 
     // 2) Separate bound IPv6 WDS client probe (captures IPv6-only or dual-stack session/rates).
     if let Ok(wds6) = Client::connect(service::WDS, LOOKUP_TIMEOUT) {
-        let (b6_ok, f6_ok) = bind_wds_client(&wds6, IP_FAMILY_IPV6, "WDSv6", &mut info.diagnostics);
+        let (b6_ok, f6_ok) = bind_wds_client(
+            &wds6,
+            mux_id,
+            subscription,
+            IP_FAMILY_IPV6,
+            "WDSv6",
+            &mut info.diagnostics,
+        );
         if b6_ok {
             info.bound = true;
         }
@@ -1200,7 +1237,7 @@ pub fn query_session_info() -> WdsSessionInfo {
     query_profile_info(&wds4, &mut info, &mut notes);
 
     // 5) Bound QMI QoS (0x04) status (verified upstream libqmi messages only).
-    query_qos_service(&mut info);
+    query_qos_service(&mut info, mux_id, subscription);
 
     if !notes.is_empty() {
         info.note = Some(notes.join("; "));
@@ -1372,6 +1409,23 @@ mod tests {
             .with_ok_result()
             .with(0x10, 1u32.to_le_bytes());
         assert_eq!(parse_qos_bind_subscription(&qsub_reply), Some(1));
+
+        // Dual-SIM slot mapping: SIM 1 -> (mux=1, sub=1), SIM 2 -> (mux=2, sub=2).
+        assert_eq!(slot_mux_and_subscription(1), (1, 1));
+        assert_eq!(slot_mux_and_subscription(2), (2, 2));
+        let (mux2, sub2) = slot_mux_and_subscription(2);
+        let wds_mux2 = bind_mux_request(ENDPOINT_EMBEDDED, DEFAULT_IFACE, mux2);
+        assert_eq!(wds_mux2.id, 0x00a2);
+        assert_eq!(wds_mux2.tlv(0x11), Some(&[2][..]));
+        let wds_sub2 = bind_subscription_request(sub2);
+        assert_eq!(wds_sub2.id, 0x00af);
+        assert_eq!(wds_sub2.tlv(0x01), Some(&2u32.to_le_bytes()[..]));
+        let qos_mux2 = qos_bind_mux_request(ENDPOINT_EMBEDDED, DEFAULT_IFACE, mux2);
+        assert_eq!(qos_mux2.id, 0x002b);
+        assert_eq!(qos_mux2.tlv(0x11), Some(&[2][..]));
+        let qos_sub2 = qos_bind_subscription_request(sub2);
+        assert_eq!(qos_sub2.id, 0x002d);
+        assert_eq!(qos_sub2.tlv(0x01), Some(&2u32.to_le_bytes()[..]));
     }
 
     #[test]
