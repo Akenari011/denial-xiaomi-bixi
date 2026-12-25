@@ -18,7 +18,7 @@ use bixi_qmi_menu::bands::{
     bands_to_mask_words, dl_bandwidth_name, rat_mode, COMMON_LTE_BANDS, COMMON_NR_BANDS, NrMode,
     RatPreset,
 };
-use bixi_qmi_menu::diag::DiagMonitor;
+use bixi_qmi_menu::diag::{DiagMonitor, NrNeighborCell};
 use bixi_qmi_menu::dms::BandCapabilities;
 use bixi_qmi_menu::modem::{self, diag_default_path, format_snapshot, ModemSession, NetworkSnapshot};
 use bixi_qmi_menu::nas::{self, Nr5gState, SelectionPreferences, SelectionUpdate};
@@ -1452,6 +1452,7 @@ impl QmiApp {
 
         // 3) Neighbor Cells Card (compact, clean, no protocol clutter)
         ui.add_space(12.0);
+        let ds = self.diag_monitor.snapshot();
         card(ui, card_w, |ui| {
             section_title(ui, tr(lang, "邻区信息", "Neighbor Cells"));
             let intra_count = snap
@@ -1476,12 +1477,58 @@ impl QmiApp {
                 .as_ref()
                 .and_then(|a| a.nr_neighbor.as_ref());
             let nr_count = nr_arfcns.map_or(0, |v| v.len());
+            let nr_diag_count = ds.nr_neighbors.len();
 
             let summary = match lang {
-                Lang::Zh => format!("LTE 同频 {intra_count} · 异频 {inter_count} · NR 频点 {nr_count}"),
-                Lang::En => format!("LTE intra {intra_count} · inter {inter_count} · NR ARFCN {nr_count}"),
+                Lang::Zh => format!(
+                    "LTE 同频 {intra_count} · 异频 {inter_count} · NR 小区 {nr_diag_count} · NR 频点 {nr_count}"
+                ),
+                Lang::En => format!(
+                    "LTE intra {intra_count} · inter {inter_count} · NR cells {nr_diag_count} · NR ARFCN {nr_count}"
+                ),
             };
             ui.add(egui::Label::new(RichText::new(summary).size(12.0).color(TEXT_DIM)).wrap());
+
+            ui.add_space(6.0);
+            let toggle_label = if self.diag_monitor.is_enabled() {
+                tr(lang, "停止 DIAG 监听 (QRTR 4097)", "Stop DIAG Listener (QRTR 4097)")
+            } else {
+                tr(
+                    lang,
+                    "开启 DIAG 监听（NR 邻区 / 签约速率 / 5QI）",
+                    "Enable DIAG (NR Nbr / AMBR / 5QI)",
+                )
+            };
+            if m3_tonal_button(ui, toggle_label, self.diag_monitor.is_enabled(), inner_w, 34.0) {
+                if self.diag_monitor.is_enabled() {
+                    self.diag_monitor.stop();
+                } else {
+                    self.diag_monitor = DiagMonitor::start_qrtr();
+                }
+            }
+            if ds.enabled || ds.nr_meas_note.is_some() {
+                ui.add_space(4.0);
+                let status_line = match &ds.nr_meas_note {
+                    Some(note) => format!("DIAG: {} · {note}", ds.status),
+                    None => format!("DIAG: {} (pkts={})", ds.status, ds.packets_seen),
+                };
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(status_line)
+                            .size(10.5)
+                            .monospace()
+                            .color(if ds.handshake_done { OK_COLOR } else { TEXT_MUTED }),
+                    )
+                    .wrap(),
+                );
+            }
+
+            if !ds.nr_neighbors.is_empty() {
+                ui.add_space(8.0);
+                for nb in &ds.nr_neighbors {
+                    ui_nr_neighbor_row(ui, nb, inner_w);
+                }
+            }
 
             // Inline 2-tap confirm banner for neighbor quick-lock.
             if let Some((earfcn, pci)) = self.pending_quick_lock {
@@ -1593,7 +1640,12 @@ impl QmiApp {
                             });
                     }
                 });
-            } else if intra_count == 0 && inter_count == 0 && wcdma_count == 0 && gsm_count == 0 {
+            } else if intra_count == 0
+                && inter_count == 0
+                && wcdma_count == 0
+                && gsm_count == 0
+                && nr_diag_count == 0
+            {
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(tr(
@@ -1611,7 +1663,9 @@ impl QmiApp {
         ui.add_space(12.0);
         card(ui, card_w, |ui| {
             section_title(ui, tr(lang, "数据与速率", "Data & Rates"));
+            let mut showed_any = false;
             if let Some(ref w) = snap.wds_info {
+                showed_any = true;
                 if let Some(ref apn) = w.apn {
                     kv_row(ui, "APN", apn);
                 }
@@ -1646,14 +1700,29 @@ impl QmiApp {
                         );
                     }
                 }
-                let ds = self.diag_monitor.snapshot();
-                if let Some(ref cap) = ds.last_capture {
-                    let ambr_txt = cap.format_ambr().unwrap_or_else(|| "N/A".to_owned());
-                    kv_row(ui, tr(lang, "签约速率 (AMBR)", "Carrier AMBR"), &ambr_txt);
-                    let qos_txt = cap.format_qos_id().unwrap_or_else(|| "N/A".to_owned());
-                    kv_row(ui, tr(lang, "实时 5QI / QCI", "Live 5QI / QCI"), &qos_txt);
-                }
-            } else {
+            }
+            if let Some(ref cap) = ds.last_capture {
+                showed_any = true;
+                let ambr_txt = cap.format_ambr().unwrap_or_else(|| "N/A".to_owned());
+                kv_row(ui, tr(lang, "签约速率 (AMBR)", "Carrier AMBR"), &ambr_txt);
+                let qos_txt = cap.format_qos_id().unwrap_or_else(|| "N/A".to_owned());
+                kv_row(ui, tr(lang, "实时 5QI / QCI", "Live 5QI / QCI"), &qos_txt);
+            } else if ds.enabled {
+                showed_any = true;
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(tr(
+                            lang,
+                            "签约速率 / 5QI 等待信令捕获（切换一次飞行模式可触发）",
+                            "AMBR / 5QI waiting for OTA (toggle airplane mode to trigger)",
+                        ))
+                        .size(11.0)
+                        .color(TEXT_MUTED),
+                    )
+                    .wrap(),
+                );
+            }
+            if !showed_any {
                 ui.label(
                     RichText::new(tr(lang, "当前无活跃数据会话", "No active data session"))
                         .size(12.5)
@@ -1664,7 +1733,6 @@ impl QmiApp {
 
         // 5) Collapsed Advanced Diagnostics (TLV traces, firmware, QCI/VLAN, DIAG status, warnings)
         ui.add_space(12.0);
-        let ds = self.diag_monitor.snapshot();
         let adv_title = if snap.warnings.is_empty() {
             tr(lang, "高级诊断详情", "Advanced Diagnostics").to_owned()
         } else {
@@ -2704,7 +2772,7 @@ impl eframe::App for QmiApp {
             } else {
                 ctx.request_repaint_after(Duration::from_millis(250));
             }
-        } else if self.tab == Tab::Live && self.diag_monitor.snapshot().connected {
+        } else if self.tab == Tab::Live && self.diag_monitor.is_enabled() {
             ctx.request_repaint_after(Duration::from_secs(1));
         }
 
@@ -2765,6 +2833,56 @@ impl eframe::App for QmiApp {
                     });
             });
     }
+}
+
+fn ui_nr_neighbor_row(ui: &mut egui::Ui, nb: &NrNeighborCell, inner_w: f32) {
+    let row_inner = (inner_w - 24.0).max(160.0);
+    let tag = if nb.is_serving { "NR·S" } else { "NR" };
+    let band_mhz = nas::nr_arfcn_to_mhz(nb.arfcn)
+        .map(|mhz| format!(" · {} {:.2} MHz", nas::infer_nr_band(mhz), mhz))
+        .unwrap_or_default();
+    let rsrp_txt = nb
+        .rsrp_dbm()
+        .map_or("-".to_owned(), |v| format!("{v:.1} dBm"));
+    let rsrq_txt = nb
+        .rsrq_db()
+        .map_or("-".to_owned(), |v| format!("{v:.1} dB"));
+    let beams_txt = if nb.num_beams > 0 {
+        format!(" · {}B", nb.num_beams)
+    } else {
+        String::new()
+    };
+    let tag_color = if nb.is_serving { OK_COLOR } else { TEXT_PRIMARY };
+    egui::Frame::new()
+        .fill(TILE_BG)
+        .stroke(Stroke::new(1.0_f32, CARD_BORDER))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(egui::Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_min_width(row_inner);
+            ui.set_max_width(row_inner);
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!("[{tag}] PCI {:<3} · CH {}{band_mhz}", nb.pci, nb.arfcn))
+                        .size(12.0)
+                        .strong()
+                        .monospace()
+                        .color(tag_color),
+                )
+                .truncate(),
+            );
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!("RSRP {rsrp_txt} · RSRQ {rsrq_txt}{beams_txt}"))
+                        .size(10.5)
+                        .monospace()
+                        .color(TEXT_MUTED),
+                )
+                .wrap(),
+            );
+        });
+    ui.add_space(4.0);
 }
 
 fn configure_theme(ctx: &egui::Context) {

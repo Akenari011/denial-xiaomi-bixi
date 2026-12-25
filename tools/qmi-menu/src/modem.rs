@@ -606,14 +606,34 @@ pub fn format_snapshot(snap: &NetworkSnapshot) -> String {
                 ));
                 s.push_str(&format!("  DIAG Capture    : {}\n", cap.summary));
             } else {
-                let msg = if ds.connected { "Waiting for DIAG OTA" } else { "N/A (DIAG disabled on SM8750)" };
+                let msg = if ds.enabled { "Waiting for DIAG OTA" } else { "N/A (DIAG off)" };
                 s.push_str(&format!("  Carrier AMBR    : {msg}\n"));
                 s.push_str(&format!("  Live 5QI / QCI  : {msg}\n"));
             }
+            if !ds.nr_neighbors.is_empty() {
+                let items: Vec<String> = ds
+                    .nr_neighbors
+                    .iter()
+                    .map(|c| {
+                        let role = if c.is_serving { "S" } else { "N" };
+                        let rsrp = c
+                            .rsrp_dbm()
+                            .map_or("-".to_owned(), |v| format!("{v:.1}dBm"));
+                        let rsrq = c
+                            .rsrq_db()
+                            .map_or("-".to_owned(), |v| format!("{v:.1}dB"));
+                        format!("[{role}]PCI={}/CH={}/{rsrp}/{rsrq}", c.pci, c.arfcn)
+                    })
+                    .collect();
+                s.push_str(&format!("  NR Meas (0xB97F): {}\n", items.join(", ")));
+            }
+            if let Some(ref note) = ds.nr_meas_note {
+                s.push_str(&format!("  NR Meas Note    : {note}\n"));
+            }
             s.push_str(&format!("  DIAG Status     : {}\n", ds.status));
         } else {
-            s.push_str("  Carrier AMBR    : N/A (DIAG disabled on SM8750)\n");
-            s.push_str("  Live 5QI / QCI  : N/A (DIAG disabled on SM8750)\n");
+            s.push_str("  Carrier AMBR    : N/A (DIAG off)\n");
+            s.push_str("  Live 5QI / QCI  : N/A (DIAG off)\n");
         }
         if let Some(ref note) = w.note {
             s.push_str(&format!("  Note            : {note}\n"));
@@ -1137,9 +1157,11 @@ mod tests {
                 ..WdsSessionInfo::default()
             }),
             diag_state: Some(DiagState {
+                enabled: true,
                 connected: true,
+                handshake_done: true,
                 permission_denied: false,
-                rpmsg_ctrl: Some("/dev/rpmsg_ctrl0".to_owned()),
+                transport: Some("QRTR 4097".to_owned()),
                 status: "Captured 5GSM 0xC2".to_owned(),
                 packets_seen: 4,
                 last_capture: Some(crate::diag::DiagCapture {
@@ -1156,6 +1178,15 @@ mod tests {
                     qci: None,
                     summary: "5GSM 0xC2 (id=0xb800 psi=1 dnn=3gnet ambr=500.0 Mbps/100.0 Mbps qos=5QI=9)".to_owned(),
                 }),
+                nr_neighbors: vec![crate::diag::NrNeighborCell {
+                    arfcn: 627_264,
+                    pci: 412,
+                    is_serving: false,
+                    rsrp_centi_dbm: Some(-9575),
+                    rsrq_centi_db: Some(-1250),
+                    num_beams: 2,
+                }],
+                nr_meas_note: Some("0xB97F v3.0: 1 cells".to_owned()),
             }),
             signal: Some(SignalInfo {
                 nr_rsrp_dbm: Some(-90),
@@ -1227,6 +1258,7 @@ mod tests {
         assert!(text.contains("Air Max(0x10)"));
         assert!(text.contains("Carrier AMBR    : DL 500.0 Mbps / UL 100.0 Mbps"));
         assert!(text.contains("Live 5QI / QCI  : 5QI 9 (QFI 1)"));
+        assert!(text.contains("NR Meas (0xB97F): [N]PCI=412/CH=627264/-95.8dBm/-12.5dB"));
         assert!(text.contains("QCI 9"));
         assert!(text.contains("WDSv4 0x0023: OK tlvs=[0x02:4,0x01:16]"));
         assert!(text.contains("QoS Svc (0x04)  : Supported  bound=true  sub=1"));

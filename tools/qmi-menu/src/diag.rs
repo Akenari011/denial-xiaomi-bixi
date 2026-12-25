@@ -1,36 +1,27 @@
-//! Pure-Rust read-only Qualcomm RPMSG DIAG listener & 3GPP NAS (TS 24.501 / TS 24.301) decoder.
+//! Pure-Rust read-only Qualcomm QRTR DIAG (service 4097) listener & decoders.
 //!
-//! Strictly read-only: only performs DIAG_CNTL handshake and enables log mask `0x0B` for
-//! `0xB800/0xB801/0xB80A/0xB80B/0xB814` (NR5G 5GSM/5GMM) and `0xB0E2/0xB0E3` (LTE ESM).
-//! Never writes NV, MBN, EFS, or modem configuration.
+//! Strictly read-only and manual-opt-in: never touches `/dev/rpmsg*`, never calls
+//! `RPMSG_CREATE_EPT_IOCTL`, never writes NV/MBN/EFS. On SM8750, publishes QRTR
+//! service `4097` (`CNTL=0`, `DATA=2`) and looks up `CMD=1` per `linux-msm/diag`
+//! `router/peripheral-qrtr.c`. Waits for modem-initiated `FEATURE_MASK (8)` and
+//! `DIAG_ID (33)` handshake before sending read-only log masks.
 
-use std::collections::BTreeSet;
-use std::ffi::CString;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::qrtr::{self, Addr, Socket};
 use crate::wds::format_bps;
 
-// Linux RPMSG ioctl (include/uapi/linux/rpmsg.h).
-pub const RPMSG_CREATE_EPT_IOCTL: u64 = 0x4028_b501;
-pub const RPMSG_ADDR_ANY: u32 = 0xffff_ffff;
-// RPMSG DIAG_CNTL listener constants/helpers are kept dormant for future safe integration.
-// On SM8750, raw RPMSG DIAG_CNTL triggers MPSS glink_channel_migration.c:603 assert.
-#[allow(dead_code)]
-const RPMSG_SYSFS_DIR: &str = "/sys/bus/rpmsg/devices";
-#[allow(dead_code)]
-const RPMSG_CLASS_DIR: &str = "/sys/class/rpmsg";
-#[allow(dead_code)]
-const MPSS_RPROC_MATCH: &str = "4080000.remoteproc";
-pub const DIAG_DISABLED_REASON: &str =
-    "DIAG disabled on SM8750 (raw RPMSG DIAG_CNTL crashes MPSS glink_channel_migration)";
+// QRTR DIAG service constants (verified from linux-msm/diag router/peripheral-qrtr.c).
+pub const DIAG_QRTR_SERVICE_ID: u32 = 4097; // 0x1001
+pub const DIAG_QRTR_MODEM_BASE: u16 = 0;
+pub const DIAG_QRTR_INST_CNTL: u16 = 0;
+pub const DIAG_QRTR_INST_CMD: u16 = 1;
+pub const DIAG_QRTR_INST_DATA: u16 = 2;
+
+pub const DIAG_DISABLED_REASON: &str = "DIAG off (manual QRTR 4097 toggle)";
 
 // DIAG framing & packet IDs (verified from linux-msm/diag & fgsect/scat).
 pub const DIAG_LOG_F: u8 = 0x10;
@@ -42,27 +33,24 @@ const HDLC_ESC: u8 = 0x7d;
 const HDLC_ESC_XOR: u8 = 0x20;
 
 // DIAG_CNTL message IDs (verified from linux-msm/diag router/diag_cntl.c).
+const DIAG_CNTL_CMD_REGISTER: u32 = 1;
 const DIAG_CNTL_CMD_DIAG_MODE: u32 = 3;
 const DIAG_CNTL_CMD_FEATURE_MASK: u32 = 8;
 const DIAG_CNTL_CMD_LOG_MASK: u32 = 9;
+const DIAG_CNTL_CMD_NUM_PRESETS: u32 = 12;
 const DIAG_CNTL_CMD_BUFFERING_TX_MODE: u32 = 17;
-#[allow(dead_code)]
+const DIAG_CNTL_CMD_DEREGISTER: u32 = 27;
 const DIAG_CNTL_CMD_DIAG_ID: u32 = 33;
 const DIAG_CTRL_MASK_VALID: u8 = 3;
 
 // DIAG feature bits (verified from linux-msm/diag router/diag.h).
-#[allow(dead_code)]
-const DIAG_FEATURE_FEATURE_MASK_SUPPORT: u32 = 1 << 0;
-#[allow(dead_code)]
-const DIAG_FEATURE_DIAG_MASTER_SETS_COMMON_MASK: u32 = 1 << 1;
-#[allow(dead_code)]
-const DIAG_FEATURE_REQ_RSP_SUPPORT: u32 = 1 << 4;
-#[allow(dead_code)]
-const DIAG_FEATURE_APPS_HDLC_ENCODE: u32 = 1 << 6;
-#[allow(dead_code)]
-const DIAG_FEATURE_DIAG_ID: u32 = 1 << 15;
-#[allow(dead_code)]
-const DIAG_FEATURE_DIAG_ID_FEATURE_MASK: u32 = 1 << 19;
+pub const DIAG_FEATURE_FEATURE_MASK_SUPPORT: u32 = 1 << 0;
+pub const DIAG_FEATURE_DIAG_MASTER_SETS_COMMON_MASK: u32 = 1 << 1;
+pub const DIAG_FEATURE_REQ_RSP_SUPPORT: u32 = 1 << 4;
+pub const DIAG_FEATURE_APPS_HDLC_ENCODE: u32 = 1 << 6;
+pub const DIAG_FEATURE_SOCKETS_ENABLED: u32 = 1 << 13;
+pub const DIAG_FEATURE_DIAG_ID: u32 = 1 << 15;
+pub const DIAG_FEATURE_DIAG_ID_FEATURE_MASK: u32 = 1 << 19;
 
 // Equipment 0x0B log IDs (verified from fgsect/scat).
 pub const LOG_EQUIP_ID_NAS: u8 = 0x0b;
@@ -73,7 +61,8 @@ pub const LOG_NR_NAS_5GSM_PLAIN_OUT: u16 = 0xb801;
 pub const LOG_NR_NAS_5GMM_PLAIN_IN: u16 = 0xb80a;
 pub const LOG_NR_NAS_5GMM_PLAIN_OUT: u16 = 0xb80b;
 pub const LOG_NR_NAS_5GMM_CONTAINER: u16 = 0xb814;
-pub const NAS_LOG_LAST_ITEM: u32 = 0x0820;
+pub const LOG_NR_ML1_MEAS_DB_UPDATE: u16 = 0xb97f;
+pub const NAS_LOG_LAST_ITEM: u32 = 0x0980;
 
 const ENABLED_NAS_ITEMS: &[u16] = &[
     LOG_LTE_NAS_ESM_PLAIN_IN,
@@ -83,6 +72,7 @@ const ENABLED_NAS_ITEMS: &[u16] = &[
     LOG_NR_NAS_5GMM_PLAIN_IN,
     LOG_NR_NAS_5GMM_PLAIN_OUT,
     LOG_NR_NAS_5GMM_CONTAINER,
+    LOG_NR_ML1_MEAS_DB_UPDATE,
 ];
 
 // 3GPP TS 24.501 & TS 24.301 constants.
@@ -94,14 +84,28 @@ const MSG_5GSM_PDU_SESSION_MOD_COMMAND: u8 = 0xc9;
 const PD_EPS_SESSION_MGMT: u8 = 0x02;
 const MSG_ESM_ACT_DEFAULT_BEARER_REQ: u8 = 0xc1;
 
-#[repr(C)]
-struct RpmsgEndpointInfo {
-    name: [u8; 32],
-    src: u32,
-    dst: u32,
+/// Parsed 5G NR serving or neighbor cell from `0xB97F` (`LOG_5GNR_ML1_MEAS_DATABASE_UPDATE`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NrNeighborCell {
+    pub arfcn: u32,
+    pub pci: u16,
+    pub is_serving: bool,
+    /// RSRP in centi-dBm (e.g. `-9525` => `-95.25 dBm`).
+    pub rsrp_centi_dbm: Option<i32>,
+    /// RSRQ in centi-dB (e.g. `-1050` => `-10.50 dB`).
+    pub rsrq_centi_db: Option<i32>,
+    pub num_beams: u8,
 }
 
-const _: () = assert!(std::mem::size_of::<RpmsgEndpointInfo>() == 40);
+impl NrNeighborCell {
+    pub fn rsrp_dbm(&self) -> Option<f32> {
+        self.rsrp_centi_dbm.map(|v| v as f32 / 100.0)
+    }
+
+    pub fn rsrq_db(&self) -> Option<f32> {
+        self.rsrq_centi_db.map(|v| v as f32 / 100.0)
+    }
+}
 
 /// Parsed carrier-provisioned AMBR / QoS snapshot captured from DIAG OTA signaling.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -144,45 +148,114 @@ impl DiagCapture {
     }
 }
 
-/// Live status of the read-only RPMSG DIAG listener.
+/// Live status of the read-only QRTR 4097 DIAG listener.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DiagState {
+    pub enabled: bool,
     pub connected: bool,
+    pub handshake_done: bool,
     pub permission_denied: bool,
-    pub rpmsg_ctrl: Option<String>,
+    pub transport: Option<String>,
     pub status: String,
     pub packets_seen: u64,
     pub last_capture: Option<DiagCapture>,
+    pub nr_neighbors: Vec<NrNeighborCell>,
+    pub nr_meas_note: Option<String>,
 }
 
-/// Background non-blocking RPMSG DIAG listener handle.
+/// Background non-blocking QRTR 4097 DIAG listener handle.
 pub struct DiagMonitor {
+    enabled: bool,
     stop: Arc<AtomicBool>,
     state: Arc<Mutex<DiagState>>,
     join: Option<JoinHandle<()>>,
 }
 
 impl DiagMonitor {
-    /// Safe disabled handle: never scans/opens `/dev/rpmsg*` or calls `RPMSG_CREATE_EPT_IOCTL`.
+    /// Safe disabled handle: never opens QRTR DIAG sockets or publishes service 4097.
     pub fn disabled() -> Self {
         Self {
+            enabled: false,
             stop: Arc::new(AtomicBool::new(true)),
             state: Arc::new(Mutex::new(DiagState {
+                enabled: false,
                 connected: false,
+                handshake_done: false,
                 permission_denied: false,
-                rpmsg_ctrl: None,
+                transport: None,
                 status: DIAG_DISABLED_REASON.to_owned(),
                 packets_seen: 0,
                 last_capture: None,
+                nr_neighbors: Vec::new(),
+                nr_meas_note: None,
             })),
             join: None,
         }
     }
 
-    /// Disabled by default on SM8750: raw RPMSG `DIAG_CNTL` triggers MPSS fatal assert
-    /// (`glink_channel_migration.c:603`) and stops the modem remote processor.
+    /// Default OFF on SM8750: user explicitly enables QRTR 4097 DIAG via UI toggle.
     pub fn start() -> Self {
         Self::disabled()
+    }
+
+    /// Start the pure-Rust read-only QRTR service `4097` listener on a background thread.
+    pub fn start_qrtr() -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let state = Arc::new(Mutex::new(DiagState {
+            enabled: true,
+            connected: false,
+            handshake_done: false,
+            permission_denied: false,
+            transport: Some("QRTR 4097".to_owned()),
+            status: "Publishing QRTR 4097 (CNTL=0, DATA=2), waiting for modem...".to_owned(),
+            packets_seen: 0,
+            last_capture: None,
+            nr_neighbors: Vec::new(),
+            nr_meas_note: None,
+        }));
+        let stop_bg = Arc::clone(&stop);
+        let state_bg = Arc::clone(&state);
+        let join = thread::Builder::new()
+            .name("bixi-diag-qrtr".to_owned())
+            .spawn(move || run_qrtr_diag_loop(stop_bg, state_bg))
+            .ok();
+        if join.is_none() {
+            update_state(&state, |s| {
+                s.enabled = false;
+                s.status = "Failed to spawn DIAG QRTR thread".to_owned();
+            });
+            return Self {
+                enabled: false,
+                stop,
+                state,
+                join: None,
+            };
+        }
+        Self {
+            enabled: true,
+            stop,
+            state,
+            join,
+        }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// Stop the listener immediately and wait for QRTR unpublish to finish.
+    pub fn stop(&mut self) {
+        self.enabled = false;
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+        update_state(&self.state, |s| {
+            s.enabled = false;
+            s.connected = false;
+            s.handshake_done = false;
+            s.status = DIAG_DISABLED_REASON.to_owned();
+        });
     }
 
     pub fn snapshot(&self) -> DiagState {
@@ -199,7 +272,6 @@ impl Drop for DiagMonitor {
     }
 }
 
-#[allow(dead_code)]
 fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -207,15 +279,23 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
-#[allow(dead_code)]
 fn update_state(state: &Arc<Mutex<DiagState>>, f: impl FnOnce(&mut DiagState)) {
     if let Ok(mut g) = state.lock() {
         f(&mut g);
     }
 }
 
+fn hex_preview(bytes: &[u8], max: usize) -> String {
+    bytes
+        .iter()
+        .take(max)
+        .map(|b| format!("{b:02x}"))
+        .collect::<Vec<_>>()
+        .join("")
+}
+
 // ---------------------------------------------------------------------------
-// HDLC CRC-16-CCITT & framing (verified from linux-msm/diag router/hdlc.c)
+// HDLC CRC-16-CCITT & non-HDLC framing (verified from linux-msm/diag)
 // ---------------------------------------------------------------------------
 
 fn hdlc_crc16(data: &[u8]) -> u16 {
@@ -257,6 +337,19 @@ pub fn non_hdlc_encode(payload: &[u8]) -> Vec<u8> {
     out.extend_from_slice(payload);
     out.push(NHDLC_FLAG);
     out
+}
+
+/// Decode a single `struct non_hdlc_pkt` (`0x7e, 0x01, len_le16, payload[len], 0x7e`).
+pub fn decode_non_hdlc_frame(pkt: &[u8]) -> Option<&[u8]> {
+    if pkt.len() < 5 || pkt[0] != NHDLC_FLAG || pkt[1] != NHDLC_VERSION {
+        return None;
+    }
+    let len = u16::from_le_bytes([pkt[2], pkt[3]]) as usize;
+    let end = 4usize.checked_add(len)?;
+    if end >= pkt.len() || pkt[end] != NHDLC_FLAG {
+        return None;
+    }
+    Some(&pkt[4..end])
 }
 
 pub struct HdlcDecoder {
@@ -304,7 +397,7 @@ impl HdlcDecoder {
 }
 
 // ---------------------------------------------------------------------------
-// Read-only DIAG_CNTL / LOG_CONFIG packet builders
+// Read-only DIAG_CNTL / LOG_CONFIG packet builders & parsers
 // ---------------------------------------------------------------------------
 
 pub fn build_nas_log_mask_bytes() -> Vec<u8> {
@@ -322,10 +415,87 @@ pub fn build_nas_log_mask_bytes() -> Vec<u8> {
 pub fn build_cntl_feature_mask_pkt(mask: u32) -> Vec<u8> {
     let mut out = Vec::with_capacity(18);
     out.extend_from_slice(&DIAG_CNTL_CMD_FEATURE_MASK.to_le_bytes());
-    out.extend_from_slice(&10u32.to_le_bytes());
+    out.extend_from_slice(&10u32.to_le_bytes()); // sizeof(mask_len + mask) + 2 per diag_cntl.c
     out.extend_from_slice(&4u32.to_le_bytes());
     out.extend_from_slice(&mask.to_le_bytes());
     out.extend_from_slice(&[0u8, 0u8]);
+    out
+}
+
+pub fn parse_cntl_feature_mask(pkt: &[u8]) -> Option<u32> {
+    if pkt.len() < 16 {
+        return None;
+    }
+    let cmd = u32::from_le_bytes(pkt[0..4].try_into().ok()?);
+    if cmd != DIAG_CNTL_CMD_FEATURE_MASK {
+        return None;
+    }
+    let mask_len = u32::from_le_bytes(pkt[8..12].try_into().ok()?) as usize;
+    if mask_len < 4 || pkt.len() < 16 {
+        return None;
+    }
+    Some(u32::from_le_bytes(pkt[12..16].try_into().ok()?))
+}
+
+/// Compute negotiated local feature mask per `linux-msm/diag router/diag_cntl.c:279-319`.
+pub fn negotiate_feature_mask(modem_mask: u32, has_cmd_channel: bool) -> u32 {
+    let mut local_mask = DIAG_FEATURE_FEATURE_MASK_SUPPORT
+        | DIAG_FEATURE_DIAG_MASTER_SETS_COMMON_MASK
+        | DIAG_FEATURE_APPS_HDLC_ENCODE
+        | DIAG_FEATURE_SOCKETS_ENABLED
+        | DIAG_FEATURE_DIAG_ID
+        | DIAG_FEATURE_DIAG_ID_FEATURE_MASK;
+    if has_cmd_channel {
+        local_mask |= DIAG_FEATURE_REQ_RSP_SUPPORT;
+    }
+    modem_mask & local_mask
+}
+
+/// Parse a `DIAG_CNTL_CMD_DIAG_ID (33)` request (`v1`/`v2`/`v3`) from the modem.
+/// Returns `(version, requested_diag_id, process_name)`.
+pub fn parse_diag_id_req(pkt: &[u8], agreed_features: u32) -> Option<(u32, u32, String)> {
+    if pkt.len() < 16 {
+        return None;
+    }
+    let cmd = u32::from_le_bytes(pkt[0..4].try_into().ok()?);
+    if cmd != DIAG_CNTL_CMD_DIAG_ID {
+        return None;
+    }
+    let version = u32::from_le_bytes(pkt[8..12].try_into().ok()?);
+    let req_diag_id = u32::from_le_bytes(pkt[12..16].try_into().ok()?);
+    let name_off = if (agreed_features & DIAG_FEATURE_DIAG_ID_FEATURE_MASK) != 0 && version >= 2 {
+        if pkt.len() < 20 {
+            return None;
+        }
+        let feature_len = u32::from_le_bytes(pkt[16..20].try_into().ok()?) as usize;
+        20usize.checked_add(feature_len)?
+    } else {
+        16
+    };
+    if name_off >= pkt.len() {
+        return None;
+    }
+    let raw = &pkt[name_off..];
+    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    let name = String::from_utf8_lossy(&raw[..end]).into_owned();
+    if name.is_empty() {
+        return None;
+    }
+    Some((version, req_diag_id, name))
+}
+
+/// Build a `DIAG_CNTL_CMD_DIAG_ID (33)` v1 response per `diag_cntl.c:678-687`.
+pub fn build_cntl_diag_id_resp(diag_id: u32, process_name: &str) -> Vec<u8> {
+    let name = process_name.trim_end_matches('\0').as_bytes();
+    let name_len = name.len() + 1;
+    let hdr_len = (4 + 4 + name_len) as u32;
+    let mut out = Vec::with_capacity(8 + hdr_len as usize);
+    out.extend_from_slice(&DIAG_CNTL_CMD_DIAG_ID.to_le_bytes());
+    out.extend_from_slice(&hdr_len.to_le_bytes());
+    out.extend_from_slice(&1u32.to_le_bytes()); // DIAG_ID_VERSION_1
+    out.extend_from_slice(&diag_id.to_le_bytes());
+    out.extend_from_slice(name);
+    out.push(0);
     out
 }
 
@@ -385,6 +555,161 @@ pub fn build_log_config_set_mask_cmd() -> Vec<u8> {
     out.extend_from_slice(&NAS_LOG_LAST_ITEM.to_le_bytes());
     out.extend_from_slice(&mask);
     out
+}
+
+/// Split a QRTR CNTL datagram into individual `[cmd, len, body...]` sub-packets.
+pub fn split_cntl_packets(buf: &[u8]) -> Vec<&[u8]> {
+    let mut out = Vec::new();
+    let mut off = 0usize;
+    while off + 8 <= buf.len() {
+        let len = u32::from_le_bytes(buf[off + 4..off + 8].try_into().unwrap()) as usize;
+        let Some(end) = off.checked_add(8).and_then(|s| s.checked_add(len)) else {
+            break;
+        };
+        if end > buf.len() {
+            break;
+        }
+        out.push(&buf[off..end]);
+        off = end;
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 5G NR ML1 Measurement Database Update (0xB97F) decoder (fgsect/scat spec)
+// ---------------------------------------------------------------------------
+
+/// Convert Qualcomm Q7 fixed-point dBm/dB value per `fgsect/scat` `parse_float_q7`.
+pub fn parse_float_q7(data: u32) -> f64 {
+    if data == 0 {
+        return 0.0;
+    }
+    let integer = ((data >> 7) & 0xff) as u8;
+    let frac = (data & 0x7f) as f64;
+    let neg = i32::from(integer ^ 0xff) + 1;
+    -(neg as f64) + frac * 0.007_812_5
+}
+
+fn q7_to_centi(raw: u32) -> Option<i32> {
+    if raw == 0 || raw == u32::MAX {
+        return None;
+    }
+    let val = parse_float_q7(raw);
+    if !(-200.0..=50.0).contains(&val) {
+        return None;
+    }
+    Some((val * 100.0).round() as i32)
+}
+
+/// Decode `0xB97F` (`LOG_5GNR_ML1_MEAS_DATABASE_UPDATE`) payload (after 16B DIAG_LOG_F header).
+/// Supports v2.7, v2.9, v2.10, and v3.0 per `fgsect/scat` `diagnrlogparser.py`.
+/// Returns `Ok((rel_maj, rel_min, cells))` or `Err(note)` with hex preview for unknown versions.
+pub fn parse_nr_ml1_meas_db_0xb97f(body: &[u8]) -> Result<(u16, u16, Vec<NrNeighborCell>), String> {
+    if body.len() < 4 {
+        return Err("0xB97F short header".to_owned());
+    }
+    let rel_min = u16::from_le_bytes([body[0], body[1]]);
+    let rel_maj = u16::from_le_bytes([body[2], body[3]]);
+
+    let (num_layers, mut off, carrier_len, beam_len) = match (rel_maj, rel_min) {
+        (2, 7) => {
+            if body.len() < 16 {
+                return Err("0xB97F v2.7 truncated".to_owned());
+            }
+            (usize::from(body[4]), 16usize, 32usize, 44usize)
+        }
+        (2, 9) => {
+            if body.len() < 20 {
+                return Err("0xB97F v2.9 truncated".to_owned());
+            }
+            (usize::from(body[8]), 20usize, 32usize, 44usize)
+        }
+        (2, 10) => {
+            if body.len() < 20 {
+                return Err("0xB97F v2.10 truncated".to_owned());
+            }
+            (usize::from(body[8]), 20usize, 32usize, 84usize)
+        }
+        (3, 0) => {
+            if body.len() < 20 {
+                return Err("0xB97F v3.0 truncated".to_owned());
+            }
+            (usize::from(body[8]), 20usize, 40usize, 84usize)
+        }
+        _ => {
+            return Err(format!(
+                "0xB97F unknown v{rel_maj}.{rel_min} raw={}",
+                hex_preview(body, 32)
+            ));
+        }
+    };
+
+    let mut cells = Vec::new();
+    for _ in 0..num_layers.min(16) {
+        let Some(car_end) = off.checked_add(carrier_len) else {
+            break;
+        };
+        if car_end > body.len() {
+            break;
+        }
+        let car = &body[off..car_end];
+        off = car_end;
+
+        let arfcn = u32::from_le_bytes(car[0..4].try_into().unwrap());
+        let (raw_num_cells, serv_cell_index, serv_cell_pci) = if rel_maj == 2 {
+            (car[4], car[5], u16::from_le_bytes([car[6], car[7]]))
+        } else {
+            // v3.0: raster_arfcn(0..4), cc_id(4), num_cells(5), serv_cell_pci(6..8), serv_cell_index(8)
+            (car[5], car[8], u16::from_le_bytes([car[6], car[7]]))
+        };
+
+        let num_cells = if raw_num_cells == 0xff || raw_num_cells == 0x00 {
+            if serv_cell_index > 0 && serv_cell_index < 0xff {
+                usize::from(serv_cell_index)
+            } else {
+                0
+            }
+        } else {
+            usize::from(raw_num_cells)
+        };
+
+        for _ in 0..num_cells.min(128) {
+            let Some(cell_end) = off.checked_add(16) else {
+                return Ok((rel_maj, rel_min, cells));
+            };
+            if cell_end > body.len() {
+                return Ok((rel_maj, rel_min, cells));
+            }
+            let c = &body[off..cell_end];
+            off = cell_end;
+
+            let pci = u16::from_le_bytes([c[0], c[1]]);
+            let num_beams = c[4];
+            let rsrp_q7 = u32::from_le_bytes(c[8..12].try_into().unwrap());
+            let rsrq_q7 = u32::from_le_bytes(c[12..16].try_into().unwrap());
+
+            cells.push(NrNeighborCell {
+                arfcn,
+                pci,
+                is_serving: pci == serv_cell_pci,
+                rsrp_centi_dbm: q7_to_centi(rsrp_q7),
+                rsrq_centi_db: q7_to_centi(rsrq_q7),
+                num_beams,
+            });
+
+            let skip = usize::from(num_beams.min(64)).saturating_mul(beam_len);
+            let Some(next_off) = off.checked_add(skip) else {
+                return Ok((rel_maj, rel_min, cells));
+            };
+            if next_off > body.len() {
+                off = body.len();
+            } else {
+                off = next_off;
+            }
+        }
+    }
+
+    Ok((rel_maj, rel_min, cells))
 }
 
 // ---------------------------------------------------------------------------
@@ -852,8 +1177,19 @@ pub fn decode_lte_esm_nas(nas: &[u8], log_id: u16, now_unix: u64) -> Option<Diag
     })
 }
 
-/// Decode a raw (un-HDLC'd) `DIAG_LOG_F (0x10)` packet into a `DiagCapture` when relevant.
-pub fn decode_diag_log_packet(pkt: &[u8], now_unix: u64) -> Option<DiagCapture> {
+/// Decoded DIAG log event produced from a raw `DIAG_LOG_F (0x10)` packet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DiagLogEvent {
+    NasCapture(DiagCapture),
+    NrMeas {
+        cells: Vec<NrNeighborCell>,
+        note: String,
+    },
+    NrMeasNote(String),
+}
+
+/// Decode a raw (un-HDLC'd) `DIAG_LOG_F (0x10)` packet into a `DiagLogEvent` when relevant.
+pub fn decode_diag_log_event(pkt: &[u8], now_unix: u64) -> Option<DiagLogEvent> {
     if pkt.len() < 16 || pkt[0] != DIAG_LOG_F {
         return None;
     }
@@ -864,571 +1200,432 @@ pub fn decode_diag_log_packet(pkt: &[u8], now_unix: u64) -> Option<DiagCapture> 
             if body.len() < 7 {
                 return None;
             }
-            decode_5gsm_nas(&body[7..], log_id, now_unix)
+            decode_5gsm_nas(&body[7..], log_id, now_unix).map(DiagLogEvent::NasCapture)
         }
         LOG_NR_NAS_5GMM_PLAIN_IN | LOG_NR_NAS_5GMM_PLAIN_OUT | LOG_NR_NAS_5GMM_CONTAINER => {
             if body.len() < 7 {
                 return None;
             }
             let inner = unwrap_5gmm_to_5gsm(&body[7..])?;
-            decode_5gsm_nas(inner, log_id, now_unix)
+            decode_5gsm_nas(inner, log_id, now_unix).map(DiagLogEvent::NasCapture)
         }
         LOG_LTE_NAS_ESM_PLAIN_IN | LOG_LTE_NAS_ESM_PLAIN_OUT => {
             if body.len() < 4 {
                 return None;
             }
-            decode_lte_esm_nas(&body[4..], log_id, now_unix)
+            decode_lte_esm_nas(&body[4..], log_id, now_unix).map(DiagLogEvent::NasCapture)
         }
+        LOG_NR_ML1_MEAS_DB_UPDATE => match parse_nr_ml1_meas_db_0xb97f(body) {
+            Ok((maj, min, cells)) => Some(DiagLogEvent::NrMeas {
+                note: format!("0xB97F v{maj}.{min}: {} cells", cells.len()),
+                cells,
+            }),
+            Err(note) => Some(DiagLogEvent::NrMeasNote(note)),
+        },
+        _ => None,
+    }
+}
+
+/// Convenience wrapper returning only NAS AMBR/QoS captures.
+pub fn decode_diag_log_packet(pkt: &[u8], now_unix: u64) -> Option<DiagCapture> {
+    match decode_diag_log_event(pkt, now_unix) {
+        Some(DiagLogEvent::NasCapture(cap)) => Some(cap),
         _ => None,
     }
 }
 
 // ---------------------------------------------------------------------------
-// RPMSG control device discovery & background listener
+// Pure-Rust QRTR 4097 DIAG listener (strict handshake gate, read-only)
 // ---------------------------------------------------------------------------
 
-#[allow(dead_code)]
-fn path_matches_mpss(path: &Path) -> bool {
-    let target = fs::canonicalize(path).or_else(|_| fs::read_link(path));
-    match target {
-        Ok(p) => p.to_string_lossy().contains(MPSS_RPROC_MATCH),
-        Err(_) => false,
+struct DiagQrtrSession {
+    cntl_peer: Option<Addr>,
+    cmd_peer: Option<Addr>,
+    agreed_features: u32,
+    feature_done: bool,
+    diag_id_done: bool,
+    masks_sent: bool,
+    diag_id: u8,
+    next_diag_id: u32,
+    diag_ids: Vec<(String, u32)>,
+}
+
+impl Default for DiagQrtrSession {
+    fn default() -> Self {
+        Self {
+            cntl_peer: None,
+            cmd_peer: None,
+            agreed_features: 0,
+            feature_done: false,
+            diag_id_done: false,
+            masks_sent: false,
+            diag_id: 0,
+            next_diag_id: 1, // DIAG_ID_APPS = 1; first assigned remote ID is 2.
+            diag_ids: Vec::new(),
+        }
     }
 }
 
-#[allow(dead_code)]
-fn find_mpss_rpmsg_ctrl_in(
-    sysfs_dir: &Path,
-    class_dir: &Path,
-    dev_dir: &Path,
-) -> Option<(PathBuf, String)> {
-    // 1) Preferred: /sys/bus/rpmsg/devices/*4080000.remoteproc*rpmsg_ctrl*/rpmsg/rpmsg_ctrlN
-    if let Ok(entries) = fs::read_dir(sysfs_dir) {
-        let mut devs: Vec<(bool, String, PathBuf)> = entries
-            .flatten()
-            .filter_map(|e| {
-                let name = e.file_name().to_string_lossy().into_owned();
-                if !name.contains(MPSS_RPROC_MATCH) || !name.contains("rpmsg_ctrl") {
-                    return None;
-                }
-                let prefer = !name.contains("glink-edge.rpmsg_ctrl");
-                Some((prefer, name, e.path()))
-            })
-            .collect();
-        devs.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
-        for (_, sys_name, sys_path) in devs {
-            if let Ok(sub_entries) = fs::read_dir(sys_path.join("rpmsg")) {
-                let mut subs: Vec<String> = sub_entries
-                    .flatten()
-                    .map(|s| s.file_name().to_string_lossy().into_owned())
-                    .filter(|s| s.starts_with("rpmsg_ctrl"))
-                    .collect();
-                subs.sort();
-                for sub_name in subs {
-                    let dev = dev_dir.join(&sub_name);
-                    if dev.exists() {
-                        return Some((dev, sys_name));
-                    }
-                }
-            }
-        }
+impl DiagQrtrSession {
+    fn reset_cntl(&mut self) {
+        self.cntl_peer = None;
+        self.agreed_features = 0;
+        self.feature_done = false;
+        self.diag_id_done = false;
+        self.masks_sent = false;
+        self.diag_id = 0;
+        self.next_diag_id = 1;
+        self.diag_ids.clear();
     }
-    // 2) Fallback: /sys/class/rpmsg/rpmsg_ctrl* symlink pointing into 4080000.remoteproc.
-    if let Ok(entries) = fs::read_dir(class_dir) {
-        let mut cls: Vec<(String, PathBuf)> = entries
-            .flatten()
-            .filter_map(|e| {
-                let name = e.file_name().to_string_lossy().into_owned();
-                name.starts_with("rpmsg_ctrl").then(|| (name, e.path()))
-            })
-            .collect();
-        cls.sort_by(|a, b| a.0.cmp(&b.0));
-        for (name, path) in cls {
-            if path_matches_mpss(&path) {
-                let dev = dev_dir.join(&name);
-                if dev.exists() {
-                    let label = fs::read_link(&path)
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_else(|_| name.clone());
-                    return Some((dev, label));
-                }
-            }
-        }
-    }
-    None
-}
 
-#[allow(dead_code)]
-fn find_mpss_rpmsg_ctrl() -> Option<(PathBuf, String)> {
-    find_mpss_rpmsg_ctrl_in(
-        Path::new(RPMSG_SYSFS_DIR),
-        Path::new(RPMSG_CLASS_DIR),
-        Path::new("/dev"),
-    )
-}
+    fn assign_diag_id(&mut self, process_name: &str, version: u32, req_diag_id: u32) -> u32 {
+        if let Some((_, existing)) = self.diag_ids.iter().find(|(n, _)| n == process_name) {
+            return *existing;
+        }
+        let mut id = if version >= 3 && req_diag_id != 0 {
+            req_diag_id
+        } else {
+            self.next_diag_id = self.next_diag_id.saturating_add(1);
+            self.next_diag_id
+        };
+        while self.diag_ids.iter().any(|(_, existing)| *existing == id) {
+            id = id.saturating_add(1);
+        }
+        self.diag_ids.push((process_name.to_owned(), id));
+        id
+    }
 
-#[allow(dead_code)]
-fn list_mpss_rpmsg_names() -> String {
-    let mut names = BTreeSet::new();
-    if let Ok(entries) = fs::read_dir(RPMSG_SYSFS_DIR) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.contains(MPSS_RPROC_MATCH) {
-                names.insert(name);
-            }
+    fn ready_for_masks(&self) -> bool {
+        if !self.feature_done || self.masks_sent {
+            return false;
         }
-    }
-    if let Ok(entries) = fs::read_dir(RPMSG_CLASS_DIR) {
-        for entry in entries.flatten() {
-            let dev_name = entry.file_name().to_string_lossy().into_owned();
-            if dev_name.starts_with("rpmsg_ctrl") || !dev_name.starts_with("rpmsg") {
-                continue;
-            }
-            if !path_matches_mpss(&entry.path()) {
-                continue;
-            }
-            let label = fs::read_to_string(entry.path().join("name"))
-                .ok()
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "?".to_owned());
-            names.insert(format!("{dev_name}:{label}"));
+        if (self.agreed_features & DIAG_FEATURE_DIAG_ID) != 0 {
+            self.diag_id_done
+        } else {
+            true
         }
-    }
-    let list: Vec<String> = names.into_iter().take(12).collect();
-    if list.is_empty() {
-        "none".to_owned()
-    } else {
-        list.join(",")
     }
 }
 
-#[allow(dead_code)]
-fn list_rpmsg_data_devs() -> BTreeSet<String> {
-    let mut set = BTreeSet::new();
-    if let Ok(entries) = fs::read_dir("/dev") {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with("rpmsg") && !name.starts_with("rpmsg_ctrl") {
-                set.insert(name);
-            }
-        }
-    }
-    set
-}
-
-#[allow(dead_code)]
-fn find_existing_rpmsg_ept_in(
-    class_dir: &Path,
-    sysfs_dir: &Path,
-    dev_dir: &Path,
-    ept_name: &str,
-) -> Option<PathBuf> {
-    // 1) Check /sys/class/rpmsg/rpmsgN/name (skip unreadable/nameless entries cleanly).
-    if let Ok(entries) = fs::read_dir(class_dir) {
-        let mut cls: Vec<(String, PathBuf)> = entries
-            .flatten()
-            .filter_map(|e| {
-                let name = e.file_name().to_string_lossy().into_owned();
-                if name.starts_with("rpmsg_ctrl") || !name.starts_with("rpmsg") {
-                    return None;
-                }
-                Some((name, e.path()))
-            })
-            .collect();
-        cls.sort_by(|a, b| a.0.cmp(&b.0));
-        for (name, path) in cls {
-            let Ok(ept_label) = fs::read_to_string(path.join("name")) else {
-                continue;
-            };
-            if ept_label.trim() == ept_name && path_matches_mpss(&path) {
-                let dev = dev_dir.join(&name);
-                if dev.exists() {
-                    return Some(dev);
-                }
-            }
-        }
-    }
-    // 2) Check /sys/bus/rpmsg/devices/*4080000.remoteproc*.<ept_name>.*/rpmsg/rpmsgN.
-    if let Ok(entries) = fs::read_dir(sysfs_dir) {
-        let needle = format!(".{ept_name}.");
-        let mut devs: Vec<(String, PathBuf)> = entries
-            .flatten()
-            .filter_map(|e| {
-                let name = e.file_name().to_string_lossy().into_owned();
-                if name.contains(MPSS_RPROC_MATCH) && name.contains(&needle) {
-                    Some((name, e.path()))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        devs.sort_by(|a, b| a.0.cmp(&b.0));
-        for (_, path) in devs {
-            if let Ok(sub_entries) = fs::read_dir(path.join("rpmsg")) {
-                for sub in sub_entries.flatten() {
-                    let sub_name = sub.file_name().to_string_lossy().into_owned();
-                    if sub_name.starts_with("rpmsg") && !sub_name.starts_with("rpmsg_ctrl") {
-                        let dev = dev_dir.join(&sub_name);
-                        if dev.exists() {
-                            return Some(dev);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    None
-}
-
-#[allow(dead_code)]
-fn find_existing_rpmsg_ept(ept_name: &str) -> Option<PathBuf> {
-    find_existing_rpmsg_ept_in(
-        Path::new(RPMSG_CLASS_DIR),
-        Path::new(RPMSG_SYSFS_DIR),
-        Path::new("/dev"),
-        ept_name,
-    )
-}
-
-#[allow(dead_code)]
-fn open_rpmsg_ept(ctrl_fd: &File, ctrl_label: &str, ept_name: &str) -> io::Result<File> {
-    if let Some(existing) = find_existing_rpmsg_ept(ept_name) {
-        return OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
-            .open(&existing)
-            .map_err(|e| {
-                io::Error::new(
-                    e.kind(),
-                    format!("open existing {} ({ept_name}): {e}", existing.display()),
-                )
-            });
-    }
-
-    let before = list_rpmsg_data_devs();
-    let mut info = RpmsgEndpointInfo {
-        name: [0u8; 32],
-        src: RPMSG_ADDR_ANY,
-        dst: RPMSG_ADDR_ANY,
-    };
-    let bytes = ept_name.as_bytes();
-    let copy_len = bytes.len().min(31);
-    info.name[..copy_len].copy_from_slice(&bytes[..copy_len]);
-
-    let ret = unsafe { libc::ioctl(ctrl_fd.as_raw_fd(), RPMSG_CREATE_EPT_IOCTL as _, &info) };
-    if ret < 0 {
-        let e = io::Error::last_os_error();
-        return Err(io::Error::new(
-            e.kind(),
-            format!("ioctl({RPMSG_CREATE_EPT_IOCTL:#x}) on {ctrl_label} ({ept_name}): {e}"),
-        ));
-    }
-
-    let deadline = Instant::now() + Duration::from_millis(500);
-    while Instant::now() < deadline {
-        if let Some(p) = find_existing_rpmsg_ept(ept_name) {
-            return OpenOptions::new()
-                .read(true)
-                .write(true)
-                .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
-                .open(&p)
-                .map_err(|e| {
-                    io::Error::new(
-                        e.kind(),
-                        format!(
-                            "open {} ({ept_name}) failed (glink create_ept returned NULL?): {e}",
-                            p.display()
-                        ),
-                    )
-                });
-        }
-        let after = list_rpmsg_data_devs();
-        if let Some(new_name) = after.difference(&before).next() {
-            let dev = Path::new("/dev").join(new_name);
-            let label_ok = fs::read_to_string(Path::new(RPMSG_CLASS_DIR).join(new_name).join("name"))
-                .ok()
-                .map(|s| s.trim() == ept_name)
-                .unwrap_or(false);
-            if label_ok {
-                return OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
-                    .open(&dev)
-                    .map_err(|e| {
-                        io::Error::new(
-                            e.kind(),
-                            format!(
-                                "open {} ({ept_name}) failed (glink create_ept returned NULL?): {e}",
-                                dev.display()
-                            ),
-                        )
-                    });
-            }
-        }
-        thread::sleep(Duration::from_millis(25));
-    }
-    Err(io::Error::new(
-        io::ErrorKind::NotFound,
-        format!("RPMSG endpoint {ept_name} did not appear"),
-    ))
-}
-
-#[allow(dead_code)]
-fn handle_cntl_bytes(
-    buf: &[u8],
-    cntl_file: &mut File,
-    cmd_file: Option<&mut File>,
-    data_file: &mut File,
-    diag_id: &mut u8,
-    features: &mut u32,
-    masks_sent: &mut bool,
-) {
-    let mut off = 0usize;
-    while off + 8 <= buf.len() {
-        let cmd = u32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
-        let len = u32::from_le_bytes(buf[off + 4..off + 8].try_into().unwrap()) as usize;
-        if off + 8 + len > buf.len() {
-            break;
-        }
-        let body = &buf[off + 8..off + 8 + len];
-        match cmd {
-            DIAG_CNTL_CMD_FEATURE_MASK if body.len() >= 8 => {
-                let modem_mask = u32::from_le_bytes(body[4..8].try_into().unwrap());
-                let mut local = DIAG_FEATURE_FEATURE_MASK_SUPPORT
-                    | DIAG_FEATURE_DIAG_MASTER_SETS_COMMON_MASK
-                    | DIAG_FEATURE_APPS_HDLC_ENCODE
-                    | DIAG_FEATURE_DIAG_ID
-                    | DIAG_FEATURE_DIAG_ID_FEATURE_MASK;
-                if cmd_file.is_some() {
-                    local |= DIAG_FEATURE_REQ_RSP_SUPPORT;
-                }
-                *features = modem_mask & local;
-                let _ = cntl_file.write_all(&build_cntl_feature_mask_pkt(*features));
-                send_read_only_masks(cntl_file, cmd_file.as_deref(), data_file, *diag_id, *features);
-                *masks_sent = true;
-            }
-            DIAG_CNTL_CMD_DIAG_ID if body.len() >= 8 => {
-                let version = u32::from_le_bytes(body[0..4].try_into().unwrap());
-                let incoming_id = u32::from_le_bytes(body[4..8].try_into().unwrap());
-                let name_off = if (*features & DIAG_FEATURE_DIAG_ID_FEATURE_MASK) != 0 && version >= 2 {
-                    if body.len() >= 12 {
-                        let flen = u32::from_le_bytes(body[8..12].try_into().unwrap()) as usize;
-                        12usize.saturating_add(flen)
-                    } else {
-                        body.len()
-                    }
-                } else {
-                    8
-                };
-                if name_off < body.len() {
-                    let raw_name = &body[name_off..];
-                    let nul_end = raw_name.iter().position(|&b| b == 0).unwrap_or(raw_name.len());
-                    let proc_name = &raw_name[..nul_end];
-                    let assigned = if version >= 3 && incoming_id != 0 {
-                        incoming_id as u8
-                    } else {
-                        2
-                    };
-                    *diag_id = assigned;
-                    if let Ok(c_name) = CString::new(proc_name) {
-                        let nb = c_name.as_bytes_with_nul();
-                        let hdr_len = (8 + nb.len()) as u32;
-                        let mut resp = Vec::with_capacity(8 + hdr_len as usize);
-                        resp.extend_from_slice(&DIAG_CNTL_CMD_DIAG_ID.to_le_bytes());
-                        resp.extend_from_slice(&hdr_len.to_le_bytes());
-                        resp.extend_from_slice(&1u32.to_le_bytes()); // version=1
-                        resp.extend_from_slice(&u32::from(assigned).to_le_bytes());
-                        resp.extend_from_slice(nb);
-                        let _ = cntl_file.write_all(&resp);
-                    }
-                }
-            }
-            _ => {}
-        }
-        off += 8 + len;
-    }
-}
-
-#[allow(dead_code)]
 fn send_read_only_masks(
-    cntl_file: &mut File,
-    cmd_file: Option<&File>,
-    data_file: &mut File,
+    cntl_sock: &Socket,
+    cntl_peer: Addr,
+    cmd_sock: &Socket,
+    cmd_peer: Option<Addr>,
     diag_id: u8,
     features: u32,
 ) {
-    let _ = cntl_file.write_all(&build_cntl_log_mask_pkt());
-    let _ = cntl_file.write_all(&build_cntl_diag_mode_pkt(diag_id));
-    let _ = cntl_file.write_all(&build_cntl_buffering_streaming_pkt(diag_id));
-    let set_mask_cmd = build_log_config_set_mask_cmd();
-    if let Some(mut cf) = cmd_file {
-        let _ = cf.write_all(&non_hdlc_encode(&set_mask_cmd));
-    } else if (features & DIAG_FEATURE_APPS_HDLC_ENCODE) != 0 {
-        let _ = data_file.write_all(&set_mask_cmd);
-    } else {
-        let _ = data_file.write_all(&hdlc_encode(&set_mask_cmd));
+    let _ = cntl_sock.send_to(&build_cntl_log_mask_pkt(), cntl_peer);
+    let _ = cntl_sock.send_to(&build_cntl_diag_mode_pkt(diag_id), cntl_peer);
+    let _ = cntl_sock.send_to(&build_cntl_buffering_streaming_pkt(diag_id), cntl_peer);
+    if let Some(cmd_addr) = cmd_peer {
+        let cmd = build_log_config_set_mask_cmd();
+        let framed = if (features & DIAG_FEATURE_APPS_HDLC_ENCODE) != 0 {
+            non_hdlc_encode(&cmd)
+        } else {
+            hdlc_encode(&cmd)
+        };
+        let _ = cmd_sock.send_to(&framed, cmd_addr);
     }
 }
 
-#[allow(dead_code)]
-fn run_diag_loop(stop: Arc<AtomicBool>, state: Arc<Mutex<DiagState>>) {
-    let Some((ctrl_path, ctrl_sys_name)) = find_mpss_rpmsg_ctrl() else {
+fn apply_data_chunk(
+    chunk: &[u8],
+    hdlc: &mut HdlcDecoder,
+    state: &Arc<Mutex<DiagState>>,
+) {
+    let now = unix_now();
+    let mut events = Vec::new();
+    if let Some(payload) = decode_non_hdlc_frame(chunk) {
+        if let Some(ev) = decode_diag_log_event(payload, now) {
+            events.push(ev);
+        }
+    } else {
+        for frame in hdlc.push(chunk) {
+            if let Some(ev) = decode_diag_log_event(&frame, now) {
+                events.push(ev);
+            }
+        }
+        if events.is_empty() && chunk.first() == Some(&DIAG_LOG_F) {
+            if let Some(ev) = decode_diag_log_event(chunk, now) {
+                events.push(ev);
+            }
+        }
+    }
+
+    update_state(state, |s| {
+        s.packets_seen = s.packets_seen.saturating_add(1);
+        for ev in events {
+            match ev {
+                DiagLogEvent::NasCapture(cap) => {
+                    s.status = format!("Captured {}", cap.source);
+                    s.last_capture = Some(cap);
+                }
+                DiagLogEvent::NrMeas { cells, note } => {
+                    s.nr_neighbors = cells;
+                    s.nr_meas_note = Some(note);
+                }
+                DiagLogEvent::NrMeasNote(note) => {
+                    s.nr_meas_note = Some(note);
+                }
+            }
+        }
+    });
+}
+
+fn run_qrtr_diag_loop(stop: Arc<AtomicBool>, state: Arc<Mutex<DiagState>>) {
+    let cntl_sock = match Socket::new() {
+        Ok(s) => s,
+        Err(e) => {
+            let denied = matches!(e.kind(), std::io::ErrorKind::PermissionDenied);
+            update_state(&state, |s| {
+                s.permission_denied = denied;
+                s.enabled = false;
+                s.status = format!("QRTR CNTL socket failed: {e}");
+            });
+            return;
+        }
+    };
+    let data_sock = match Socket::new() {
+        Ok(s) => s,
+        Err(e) => {
+            update_state(&state, |s| {
+                s.enabled = false;
+                s.status = format!("QRTR DATA socket failed: {e}");
+            });
+            return;
+        }
+    };
+    let cmd_sock = match Socket::new() {
+        Ok(s) => s,
+        Err(e) => {
+            update_state(&state, |s| {
+                s.enabled = false;
+                s.status = format!("QRTR CMD socket failed: {e}");
+            });
+            return;
+        }
+    };
+
+    // Follow linux-msm/diag router/peripheral-qrtr.c:317-320 exactly:
+    // publish CNTL(0) and DATA(2), lookup modem CMD(1), passing DIAG instance in `version`.
+    if let Err(e) = cntl_sock.publish_raw(
+        DIAG_QRTR_SERVICE_ID,
+        DIAG_QRTR_MODEM_BASE + DIAG_QRTR_INST_CNTL,
+        0,
+    ) {
         update_state(&state, |s| {
-            s.status = format!("MPSS RPMSG control device ({MPSS_RPROC_MATCH}) not found");
+            s.enabled = false;
+            s.status = format!("QRTR publish CNTL(0) failed: {e}");
         });
         return;
-    };
-    let ctrl_str = ctrl_path.display().to_string();
-    let ctrl_label = format!("{ctrl_str} [{ctrl_sys_name}]");
-    update_state(&state, |s| {
-        s.rpmsg_ctrl = Some(ctrl_label.clone());
-    });
+    }
+    if let Err(e) = data_sock.publish_raw(
+        DIAG_QRTR_SERVICE_ID,
+        DIAG_QRTR_MODEM_BASE + DIAG_QRTR_INST_DATA,
+        0,
+    ) {
+        let _ = cntl_sock.unpublish_raw(
+            DIAG_QRTR_SERVICE_ID,
+            DIAG_QRTR_MODEM_BASE + DIAG_QRTR_INST_CNTL,
+            0,
+        );
+        update_state(&state, |s| {
+            s.enabled = false;
+            s.status = format!("QRTR publish DATA(2) failed: {e}");
+        });
+        return;
+    }
+    let _ = cmd_sock.lookup_raw(
+        DIAG_QRTR_SERVICE_ID,
+        DIAG_QRTR_MODEM_BASE + DIAG_QRTR_INST_CMD,
+        0,
+    );
 
-    let ctrl_file = match OpenOptions::new().read(true).write(true).open(&ctrl_path) {
-        Ok(f) => f,
-        Err(e) => {
-            let denied = matches!(e.kind(), io::ErrorKind::PermissionDenied);
-            update_state(&state, |s| {
-                s.permission_denied = denied;
-                s.status = if denied {
-                    format!("Permission denied for {ctrl_label} (run as root for live AMBR/5QI)")
-                } else {
-                    format!("Failed to open {ctrl_label}: {e}")
-                };
-            });
-            return;
-        }
-    };
-
-    let mut cntl_file = match open_rpmsg_ept(&ctrl_file, &ctrl_label, "DIAG_CNTL") {
-        Ok(f) => f,
-        Err(e) => {
-            let denied = matches!(e.kind(), io::ErrorKind::PermissionDenied);
-            let avail = list_mpss_rpmsg_names();
-            update_state(&state, |s| {
-                s.permission_denied = denied;
-                s.status = format!("Failed DIAG_CNTL on {ctrl_label}: {e} | mpss_rpmsg=[{avail}]");
-            });
-            return;
-        }
-    };
-    let mut data_file = match open_rpmsg_ept(&ctrl_file, &ctrl_label, "DIAG")
-        .or_else(|_| open_rpmsg_ept(&ctrl_file, &ctrl_label, "DIAG_DATA"))
-    {
-        Ok(f) => f,
-        Err(e) => {
-            update_state(&state, |s| {
-                s.status = format!("Failed DIAG data on {ctrl_label}: {e}");
-            });
-            return;
-        }
-    };
-    let mut cmd_file = open_rpmsg_ept(&ctrl_file, &ctrl_label, "DIAG_CMD").ok();
-
-    let mut diag_id = 0u8;
-    let mut features = 0u32;
-    let mut masks_sent = false;
+    let mut session = DiagQrtrSession::default();
     let mut hdlc = HdlcDecoder::default();
     let mut buf = vec![0u8; 16384];
-
-    // Kick off read-only NAS log mask immediately in case modem skips feature negotiation.
-    send_read_only_masks(&mut cntl_file, cmd_file.as_ref(), &mut data_file, diag_id, features);
-    let started_at = Instant::now();
-    update_state(&state, |s| {
-        s.connected = true;
-        s.status = format!("Listening read-only on {ctrl_str} (0xB800/0xB80A/0xB0E2)");
-    });
 
     while !stop.load(Ordering::Relaxed) {
         let mut pfds = [
             libc::pollfd {
-                fd: cntl_file.as_raw_fd(),
+                fd: cntl_sock.raw_fd(),
                 events: libc::POLLIN,
                 revents: 0,
             },
             libc::pollfd {
-                fd: data_file.as_raw_fd(),
+                fd: data_sock.raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: cmd_sock.raw_fd(),
                 events: libc::POLLIN,
                 revents: 0,
             },
         ];
-        let n = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, 250) };
-        if n < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
+        // SAFETY: pfds points to 3 valid pollfd structs.
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, 200) };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
                 continue;
             }
-            update_state(&state, |s| {
-                s.connected = false;
-                s.status = format!("DIAG poll error: {err}");
-            });
             break;
         }
+        if rc == 0 {
+            continue;
+        }
 
+        // 1) CNTL socket: wait strictly for modem FEATURE_MASK(8) and DIAG_ID(33).
         if (pfds[0].revents & libc::POLLIN) != 0 {
-            loop {
-                match cntl_file.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(len) => handle_cntl_bytes(
-                        &buf[..len],
-                        &mut cntl_file,
-                        cmd_file.as_mut(),
-                        &mut data_file,
-                        &mut diag_id,
-                        &mut features,
-                        &mut masks_sent,
-                    ),
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                    Err(_) => break,
+            if let Ok((n, from)) = cntl_sock.recv_from(&mut buf) {
+                if from.port == qrtr::PORT_CTRL {
+                    if let Some((cmd, _, _, _)) = qrtr::try_parse_raw_ctrl(&buf[..n]) {
+                        if cmd == qrtr::TYPE_BYE || cmd == qrtr::TYPE_DEL_CLIENT {
+                            session.reset_cntl();
+                            update_state(&state, |s| {
+                                s.connected = false;
+                                s.handshake_done = false;
+                                s.status = "Modem disconnected, waiting on QRTR 4097...".to_owned();
+                            });
+                        }
+                    }
+                } else if n >= 8 {
+                    session.cntl_peer = Some(from);
+                    for sub in split_cntl_packets(&buf[..n]) {
+                        let cmd = u32::from_le_bytes(sub[0..4].try_into().unwrap());
+                        match cmd {
+                            DIAG_CNTL_CMD_FEATURE_MASK => {
+                                if let Some(modem_mask) = parse_cntl_feature_mask(sub) {
+                                    let agreed = negotiate_feature_mask(
+                                        modem_mask,
+                                        session.cmd_peer.is_some(),
+                                    );
+                                    session.agreed_features = agreed;
+                                    session.feature_done = true;
+                                    let resp = build_cntl_feature_mask_pkt(agreed);
+                                    let _ = cntl_sock.send_to(&resp, from);
+                                    update_state(&state, |s| {
+                                        s.connected = true;
+                                        s.status = format!(
+                                            "Handshake: FEATURE_MASK {agreed:#x} (waiting DIAG_ID)"
+                                        );
+                                    });
+                                }
+                            }
+                            DIAG_CNTL_CMD_DIAG_ID => {
+                                if let Some((ver, req_id, proc_name)) =
+                                    parse_diag_id_req(sub, session.agreed_features)
+                                {
+                                    let assigned = session.assign_diag_id(&proc_name, ver, req_id);
+                                    session.diag_id = u8::try_from(assigned).unwrap_or(0);
+                                    session.diag_id_done = true;
+                                    let resp = build_cntl_diag_id_resp(assigned, &proc_name);
+                                    let _ = cntl_sock.send_to(&resp, from);
+                                    update_state(&state, |s| {
+                                        s.connected = true;
+                                        s.status = format!(
+                                            "Handshake: DIAG_ID={assigned} ({proc_name})"
+                                        );
+                                    });
+                                }
+                            }
+                            DIAG_CNTL_CMD_REGISTER
+                            | DIAG_CNTL_CMD_NUM_PRESETS
+                            | DIAG_CNTL_CMD_DEREGISTER => {}
+                            _ => {}
+                        }
+                    }
+
+                    if session.ready_for_masks() {
+                        send_read_only_masks(
+                            &cntl_sock,
+                            from,
+                            &cmd_sock,
+                            session.cmd_peer,
+                            session.diag_id,
+                            session.agreed_features,
+                        );
+                        session.masks_sent = true;
+                        update_state(&state, |s| {
+                            s.connected = true;
+                            s.handshake_done = true;
+                            s.status = format!(
+                                "Listening QRTR 4097 (diag_id={}, 0xB97F/0xB800/0xB0E2)",
+                                session.diag_id
+                            );
+                        });
+                    }
                 }
             }
         }
-        if !masks_sent && started_at.elapsed() > Duration::from_secs(2) {
-            send_read_only_masks(&mut cntl_file, cmd_file.as_ref(), &mut data_file, diag_id, features);
-            masks_sent = true;
+
+        // 2) DATA socket: non-HDLC (or HDLC fallback) log packets.
+        if (pfds[1].revents & libc::POLLIN) != 0 {
+            if let Ok((n, from)) = data_sock.recv_from(&mut buf) {
+                if from.port == qrtr::PORT_CTRL {
+                    if let Some((cmd, _, _, _)) = qrtr::try_parse_raw_ctrl(&buf[..n]) {
+                        if cmd == qrtr::TYPE_BYE || cmd == qrtr::TYPE_DEL_CLIENT {
+                            update_state(&state, |s| {
+                                s.connected = false;
+                            });
+                        }
+                    }
+                } else if n > 0 {
+                    apply_data_chunk(&buf[..n], &mut hdlc, &state);
+                }
+            }
         }
 
-        if (pfds[1].revents & libc::POLLIN) != 0 {
-            loop {
-                match data_file.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(len) => {
-                        let chunk = &buf[..len];
-                        let now = unix_now();
-                        let mut parsed = Vec::new();
-                        if (features & DIAG_FEATURE_APPS_HDLC_ENCODE) != 0 {
-                            if let Some(cap) = decode_diag_log_packet(chunk, now) {
-                                parsed.push(cap);
-                            }
-                        } else {
-                            for frame in hdlc.push(chunk) {
-                                if let Some(cap) = decode_diag_log_packet(&frame, now) {
-                                    parsed.push(cap);
+        // 3) CMD socket: server discovery for modem CMD(1) + responses.
+        if (pfds[2].revents & libc::POLLIN) != 0 {
+            if let Ok((n, from)) = cmd_sock.recv_from(&mut buf) {
+                if from.port == qrtr::PORT_CTRL {
+                    if let Some((cmd, svc, _raw_inst, addr)) = qrtr::try_parse_raw_ctrl(&buf[..n]) {
+                        match cmd {
+                            qrtr::TYPE_NEW_SERVER if svc == DIAG_QRTR_SERVICE_ID && addr.port != 0 => {
+                                session.cmd_peer = Some(addr);
+                                // If handshake already completed before CMD appeared, send 0x73 once.
+                                if session.masks_sent {
+                                    let log_cmd = build_log_config_set_mask_cmd();
+                                    let framed = if (session.agreed_features & DIAG_FEATURE_APPS_HDLC_ENCODE) != 0 {
+                                        non_hdlc_encode(&log_cmd)
+                                    } else {
+                                        hdlc_encode(&log_cmd)
+                                    };
+                                    let _ = cmd_sock.send_to(&framed, addr);
                                 }
                             }
-                            if parsed.is_empty() && chunk.first() == Some(&DIAG_LOG_F) {
-                                if let Some(cap) = decode_diag_log_packet(chunk, now) {
-                                    parsed.push(cap);
-                                }
+                            qrtr::TYPE_DEL_SERVER | qrtr::TYPE_BYE => {
+                                session.cmd_peer = None;
                             }
+                            _ => {}
                         }
-                        update_state(&state, |s| {
-                            s.packets_seen = s.packets_seen.saturating_add(1);
-                            if let Some(last) = parsed.into_iter().last() {
-                                s.status = format!("Captured {}", last.source);
-                                s.last_capture = Some(last);
-                            }
-                        });
                     }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                    Err(_) => break,
+                } else if n > 0 {
+                    apply_data_chunk(&buf[..n], &mut hdlc, &state);
                 }
             }
         }
     }
+
+    // Always unpublish and remove lookup on clean stop.
+    let _ = cmd_sock.remove_lookup_raw(
+        DIAG_QRTR_SERVICE_ID,
+        DIAG_QRTR_MODEM_BASE + DIAG_QRTR_INST_CMD,
+        0,
+    );
+    let _ = data_sock.unpublish_raw(
+        DIAG_QRTR_SERVICE_ID,
+        DIAG_QRTR_MODEM_BASE + DIAG_QRTR_INST_DATA,
+        0,
+    );
+    let _ = cntl_sock.unpublish_raw(
+        DIAG_QRTR_SERVICE_ID,
+        DIAG_QRTR_MODEM_BASE + DIAG_QRTR_INST_CNTL,
+        0,
+    );
 }
 
 #[cfg(test)]
@@ -1449,6 +1646,15 @@ mod tests {
         pkt
     }
 
+    fn encode_q7_neg(val: f64) -> u32 {
+        // Inverse of parse_float_q7 for negative dBm/dB values.
+        let floor = val.floor();
+        let frac = ((val - floor) * 128.0).round() as u32;
+        let neg = (-floor) as u32;
+        let integer = ((neg - 1) ^ 0xff) & 0xff;
+        (integer << 7) | (frac & 0x7f)
+    }
+
     #[test]
     fn decodes_5g_ambr_table_and_hdlc_round_trip() {
         assert_eq!(decode_5g_ambr_rate(0x06, 500), Some(500_000_000)); // 500 Mbps
@@ -1463,24 +1669,161 @@ mod tests {
         let mut dec = HdlcDecoder::default();
         assert_eq!(dec.push(&encoded), vec![payload.to_vec()]);
 
+        let nhdlc = non_hdlc_encode(payload);
+        assert_eq!(decode_non_hdlc_frame(&nhdlc), Some(payload.as_slice()));
+
         let mask_cmd = build_log_config_set_mask_cmd();
         assert_eq!(u32::from_le_bytes(mask_cmd[0..4].try_into().unwrap()), 0x73);
         assert_eq!(u32::from_le_bytes(mask_cmd[4..8].try_into().unwrap()), 3);
         assert_eq!(u32::from_le_bytes(mask_cmd[8..12].try_into().unwrap()), 0x0b);
+        assert!(u32::from_le_bytes(mask_cmd[12..16].try_into().unwrap()) >= 0x0980);
         let mask = &mask_cmd[16..];
         assert_ne!(mask[0x00e2 / 8] & (1 << (0x00e2 % 8)), 0);
         assert_ne!(mask[0x0800 / 8] & (1 << (0x0800 % 8)), 0);
+        assert_ne!(mask[0x097f / 8] & (1 << (0x097f % 8)), 0);
+    }
+
+    #[test]
+    fn decodes_0xb97f_v3_0_and_handles_unknown_version_safely() {
+        let rsrp_serv = encode_q7_neg(-88.50);
+        let rsrq_serv = encode_q7_neg(-10.25);
+        let rsrp_nbr = encode_q7_neg(-95.75);
+        let rsrq_nbr = encode_q7_neg(-12.50);
+
+        assert!((parse_float_q7(rsrp_serv) - (-88.50)).abs() < 0.01);
+        assert!((parse_float_q7(rsrq_nbr) - (-12.50)).abs() < 0.01);
+
+        let mut body = Vec::new();
+        // Version 3.0: rel_min=0, rel_maj=3
+        body.extend_from_slice(&0u16.to_le_bytes());
+        body.extend_from_slice(&3u16.to_le_bytes());
+        // Shared header v3.0 (16B): unknown(4), num_layers=1(1), ssb_per(1), null(2), freq_off(4), timing_off(4)
+        body.extend_from_slice(&0u32.to_le_bytes());
+        body.push(1); // num_layers
+        body.push(20); // ssb_periodicity
+        body.extend_from_slice(&0u16.to_le_bytes());
+        body.extend_from_slice(&0u32.to_le_bytes());
+        body.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(body.len(), 20);
+
+        // Carrier header v3.0 (40B)
+        let mut car = vec![0u8; 40];
+        car[0..4].copy_from_slice(&627_264u32.to_le_bytes()); // raster_arfcn (n78)
+        car[4] = 0; // cc_id
+        car[5] = 2; // num_cells
+        car[6..8].copy_from_slice(&331u16.to_le_bytes()); // serv_cell_pci
+        car[8] = 0; // serv_cell_index
+        body.extend_from_slice(&car);
+
+        // Cell 0 (serving PCI=331, 1 beam of 84B)
+        body.extend_from_slice(&331u16.to_le_bytes());
+        body.extend_from_slice(&100u16.to_le_bytes()); // pbch_sfn
+        body.push(1); // num_beams
+        body.extend_from_slice(&[0u8; 3]);
+        body.extend_from_slice(&rsrp_serv.to_le_bytes());
+        body.extend_from_slice(&rsrq_serv.to_le_bytes());
+        body.extend_from_slice(&[0u8; 84]); // beam 0
+
+        // Cell 1 (neighbor PCI=412, 0 beams)
+        body.extend_from_slice(&412u16.to_le_bytes());
+        body.extend_from_slice(&101u16.to_le_bytes());
+        body.push(0); // num_beams
+        body.extend_from_slice(&[0u8; 3]);
+        body.extend_from_slice(&rsrp_nbr.to_le_bytes());
+        body.extend_from_slice(&rsrq_nbr.to_le_bytes());
+
+        let pkt = wrap_diag_log(LOG_NR_ML1_MEAS_DB_UPDATE, &body);
+        let ev = decode_diag_log_event(&pkt, 1000).unwrap();
+        match ev {
+            DiagLogEvent::NrMeas { cells, note } => {
+                assert_eq!(note, "0xB97F v3.0: 2 cells");
+                assert_eq!(cells.len(), 2);
+                assert!(cells[0].is_serving);
+                assert_eq!(cells[0].arfcn, 627_264);
+                assert_eq!(cells[0].pci, 331);
+                assert_eq!(cells[0].rsrp_centi_dbm, Some(-8850));
+                assert_eq!(cells[0].rsrq_centi_db, Some(-1025));
+                assert_eq!(cells[0].num_beams, 1);
+                assert!(!cells[1].is_serving);
+                assert_eq!(cells[1].pci, 412);
+                assert_eq!(cells[1].rsrp_centi_dbm, Some(-9575));
+                assert_eq!(cells[1].rsrq_centi_db, Some(-1250));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // Unknown higher version (e.g. v4.2) must never panic and must report hex preview.
+        let mut unk = vec![0x02, 0x00, 0x04, 0x00];
+        unk.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+        let err = parse_nr_ml1_meas_db_0xb97f(&unk).unwrap_err();
+        assert!(err.contains("unknown v4.2"));
+        assert!(err.contains("deadbeef"));
+    }
+
+    #[test]
+    fn decodes_qrtr_diag_cntl_feature_mask_and_diag_id_handshake() {
+        // Feature mask request from modem.
+        let modem_features = DIAG_FEATURE_FEATURE_MASK_SUPPORT
+            | DIAG_FEATURE_DIAG_MASTER_SETS_COMMON_MASK
+            | DIAG_FEATURE_APPS_HDLC_ENCODE
+            | DIAG_FEATURE_SOCKETS_ENABLED
+            | DIAG_FEATURE_DIAG_ID
+            | DIAG_FEATURE_DIAG_ID_FEATURE_MASK;
+        let fm_pkt = build_cntl_feature_mask_pkt(modem_features);
+        assert_eq!(parse_cntl_feature_mask(&fm_pkt), Some(modem_features));
+        let agreed = negotiate_feature_mask(modem_features, false);
+        assert_eq!(agreed, modem_features);
+        let agreed_with_cmd = negotiate_feature_mask(modem_features | DIAG_FEATURE_REQ_RSP_SUPPORT, true);
+        assert_ne!(agreed_with_cmd & DIAG_FEATURE_REQ_RSP_SUPPORT, 0);
+
+        // DIAG_ID v3 request with feature_len=4 and process_name="modem/root_pd".
+        let pname = b"modem/root_pd\0";
+        let mut id_req = Vec::new();
+        id_req.extend_from_slice(&DIAG_CNTL_CMD_DIAG_ID.to_le_bytes());
+        id_req.extend_from_slice(&((12 + 4 + pname.len()) as u32).to_le_bytes());
+        id_req.extend_from_slice(&3u32.to_le_bytes()); // version=3
+        id_req.extend_from_slice(&5u32.to_le_bytes()); // diag_id=5
+        id_req.extend_from_slice(&4u32.to_le_bytes()); // feature_len=4
+        id_req.extend_from_slice(&[0x01, 0x02, 0x03, 0x04]); // feature_mask
+        id_req.extend_from_slice(pname);
+
+        let (ver, req_id, name) = parse_diag_id_req(&id_req, agreed).unwrap();
+        assert_eq!(ver, 3);
+        assert_eq!(req_id, 5);
+        assert_eq!(name, "modem/root_pd");
+
+        // Strict gate: masks must NOT be sent until both FEATURE_MASK and DIAG_ID complete.
+        let mut sess = DiagQrtrSession::default();
+        assert!(!sess.ready_for_masks());
+        sess.agreed_features = agreed;
+        sess.feature_done = true;
+        assert!(!sess.ready_for_masks());
+        let assigned = sess.assign_diag_id(&name, ver, req_id);
+        assert_eq!(assigned, 5);
+        sess.diag_id = 5;
+        sess.diag_id_done = true;
+        assert!(sess.ready_for_masks());
+
+        let id_resp = build_cntl_diag_id_resp(assigned, &name);
+        assert_eq!(u32::from_le_bytes(id_resp[0..4].try_into().unwrap()), DIAG_CNTL_CMD_DIAG_ID);
+        assert_eq!(u32::from_le_bytes(id_resp[8..12].try_into().unwrap()), 1); // v1
+        assert_eq!(u32::from_le_bytes(id_resp[12..16].try_into().unwrap()), 5);
+        assert_eq!(&id_resp[16..], pname);
+
+        // Concatenated CNTL sub-packets.
+        let mut combo = fm_pkt.clone();
+        combo.extend_from_slice(&id_req);
+        let parts = split_cntl_packets(&combo);
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0], fm_pkt.as_slice());
+        assert_eq!(parts[1], id_req.as_slice());
     }
 
     #[test]
     fn decodes_5gsm_c2_pdu_session_accept_with_ambr_5qi_qfi() {
-        // QoS rule #1: DQR=1, op=create(1), num_pf=0, precedence=255, QFI=1.
         let rule = [0x01, 0x00, 0x03, 0x30, 0xff, 0x01];
-        // Session-AMBR: DL = 500 Mbps (unit 0x06, 0x01f4), UL = 100 Mbps (unit 0x06, 0x0064).
         let ambr = [0x06, 0x06, 0x01, 0xf4, 0x06, 0x00, 0x64];
-        // Optional IE 0x79 (Authorized QoS flow descriptions): QFI=1, create(0x20), E=1|1 param, 5QI(0x01, len=1, val=9).
         let qfd = [0x79, 0x00, 0x06, 0x01, 0x20, 0x41, 0x01, 0x01, 0x09];
-        // Optional IE 0x25 (DNN): "3gnet".
         let dnn = [0x25, 0x06, 0x05, b'3', b'g', b'n', b'e', b't'];
 
         let mut nas = vec![
@@ -1492,7 +1835,7 @@ mod tests {
         nas.extend_from_slice(&qfd);
         nas.extend_from_slice(&dnn);
 
-        let mut body = vec![1, 0, 0, 0, 15, 2, 0]; // version=1, rel 15.2.0
+        let mut body = vec![1, 0, 0, 0, 15, 2, 0];
         body.extend_from_slice(&nas);
         let pkt = wrap_diag_log(LOG_NR_NAS_5GSM_PLAIN_IN, &body);
         let cap = decode_diag_log_packet(&pkt, 1_766_000_123).unwrap();
@@ -1506,7 +1849,6 @@ mod tests {
         assert_eq!(cap.format_ambr().as_deref(), Some("DL 500.0 Mbps / UL 100.0 Mbps"));
         assert_eq!(cap.format_qos_id().as_deref(), Some("5QI 9 (QFI 1)"));
 
-        // Also verify 5GMM DL NAS Transport (0x68) unwrap inside 0xB80A.
         let mut tpt = vec![EPD_5GMM, 0x00, MSG_5GMM_DL_NAS_TRANSPORT, 0x01];
         tpt.extend_from_slice(&(nas.len() as u16).to_be_bytes());
         tpt.extend_from_slice(&nas);
@@ -1519,7 +1861,6 @@ mod tests {
 
     #[test]
     fn decodes_5gsm_c9_modification_and_lte_esm_c1_qci_apn_ambr() {
-        // 5GSM 0xC9 with IEI 0x2A Session-AMBR (1 Gbps / 200 Mbps).
         let mod_nas = [
             EPD_5GSM, 0x01, 0x00, MSG_5GSM_PDU_SESSION_MOD_COMMAND,
             0x2a, 0x06, 0x0b, 0x00, 0x01, 0x06, 0x00, 0xc8,
@@ -1531,9 +1872,6 @@ mod tests {
         assert_eq!(mcap.dl_ambr_bps, Some(1_000_000_000));
         assert_eq!(mcap.ul_ambr_bps, Some(200_000_000));
 
-        // LTE ESM 0xC1: EBI=5, PD=0x02, PTI=1, EPS QoS=[len=1, QCI=9], APN="3gnet", PDN=[len=5, v4],
-        // APN-AMBR IEI=0x5E: base DL=0xfe (8640), base UL=0xfe, ext DL=0xfa (256 Mbps), ext UL=0x90 (86 Mbps),
-        // ext2 DL=1 (+256 Mbps => 512 Mbps), ext2 UL=0 (86 Mbps).
         let esm_nas = [
             0x52, 0x01, MSG_ESM_ACT_DEFAULT_BEARER_REQ,
             0x01, 0x09,
@@ -1557,63 +1895,14 @@ mod tests {
     fn diag_monitor_is_disabled_by_default_for_sm8750_safety() {
         let m = DiagMonitor::start();
         let st = m.snapshot();
+        assert!(!m.is_enabled());
+        assert!(!st.enabled);
         assert!(!st.connected);
+        assert!(!st.handshake_done);
         assert!(!st.permission_denied);
-        assert!(st.rpmsg_ctrl.is_none());
+        assert!(st.transport.is_none());
         assert!(st.last_capture.is_none());
+        assert!(st.nr_neighbors.is_empty());
         assert_eq!(st.status, DIAG_DISABLED_REASON);
-    }
-
-    #[test]
-    fn discovers_mpss_rpmsg_ctrl_and_skips_nameless_epts() {
-        use std::os::unix::fs::symlink;
-        assert_eq!(std::mem::size_of::<RpmsgEndpointInfo>(), 40);
-        assert_eq!(RPMSG_CREATE_EPT_IOCTL, (1u64 << 30) | (40u64 << 16) | (0xb5u64 << 8) | 0x01);
-
-        let root = std::env::temp_dir().join(format!("bixi-rpmsg-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        let sysfs = root.join("sys_bus");
-        let class = root.join("sys_class");
-        let dev = root.join("dev");
-        fs::create_dir_all(&sysfs).unwrap();
-        fs::create_dir_all(&class).unwrap();
-        fs::create_dir_all(&dev).unwrap();
-
-        // Simulate ADSP (ctrl2), CDSP (ctrl1), and MPSS (ctrl0) under /sys/bus/rpmsg/devices.
-        let adsp = sysfs.join("6800000.remoteproc:glink-edge.rpmsg_ctrl.0.0/rpmsg/rpmsg_ctrl2");
-        let cdsp = sysfs.join("32300000.remoteproc:glink-edge.rpmsg_ctrl.0.0/rpmsg/rpmsg_ctrl1");
-        let mpss = sysfs.join("4080000.remoteproc:glink-edge.rpmsg_ctrl.0.0/rpmsg/rpmsg_ctrl0");
-        fs::create_dir_all(&adsp).unwrap();
-        fs::create_dir_all(&cdsp).unwrap();
-        fs::create_dir_all(&mpss).unwrap();
-        fs::write(dev.join("rpmsg_ctrl0"), b"").unwrap();
-        fs::write(dev.join("rpmsg_ctrl1"), b"").unwrap();
-        fs::write(dev.join("rpmsg_ctrl2"), b"").unwrap();
-
-        let (picked, label) = find_mpss_rpmsg_ctrl_in(&sysfs, &class, &dev).unwrap();
-        assert_eq!(picked, dev.join("rpmsg_ctrl0"));
-        assert!(label.contains("4080000.remoteproc:glink-edge.rpmsg_ctrl.0.0"));
-
-        // Simulate /sys/class/rpmsg: rpmsg0 has NO name file (old `.ok()?` bug aborted here!),
-        // rpmsg1 is ADSP DIAG_CNTL (must be ignored), rpmsg2 is MPSS DIAG_CNTL (must be matched).
-        let target_adsp = root.join("devices/platform/soc@0/6800000.remoteproc/rpmsg1");
-        let target_mpss = root.join("devices/platform/soc@0/4080000.remoteproc/rpmsg2");
-        let target_empty = root.join("devices/platform/soc@0/4080000.remoteproc/rpmsg0");
-        fs::create_dir_all(&target_adsp).unwrap();
-        fs::create_dir_all(&target_mpss).unwrap();
-        fs::create_dir_all(&target_empty).unwrap();
-        fs::write(target_adsp.join("name"), b"DIAG_CNTL\n").unwrap();
-        fs::write(target_mpss.join("name"), b"DIAG_CNTL\n").unwrap();
-        symlink(&target_empty, class.join("rpmsg0")).unwrap();
-        symlink(&target_adsp, class.join("rpmsg1")).unwrap();
-        symlink(&target_mpss, class.join("rpmsg2")).unwrap();
-        fs::write(dev.join("rpmsg0"), b"").unwrap();
-        fs::write(dev.join("rpmsg1"), b"").unwrap();
-        fs::write(dev.join("rpmsg2"), b"").unwrap();
-
-        let ept = find_existing_rpmsg_ept_in(&class, &sysfs, &dev, "DIAG_CNTL").unwrap();
-        assert_eq!(ept, dev.join("rpmsg2"));
-
-        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -11,9 +11,12 @@ pub const AF_QIPCRTR: libc::c_int = 42;
 /// Kernel name-service control port on the local node.
 pub const PORT_CTRL: u32 = 0xffff_fffe;
 
+pub const TYPE_BYE: u32 = 2;
 pub const TYPE_NEW_SERVER: u32 = 4;
 pub const TYPE_DEL_SERVER: u32 = 5;
+pub const TYPE_DEL_CLIENT: u32 = 6;
 pub const TYPE_NEW_LOOKUP: u32 = 10;
+pub const TYPE_DEL_LOOKUP: u32 = 11;
 
 /// A QRTR `(node, port)` address.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -161,6 +164,71 @@ impl Socket {
         }
         self.recv_from(buf).map(Some)
     }
+
+    pub fn raw_fd(&self) -> libc::c_int {
+        self.fd.as_raw_fd()
+    }
+
+    /// Publish a service using explicit `(version, instance)` fields (libqrtr wire order:
+    /// `raw_instance = (instance << 8) | version`). Used by DIAG service 4097.
+    pub fn publish_raw(&self, service: u32, version: u16, instance: u16) -> io::Result<()> {
+        let local = self.local_addr()?;
+        let raw_inst = pack_raw_instance(version, instance);
+        let pkt = build_ctrl_packet(TYPE_NEW_SERVER, service, raw_inst, 0, 0);
+        self.send_to(
+            &pkt,
+            Addr {
+                node: local.node,
+                port: PORT_CTRL,
+            },
+        )?;
+        Ok(())
+    }
+
+    /// Unpublish a service previously registered with `publish_raw`.
+    pub fn unpublish_raw(&self, service: u32, version: u16, instance: u16) -> io::Result<()> {
+        let local = self.local_addr()?;
+        let raw_inst = pack_raw_instance(version, instance);
+        let pkt = build_ctrl_packet(TYPE_DEL_SERVER, service, raw_inst, local.node, local.port);
+        self.send_to(
+            &pkt,
+            Addr {
+                node: local.node,
+                port: PORT_CTRL,
+            },
+        )?;
+        Ok(())
+    }
+
+    /// Register a lookup for `(service, version, instance)` using explicit libqrtr packing.
+    pub fn lookup_raw(&self, service: u32, version: u16, instance: u16) -> io::Result<()> {
+        let local = self.local_addr()?;
+        let raw_inst = pack_raw_instance(version, instance);
+        let pkt = build_ctrl_packet(TYPE_NEW_LOOKUP, service, raw_inst, 0, 0);
+        self.send_to(
+            &pkt,
+            Addr {
+                node: local.node,
+                port: PORT_CTRL,
+            },
+        )?;
+        Ok(())
+    }
+
+    /// Remove a lookup previously registered with `lookup_raw`.
+    pub fn remove_lookup_raw(&self, service: u32, version: u16, instance: u16) -> io::Result<()> {
+        let local = self.local_addr()?;
+        let raw_inst = pack_raw_instance(version, instance);
+        let pkt = build_ctrl_packet(TYPE_DEL_LOOKUP, service, raw_inst, local.node, local.port);
+        self.send_to(
+            &pkt,
+            Addr {
+                node: local.node,
+                port: PORT_CTRL,
+            },
+        )?;
+        Ok(())
+    }
 }
 
 /// A service entry reported by the QRTR name service.
@@ -180,12 +248,48 @@ pub enum Event {
     Listed,
 }
 
+/// Pack `(version, instance)` identically to `libqrtr`: `(instance << 8) | version`.
+pub const fn pack_raw_instance(version: u16, instance: u16) -> u32 {
+    ((instance as u32) << 8) | (version as u32)
+}
+
+/// Build a generic 20-byte QRTR name-service control packet.
+pub fn build_ctrl_packet(
+    cmd: u32,
+    service: u32,
+    raw_instance: u32,
+    node: u32,
+    port: u32,
+) -> [u8; 20] {
+    let mut pkt = [0u8; 20];
+    pkt[0..4].copy_from_slice(&cmd.to_le_bytes());
+    pkt[4..8].copy_from_slice(&service.to_le_bytes());
+    pkt[8..12].copy_from_slice(&raw_instance.to_le_bytes());
+    pkt[12..16].copy_from_slice(&node.to_le_bytes());
+    pkt[16..20].copy_from_slice(&port.to_le_bytes());
+    pkt
+}
+
 /// Build a 20-byte `TYPE_NEW_LOOKUP` control packet for `service` (0 = all services).
 pub fn build_lookup_packet(service: u32) -> [u8; 20] {
-    let mut pkt = [0u8; 20];
-    pkt[0..4].copy_from_slice(&TYPE_NEW_LOOKUP.to_le_bytes());
-    pkt[4..8].copy_from_slice(&service.to_le_bytes());
-    pkt
+    build_ctrl_packet(TYPE_NEW_LOOKUP, service, 0, 0, 0)
+}
+
+/// Parse a raw 20-byte QRTR control packet into `(cmd, service, raw_instance, addr)`.
+pub fn try_parse_raw_ctrl(pkt: &[u8]) -> Option<(u32, u32, u32, Addr)> {
+    if pkt.len() < 20 {
+        return None;
+    }
+    let word = |i: usize| u32::from_le_bytes(pkt[i * 4..i * 4 + 4].try_into().unwrap());
+    Some((
+        word(0),
+        word(1),
+        word(2),
+        Addr {
+            node: word(3),
+            port: word(4),
+        },
+    ))
 }
 
 /// Parse a QRTR control packet from `PORT_CTRL`.
@@ -297,5 +401,31 @@ mod tests {
         assert_eq!(&pkt[0..4], &TYPE_NEW_LOOKUP.to_le_bytes());
         assert_eq!(&pkt[4..8], &3u32.to_le_bytes());
         assert!(pkt[8..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn encodes_and_parses_diag_publish_ctrl_packets() {
+        // DIAG uses instance_base + DIAG_INSTANCE_* in the `version` arg (instance=0).
+        assert_eq!(pack_raw_instance(0, 0), 0);
+        assert_eq!(pack_raw_instance(1, 0), 1);
+        assert_eq!(pack_raw_instance(2, 0), 2);
+
+        let pub_data = build_ctrl_packet(TYPE_NEW_SERVER, 4097, pack_raw_instance(2, 0), 0, 0);
+        assert_eq!(
+            try_parse_raw_ctrl(&pub_data),
+            Some((TYPE_NEW_SERVER, 4097, 2, Addr { node: 0, port: 0 }))
+        );
+
+        let del_cntl = build_ctrl_packet(TYPE_DEL_SERVER, 4097, pack_raw_instance(0, 0), 1, 77);
+        assert_eq!(
+            try_parse_raw_ctrl(&del_cntl),
+            Some((TYPE_DEL_SERVER, 4097, 0, Addr { node: 1, port: 77 }))
+        );
+
+        let bye = build_ctrl_packet(TYPE_BYE, 0, 0, 3, 0);
+        assert_eq!(
+            try_parse_raw_ctrl(&bye),
+            Some((TYPE_BYE, 0, 0, Addr { node: 3, port: 0 }))
+        );
     }
 }
