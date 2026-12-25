@@ -183,12 +183,12 @@ stop_processes() {
 }
 
 setup_policy_rules() {
+    # Remove any legacy bypass rules so hotspot clients share mihomo TUN when active.
     if command -v ip >/dev/null 2>&1; then
         ip -4 rule del pref 8990 iif "$IFACE" lookup main 2>/dev/null || true
         ip -4 rule del pref 8991 to "$NET" lookup main 2>/dev/null || true
-        ip -4 rule add pref 8990 iif "$IFACE" lookup main 2>/dev/null || true
-        ip -4 rule add pref 8991 to "$NET" lookup main 2>/dev/null || true
     fi
+    sysctl -w net.ipv4.conf.all.rp_filter=0 "net.ipv4.conf.$IFACE.rp_filter=0" >/dev/null 2>&1 || true
 }
 
 remove_policy_rules() {
@@ -433,7 +433,8 @@ table inet bixi_hotspot {
     }
     chain postrouting {
         type nat hook postrouting priority 100; policy accept;
-        ip saddr $NET oifname != "$IFACE" masquerade
+        # Do not SNAT packets entering mihomo/TUN so the proxy sees real client IPs.
+        ip saddr $NET oifname != { "$IFACE", "Meta", "utun*", "tun*" } masquerade
     }
 }
 EOF
