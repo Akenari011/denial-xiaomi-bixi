@@ -87,6 +87,8 @@ struct RpmsgEndpointInfo {
     dst: u32,
 }
 
+const _: () = assert!(std::mem::size_of::<RpmsgEndpointInfo>() == 40);
+
 /// Parsed carrier-provisioned AMBR / QoS snapshot captured from DIAG OTA signaling.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DiagCapture {
@@ -862,48 +864,116 @@ pub fn decode_diag_log_packet(pkt: &[u8], now_unix: u64) -> Option<DiagCapture> 
 // RPMSG control device discovery & background listener
 // ---------------------------------------------------------------------------
 
-fn find_mpss_rpmsg_ctrl() -> Option<PathBuf> {
-    let entries = fs::read_dir(RPMSG_SYSFS_DIR).ok()?;
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if !name.contains(MPSS_RPROC_MATCH) || !name.contains("rpmsg_ctrl") {
-            continue;
-        }
-        let rpmsg_sub = entry.path().join("rpmsg");
-        if let Ok(sub_entries) = fs::read_dir(&rpmsg_sub) {
-            for sub in sub_entries.flatten() {
-                let sub_name = sub.file_name().to_string_lossy().into_owned();
-                if sub_name.starts_with("rpmsg_ctrl") {
-                    let dev = Path::new("/dev").join(&sub_name);
+fn path_matches_mpss(path: &Path) -> bool {
+    let target = fs::canonicalize(path).or_else(|_| fs::read_link(path));
+    match target {
+        Ok(p) => p.to_string_lossy().contains(MPSS_RPROC_MATCH),
+        Err(_) => false,
+    }
+}
+
+fn find_mpss_rpmsg_ctrl_in(
+    sysfs_dir: &Path,
+    class_dir: &Path,
+    dev_dir: &Path,
+) -> Option<(PathBuf, String)> {
+    // 1) Preferred: /sys/bus/rpmsg/devices/*4080000.remoteproc*rpmsg_ctrl*/rpmsg/rpmsg_ctrlN
+    if let Ok(entries) = fs::read_dir(sysfs_dir) {
+        let mut devs: Vec<(bool, String, PathBuf)> = entries
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if !name.contains(MPSS_RPROC_MATCH) || !name.contains("rpmsg_ctrl") {
+                    return None;
+                }
+                let prefer = !name.contains("glink-edge.rpmsg_ctrl");
+                Some((prefer, name, e.path()))
+            })
+            .collect();
+        devs.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+        for (_, sys_name, sys_path) in devs {
+            if let Ok(sub_entries) = fs::read_dir(sys_path.join("rpmsg")) {
+                let mut subs: Vec<String> = sub_entries
+                    .flatten()
+                    .map(|s| s.file_name().to_string_lossy().into_owned())
+                    .filter(|s| s.starts_with("rpmsg_ctrl"))
+                    .collect();
+                subs.sort();
+                for sub_name in subs {
+                    let dev = dev_dir.join(&sub_name);
                     if dev.exists() {
-                        return Some(dev);
+                        return Some((dev, sys_name));
                     }
                 }
             }
         }
-        let direct = Path::new("/dev").join(&name);
-        if direct.exists() {
-            return Some(direct);
-        }
     }
-    // Fallback: check /sys/class/rpmsg/rpmsg_ctrl* symlink targets.
-    if let Ok(entries) = fs::read_dir(RPMSG_CLASS_DIR) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if !name.starts_with("rpmsg_ctrl") {
-                continue;
-            }
-            if let Ok(target) = fs::read_link(entry.path()) {
-                if target.to_string_lossy().contains(MPSS_RPROC_MATCH) {
-                    let dev = Path::new("/dev").join(&name);
-                    if dev.exists() {
-                        return Some(dev);
-                    }
+    // 2) Fallback: /sys/class/rpmsg/rpmsg_ctrl* symlink pointing into 4080000.remoteproc.
+    if let Ok(entries) = fs::read_dir(class_dir) {
+        let mut cls: Vec<(String, PathBuf)> = entries
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                name.starts_with("rpmsg_ctrl").then(|| (name, e.path()))
+            })
+            .collect();
+        cls.sort_by(|a, b| a.0.cmp(&b.0));
+        for (name, path) in cls {
+            if path_matches_mpss(&path) {
+                let dev = dev_dir.join(&name);
+                if dev.exists() {
+                    let label = fs::read_link(&path)
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|_| name.clone());
+                    return Some((dev, label));
                 }
             }
         }
     }
     None
+}
+
+fn find_mpss_rpmsg_ctrl() -> Option<(PathBuf, String)> {
+    find_mpss_rpmsg_ctrl_in(
+        Path::new(RPMSG_SYSFS_DIR),
+        Path::new(RPMSG_CLASS_DIR),
+        Path::new("/dev"),
+    )
+}
+
+fn list_mpss_rpmsg_names() -> String {
+    let mut names = BTreeSet::new();
+    if let Ok(entries) = fs::read_dir(RPMSG_SYSFS_DIR) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.contains(MPSS_RPROC_MATCH) {
+                names.insert(name);
+            }
+        }
+    }
+    if let Ok(entries) = fs::read_dir(RPMSG_CLASS_DIR) {
+        for entry in entries.flatten() {
+            let dev_name = entry.file_name().to_string_lossy().into_owned();
+            if dev_name.starts_with("rpmsg_ctrl") || !dev_name.starts_with("rpmsg") {
+                continue;
+            }
+            if !path_matches_mpss(&entry.path()) {
+                continue;
+            }
+            let label = fs::read_to_string(entry.path().join("name"))
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "?".to_owned());
+            names.insert(format!("{dev_name}:{label}"));
+        }
+    }
+    let list: Vec<String> = names.into_iter().take(12).collect();
+    if list.is_empty() {
+        "none".to_owned()
+    } else {
+        list.join(",")
+    }
 }
 
 fn list_rpmsg_data_devs() -> BTreeSet<String> {
@@ -919,20 +989,61 @@ fn list_rpmsg_data_devs() -> BTreeSet<String> {
     set
 }
 
-fn find_existing_rpmsg_ept(ept_name: &str) -> Option<PathBuf> {
-    let entries = fs::read_dir(RPMSG_CLASS_DIR).ok()?;
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with("rpmsg_ctrl") || !name.starts_with("rpmsg") {
-            continue;
+fn find_existing_rpmsg_ept_in(
+    class_dir: &Path,
+    sysfs_dir: &Path,
+    dev_dir: &Path,
+    ept_name: &str,
+) -> Option<PathBuf> {
+    // 1) Check /sys/class/rpmsg/rpmsgN/name (skip unreadable/nameless entries cleanly).
+    if let Ok(entries) = fs::read_dir(class_dir) {
+        let mut cls: Vec<(String, PathBuf)> = entries
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name.starts_with("rpmsg_ctrl") || !name.starts_with("rpmsg") {
+                    return None;
+                }
+                Some((name, e.path()))
+            })
+            .collect();
+        cls.sort_by(|a, b| a.0.cmp(&b.0));
+        for (name, path) in cls {
+            let Ok(ept_label) = fs::read_to_string(path.join("name")) else {
+                continue;
+            };
+            if ept_label.trim() == ept_name && path_matches_mpss(&path) {
+                let dev = dev_dir.join(&name);
+                if dev.exists() {
+                    return Some(dev);
+                }
+            }
         }
-        let ept_label = fs::read_to_string(entry.path().join("name")).ok()?;
-        if ept_label.trim() == ept_name {
-            if let Ok(target) = fs::read_link(entry.path()) {
-                if target.to_string_lossy().contains(MPSS_RPROC_MATCH) {
-                    let dev = Path::new("/dev").join(&name);
-                    if dev.exists() {
-                        return Some(dev);
+    }
+    // 2) Check /sys/bus/rpmsg/devices/*4080000.remoteproc*.<ept_name>.*/rpmsg/rpmsgN.
+    if let Ok(entries) = fs::read_dir(sysfs_dir) {
+        let needle = format!(".{ept_name}.");
+        let mut devs: Vec<(String, PathBuf)> = entries
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name.contains(MPSS_RPROC_MATCH) && name.contains(&needle) {
+                    Some((name, e.path()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        devs.sort_by(|a, b| a.0.cmp(&b.0));
+        for (_, path) in devs {
+            if let Ok(sub_entries) = fs::read_dir(path.join("rpmsg")) {
+                for sub in sub_entries.flatten() {
+                    let sub_name = sub.file_name().to_string_lossy().into_owned();
+                    if sub_name.starts_with("rpmsg") && !sub_name.starts_with("rpmsg_ctrl") {
+                        let dev = dev_dir.join(&sub_name);
+                        if dev.exists() {
+                            return Some(dev);
+                        }
                     }
                 }
             }
@@ -941,13 +1052,28 @@ fn find_existing_rpmsg_ept(ept_name: &str) -> Option<PathBuf> {
     None
 }
 
-fn open_rpmsg_ept(ctrl_fd: &File, ept_name: &str) -> io::Result<File> {
+fn find_existing_rpmsg_ept(ept_name: &str) -> Option<PathBuf> {
+    find_existing_rpmsg_ept_in(
+        Path::new(RPMSG_CLASS_DIR),
+        Path::new(RPMSG_SYSFS_DIR),
+        Path::new("/dev"),
+        ept_name,
+    )
+}
+
+fn open_rpmsg_ept(ctrl_fd: &File, ctrl_label: &str, ept_name: &str) -> io::Result<File> {
     if let Some(existing) = find_existing_rpmsg_ept(ept_name) {
         return OpenOptions::new()
             .read(true)
             .write(true)
             .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
-            .open(existing);
+            .open(&existing)
+            .map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!("open existing {} ({ept_name}): {e}", existing.display()),
+                )
+            });
     }
 
     let before = list_rpmsg_data_devs();
@@ -962,7 +1088,11 @@ fn open_rpmsg_ept(ctrl_fd: &File, ept_name: &str) -> io::Result<File> {
 
     let ret = unsafe { libc::ioctl(ctrl_fd.as_raw_fd(), RPMSG_CREATE_EPT_IOCTL as _, &info) };
     if ret < 0 {
-        return Err(io::Error::last_os_error());
+        let e = io::Error::last_os_error();
+        return Err(io::Error::new(
+            e.kind(),
+            format!("ioctl({RPMSG_CREATE_EPT_IOCTL:#x}) on {ctrl_label} ({ept_name}): {e}"),
+        ));
     }
 
     let deadline = Instant::now() + Duration::from_millis(500);
@@ -972,18 +1102,39 @@ fn open_rpmsg_ept(ctrl_fd: &File, ept_name: &str) -> io::Result<File> {
                 .read(true)
                 .write(true)
                 .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
-                .open(p);
+                .open(&p)
+                .map_err(|e| {
+                    io::Error::new(
+                        e.kind(),
+                        format!(
+                            "open {} ({ept_name}) failed (glink create_ept returned NULL?): {e}",
+                            p.display()
+                        ),
+                    )
+                });
         }
         let after = list_rpmsg_data_devs();
         if let Some(new_name) = after.difference(&before).next() {
             let dev = Path::new("/dev").join(new_name);
-            if let Ok(f) = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
-                .open(dev)
-            {
-                return Ok(f);
+            let label_ok = fs::read_to_string(Path::new(RPMSG_CLASS_DIR).join(new_name).join("name"))
+                .ok()
+                .map(|s| s.trim() == ept_name)
+                .unwrap_or(false);
+            if label_ok {
+                return OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+                    .open(&dev)
+                    .map_err(|e| {
+                        io::Error::new(
+                            e.kind(),
+                            format!(
+                                "open {} ({ept_name}) failed (glink create_ept returned NULL?): {e}",
+                                dev.display()
+                            ),
+                        )
+                    });
             }
         }
         thread::sleep(Duration::from_millis(25));
@@ -1090,15 +1241,16 @@ fn send_read_only_masks(
 }
 
 fn run_diag_loop(stop: Arc<AtomicBool>, state: Arc<Mutex<DiagState>>) {
-    let Some(ctrl_path) = find_mpss_rpmsg_ctrl() else {
+    let Some((ctrl_path, ctrl_sys_name)) = find_mpss_rpmsg_ctrl() else {
         update_state(&state, |s| {
             s.status = format!("MPSS RPMSG control device ({MPSS_RPROC_MATCH}) not found");
         });
         return;
     };
     let ctrl_str = ctrl_path.display().to_string();
+    let ctrl_label = format!("{ctrl_str} [{ctrl_sys_name}]");
     update_state(&state, |s| {
-        s.rpmsg_ctrl = Some(ctrl_str.clone());
+        s.rpmsg_ctrl = Some(ctrl_label.clone());
     });
 
     let ctrl_file = match OpenOptions::new().read(true).write(true).open(&ctrl_path) {
@@ -1108,38 +1260,39 @@ fn run_diag_loop(stop: Arc<AtomicBool>, state: Arc<Mutex<DiagState>>) {
             update_state(&state, |s| {
                 s.permission_denied = denied;
                 s.status = if denied {
-                    format!("Permission denied for {ctrl_str} (run as root for live AMBR/5QI)")
+                    format!("Permission denied for {ctrl_label} (run as root for live AMBR/5QI)")
                 } else {
-                    format!("Failed to open {ctrl_str}: {e}")
+                    format!("Failed to open {ctrl_label}: {e}")
                 };
             });
             return;
         }
     };
 
-    let mut cntl_file = match open_rpmsg_ept(&ctrl_file, "DIAG_CNTL") {
+    let mut cntl_file = match open_rpmsg_ept(&ctrl_file, &ctrl_label, "DIAG_CNTL") {
         Ok(f) => f,
         Err(e) => {
             let denied = matches!(e.kind(), io::ErrorKind::PermissionDenied);
+            let avail = list_mpss_rpmsg_names();
             update_state(&state, |s| {
                 s.permission_denied = denied;
-                s.status = format!("Failed to open DIAG_CNTL on {ctrl_str}: {e}");
+                s.status = format!("Failed DIAG_CNTL on {ctrl_label}: {e} | mpss_rpmsg=[{avail}]");
             });
             return;
         }
     };
-    let mut data_file = match open_rpmsg_ept(&ctrl_file, "DIAG")
-        .or_else(|_| open_rpmsg_ept(&ctrl_file, "DIAG_DATA"))
+    let mut data_file = match open_rpmsg_ept(&ctrl_file, &ctrl_label, "DIAG")
+        .or_else(|_| open_rpmsg_ept(&ctrl_file, &ctrl_label, "DIAG_DATA"))
     {
         Ok(f) => f,
         Err(e) => {
             update_state(&state, |s| {
-                s.status = format!("Failed to open DIAG data endpoint on {ctrl_str}: {e}");
+                s.status = format!("Failed DIAG data on {ctrl_label}: {e}");
             });
             return;
         }
     };
-    let mut cmd_file = open_rpmsg_ept(&ctrl_file, "DIAG_CMD").ok();
+    let mut cmd_file = open_rpmsg_ept(&ctrl_file, &ctrl_label, "DIAG_CMD").ok();
 
     let mut diag_id = 0u8;
     let mut features = 0u32;
@@ -1364,5 +1517,58 @@ mod tests {
         assert_eq!(lcap.dl_ambr_bps, Some(512_000_000));
         assert_eq!(lcap.ul_ambr_bps, Some(86_000_000));
         assert_eq!(lcap.format_qos_id().as_deref(), Some("QCI 9"));
+    }
+
+    #[test]
+    fn discovers_mpss_rpmsg_ctrl_and_skips_nameless_epts() {
+        use std::os::unix::fs::symlink;
+        assert_eq!(std::mem::size_of::<RpmsgEndpointInfo>(), 40);
+        assert_eq!(RPMSG_CREATE_EPT_IOCTL, (1u64 << 30) | (40u64 << 16) | (0xb5u64 << 8) | 0x01);
+
+        let root = std::env::temp_dir().join(format!("bixi-rpmsg-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let sysfs = root.join("sys_bus");
+        let class = root.join("sys_class");
+        let dev = root.join("dev");
+        fs::create_dir_all(&sysfs).unwrap();
+        fs::create_dir_all(&class).unwrap();
+        fs::create_dir_all(&dev).unwrap();
+
+        // Simulate ADSP (ctrl2), CDSP (ctrl1), and MPSS (ctrl0) under /sys/bus/rpmsg/devices.
+        let adsp = sysfs.join("6800000.remoteproc:glink-edge.rpmsg_ctrl.0.0/rpmsg/rpmsg_ctrl2");
+        let cdsp = sysfs.join("32300000.remoteproc:glink-edge.rpmsg_ctrl.0.0/rpmsg/rpmsg_ctrl1");
+        let mpss = sysfs.join("4080000.remoteproc:glink-edge.rpmsg_ctrl.0.0/rpmsg/rpmsg_ctrl0");
+        fs::create_dir_all(&adsp).unwrap();
+        fs::create_dir_all(&cdsp).unwrap();
+        fs::create_dir_all(&mpss).unwrap();
+        fs::write(dev.join("rpmsg_ctrl0"), b"").unwrap();
+        fs::write(dev.join("rpmsg_ctrl1"), b"").unwrap();
+        fs::write(dev.join("rpmsg_ctrl2"), b"").unwrap();
+
+        let (picked, label) = find_mpss_rpmsg_ctrl_in(&sysfs, &class, &dev).unwrap();
+        assert_eq!(picked, dev.join("rpmsg_ctrl0"));
+        assert!(label.contains("4080000.remoteproc:glink-edge.rpmsg_ctrl.0.0"));
+
+        // Simulate /sys/class/rpmsg: rpmsg0 has NO name file (old `.ok()?` bug aborted here!),
+        // rpmsg1 is ADSP DIAG_CNTL (must be ignored), rpmsg2 is MPSS DIAG_CNTL (must be matched).
+        let target_adsp = root.join("devices/platform/soc@0/6800000.remoteproc/rpmsg1");
+        let target_mpss = root.join("devices/platform/soc@0/4080000.remoteproc/rpmsg2");
+        let target_empty = root.join("devices/platform/soc@0/4080000.remoteproc/rpmsg0");
+        fs::create_dir_all(&target_adsp).unwrap();
+        fs::create_dir_all(&target_mpss).unwrap();
+        fs::create_dir_all(&target_empty).unwrap();
+        fs::write(target_adsp.join("name"), b"DIAG_CNTL\n").unwrap();
+        fs::write(target_mpss.join("name"), b"DIAG_CNTL\n").unwrap();
+        symlink(&target_empty, class.join("rpmsg0")).unwrap();
+        symlink(&target_adsp, class.join("rpmsg1")).unwrap();
+        symlink(&target_mpss, class.join("rpmsg2")).unwrap();
+        fs::write(dev.join("rpmsg0"), b"").unwrap();
+        fs::write(dev.join("rpmsg1"), b"").unwrap();
+        fs::write(dev.join("rpmsg2"), b"").unwrap();
+
+        let ept = find_existing_rpmsg_ept_in(&class, &sysfs, &dev, "DIAG_CNTL").unwrap();
+        assert_eq!(ept, dev.join("rpmsg2"));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
