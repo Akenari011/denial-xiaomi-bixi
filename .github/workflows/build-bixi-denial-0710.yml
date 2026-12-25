@@ -90,6 +90,8 @@ jobs:
           DART=/tmp/pm/usr/lib/denial/dart-sdk
           ls -la "$KIT" "$KIT/engine/out"
           ln -sfn "$DART" "$KIT/flutter/bin/cache/dart-sdk"
+          ENGINE_TARGET=$(ls -1 "$KIT/engine/out" | head -n 1)
+          ln -sfn "$DART" "$KIT/engine/out/$ENGINE_TARGET/dart-sdk"
           chmod +x "$KIT/flutter/bin/flutter"
           "$DART/bin/dart" --version
 
