@@ -1,0 +1,132 @@
+name: Build bixi denial 0.7.10 (deniald + Flutter bundle)
+
+on:
+  workflow_dispatch:
+    inputs:
+      denial_branch:
+        description: "Branch in Akenari011/denial to build"
+        required: true
+        default: "bixi-0.7.10"
+
+jobs:
+  build-deniald:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config clang libclang-dev libudev-dev libinput-dev libgbm-dev libdrm-dev \
+            libxkbcommon-dev libseat-dev libsystemd-dev libwayland-dev zstd curl
+
+      - name: Checkout Akenari011/denial
+        uses: actions/checkout@v4
+        with:
+          repository: Akenari011/denial
+          ref: ${{ inputs.denial_branch }}
+          fetch-depth: 1
+          path: denial
+
+      - name: Install Rust 1.98.0
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.98.0
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: denial/compositor -> target
+
+      - name: Stage matching Flutter engine 0.7.10
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/engine denial/prebuilt/flutter-engine/linux-arm64-release
+          curl -fL "https://packages.denialwm.org/arch/aarch64/denial-flutter-engine-1%3A0.7.10-1-aarch64.pkg.tar.zst" -o /tmp/engine.pkg.tar.zst
+          tar --zstd -xf /tmp/engine.pkg.tar.zst -C /tmp/engine usr/lib/denial/flutter/lib/libflutter_engine.so
+          install -m 755 /tmp/engine/usr/lib/denial/flutter/lib/libflutter_engine.so \
+            denial/prebuilt/flutter-engine/linux-arm64-release/libflutter_engine.so
+          echo "96fe27887cf6a00fc32262e4a53315f25ac5fe9063c3c01a8399310851ae9595  denial/prebuilt/flutter-engine/linux-arm64-release/libflutter_engine.so" | sha256sum -c -
+
+      - name: Build deniald
+        working-directory: denial/compositor
+        run: |
+          set -euo pipefail
+          cargo build --release --features flutter --bin deniald
+          ls -lh target/release/deniald
+          sha256sum target/release/deniald
+
+      - name: Upload deniald artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bixi-deniald-0710
+          path: denial/compositor/target/release/deniald
+          if-no-files-found: error
+
+  build-flutter-bundle:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y zstd curl jq rsync git
+
+      - name: Checkout Akenari011/denial
+        uses: actions/checkout@v4
+        with:
+          repository: Akenari011/denial
+          ref: ${{ inputs.denial_branch }}
+          fetch-depth: 1
+          path: denial
+
+      - name: Extract denial-plugin-manager 0.7.10 build kit
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/pm
+          curl -fL "https://packages.denialwm.org/arch/aarch64/denial-plugin-manager-0.7.10-1-aarch64.pkg.tar.zst" -o /tmp/pm.pkg.tar.zst
+          tar --zstd -xf /tmp/pm.pkg.tar.zst -C /tmp/pm
+          KIT=/tmp/pm/usr/lib/denial/plugin-build-kit
+          DART=/tmp/pm/usr/lib/denial/dart-sdk
+          ls -la "$KIT" "$KIT/engine/out"
+          ln -sfn "$DART" "$KIT/flutter/bin/cache/dart-sdk"
+          chmod +x "$KIT/flutter/bin/flutter"
+          "$DART/bin/dart" --version
+
+      - name: Assemble release Flutter shell bundle (libapp.so + flutter_assets)
+        run: |
+          set -euo pipefail
+          KIT=/tmp/pm/usr/lib/denial/plugin-build-kit
+          FLUTTER="$KIT/flutter/bin/flutter"
+          ENGINE_TARGET=$(ls -1 "$KIT/engine/out" | head -n 1)
+          echo "Using engine target: $ENGINE_TARGET"
+          ls -la "$KIT/engine/out/$ENGINE_TARGET"
+          # Ensure flutter_linux/icudtl paths expected by assemble exist
+          cd denial/dart_shell
+          "$FLUTTER" pub get
+          "$FLUTTER" assemble \
+            --local-engine-src-path="$KIT/engine" \
+            --local-engine="$ENGINE_TARGET" \
+            --local-engine-host="$ENGINE_TARGET" \
+            --suppress-analytics \
+            --output=/tmp/bixi-assembly \
+            -dTargetFile=lib/main.dart \
+            -dBuildMode=release \
+            -dTargetPlatform=linux-arm64 \
+            -dDartObfuscation=false \
+            -dTrackWidgetCreation=true \
+            -dTreeShakeIcons=true \
+            release_bundle_linux-arm64_assets
+          mkdir -p /tmp/bixi-bundle/lib /tmp/bixi-bundle/data/flutter_assets
+          install -m 755 /tmp/bixi-assembly/lib/libapp.so /tmp/bixi-bundle/lib/libapp.so
+          rsync -a --delete /tmp/bixi-assembly/flutter_assets/ /tmp/bixi-bundle/data/flutter_assets/
+          tar --zstd -cf /tmp/bixi-denial-0710-bundle.tar.zst -C /tmp/bixi-bundle .
+          ls -lh /tmp/bixi-bundle/lib/libapp.so /tmp/bixi-denial-0710-bundle.tar.zst
+          sha256sum /tmp/bixi-bundle/lib/libapp.so /tmp/bixi-denial-0710-bundle.tar.zst
+
+      - name: Upload Flutter bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bixi-denial-0710-bundle
+          path: /tmp/bixi-denial-0710-bundle.tar.zst
+          if-no-files-found: error
