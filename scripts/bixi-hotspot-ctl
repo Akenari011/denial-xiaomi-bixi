@@ -434,8 +434,9 @@ table inet bixi_hotspot {
     }
     chain postrouting {
         type nat hook postrouting priority 100; policy accept;
-        # Do not SNAT packets entering mihomo/TUN so the proxy sees real client IPs.
-        ip saddr $NET oifname != "$IFACE" oifname != "Meta" oifname != "utun*" oifname != "tun*" masquerade
+        # Masquerade on all uplinks including mihomo TUN (Meta) so stack:mixed/system
+        # accepts forwarded TCP from hotspot clients without requiring gvisor or allow-lan.
+        ip saddr $NET oifname != "$IFACE" masquerade
     }
 }
 EOF
