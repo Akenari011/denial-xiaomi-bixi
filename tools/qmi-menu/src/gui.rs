@@ -1724,7 +1724,7 @@ impl QmiApp {
                         kv_row(
                             ui,
                             tr(lang, "Profile QCI (0x2B)", "Profile QCI (0x2B)"),
-                            &format!("QCI {}", lq.qci),
+                            &wds::format_qci(lq.qci),
                         );
                         kv_row(
                             ui,
@@ -1752,11 +1752,29 @@ impl QmiApp {
                 } else {
                     kv_row(ui, tr(lang, "Profile QCI (0x2B)", "Profile QCI (0x2B)"), "N/A");
                 }
-                if let Some(qs) = w.qos_supported {
+                if let Some(uq) = w.active_profile.as_ref().and_then(|p| p.umts_qos.as_ref()) {
+                    kv_row(
+                        ui,
+                        tr(lang, "Profile QoS (0x17)", "Profile QoS (0x17)"),
+                        &format!(
+                            "DL {} / UL {} ({})",
+                            wds::format_bps(uq.max_dl_bps),
+                            wds::format_bps(uq.max_ul_bps),
+                            wds::traffic_class_name(uq.traffic_class),
+                        ),
+                    );
+                }
+                if w.qos_supported.is_some() || w.qos_bound || w.qos_bind_subscription.is_some() {
+                    let sup = match w.qos_supported {
+                        Some(true) => tr(lang, "支持", "Supported"),
+                        Some(false) => tr(lang, "不支持", "Unsupported"),
+                        None => tr(lang, "未知", "Unknown"),
+                    };
+                    let sub = w.qos_bind_subscription.map_or("-".to_owned(), |v| v.to_string());
                     kv_row(
                         ui,
                         tr(lang, "QoS 服务 (0x04)", "QoS Svc (0x04)"),
-                        if qs { tr(lang, "支持", "Supported") } else { tr(lang, "不支持", "Unsupported") },
+                        &format!("{sup} (bound={}, sub={sub})", w.qos_bound),
                     );
                 }
                 kv_row(
@@ -1771,6 +1789,13 @@ impl QmiApp {
                         note.as_str()
                     };
                     ui.label(RichText::new(note_disp).size(11.5).color(TEXT_DIM));
+                }
+                if !w.diagnostics.is_empty() {
+                    ui.collapsing(tr(lang, "WDS/QoS 探测详情 (TLV)", "WDS/QoS Probe Trace (TLV)"), |ui| {
+                        for line in &w.diagnostics {
+                            ui.label(RichText::new(line).size(10.5).color(TEXT_DIM).monospace());
+                        }
+                    });
                 }
             } else {
                 ui.label(
@@ -2554,7 +2579,10 @@ impl QmiApp {
                     ("WDS Set", "0x01", "0x002d", ""),
                     ("WDS Rate", "0x01", "0x0023", ""),
                     ("WDS Brer", "0x01", "0x0044", ""),
+                    ("ProfLst", "0x01", "0x002a", "0x10:00"),
+                    ("ProfSet", "0x01", "0x002b", "0x01:0001"),
                     ("DefProf", "0x01", "0x0049", "0x01:0000"),
+                    ("QoS Sub?", "0x04", "0x002e", ""),
                     ("QoS Stat", "0x04", "0x0027", ""),
                     ("Signal", "0x03", "0x004f", ""),
                     ("CellLoc", "0x03", "0x0043", ""),

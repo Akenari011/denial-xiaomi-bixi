@@ -234,7 +234,15 @@ pub fn format_snapshot(snap: &NetworkSnapshot) -> String {
     }
 
     if let Some(w) = &snap.wds_info {
-        s.push_str("\n--- WDS Session, Rates & QoS (0x002D / 0x0023 / 0x0044 / 0x002B) ---\n");
+        s.push_str("\n--- WDS Session, Rates & QoS (0x002D / 0x0023 / 0x0044 / 0x002B / QoS 0x04) ---\n");
+        if w.bound || !w.bound_ip_families.is_empty() {
+            let fams: Vec<String> = w.bound_ip_families.iter().map(|f| wds::ip_family_name(*f).to_owned()).collect();
+            let fam_str = if fams.is_empty() { "-".to_owned() } else { fams.join(",") };
+            s.push_str(&format!(
+                "  WDS Binding     : bound={}  families={fam_str}\n",
+                w.bound
+            ));
+        }
         if let Some(ref apn) = w.apn {
             s.push_str(&format!("  APN             : {apn}\n"));
         }
@@ -285,8 +293,8 @@ pub fn format_snapshot(snap: &NetworkSnapshot) -> String {
         if let Some(ref prof) = w.active_profile {
             if let Some(ref lq) = prof.lte_qos {
                 s.push_str(&format!(
-                    "  LTE QoS (0x2E)  : QCI={}  MBR DL={} UL={}  GBR DL={} UL={}\n",
-                    lq.qci,
+                    "  LTE QoS (0x2E)  : {}  MBR DL={} UL={}  GBR DL={} UL={}\n",
+                    wds::format_qci(lq.qci),
                     wds::format_bps(lq.max_dl_bps),
                     wds::format_bps(lq.max_ul_bps),
                     wds::format_bps(lq.guaranteed_dl_bps),
@@ -295,15 +303,40 @@ pub fn format_snapshot(snap: &NetworkSnapshot) -> String {
             } else {
                 s.push_str("  QCI (Profile)   : N/A\n");
             }
+            if let Some(ref uq) = prof.umts_qos {
+                s.push_str(&format!(
+                    "  Profile QoS(17) : Max DL={} UL={}  GBR DL={} UL={} ({})\n",
+                    wds::format_bps(uq.max_dl_bps),
+                    wds::format_bps(uq.max_ul_bps),
+                    wds::format_bps(uq.guaranteed_dl_bps),
+                    wds::format_bps(uq.guaranteed_ul_bps),
+                    wds::traffic_class_name(uq.traffic_class),
+                ));
+            }
         } else {
             s.push_str("  QCI (Profile)   : N/A\n");
         }
-        if let Some(qs) = w.qos_supported {
-            s.push_str(&format!("  QoS Svc (0x04)  : {}\n", if qs { "Supported" } else { "Not Supported" }));
+        if w.qos_supported.is_some() || w.qos_bound || w.qos_bind_subscription.is_some() {
+            let sup = match w.qos_supported {
+                Some(true) => "Supported",
+                Some(false) => "Not Supported",
+                None => "Unknown",
+            };
+            let sub = w.qos_bind_subscription.map_or("-".to_owned(), |v| v.to_string());
+            s.push_str(&format!(
+                "  QoS Svc (0x04)  : {sup}  bound={}  sub={sub}\n",
+                w.qos_bound
+            ));
         }
         s.push_str("  5QI / Sess-AMBR : N/A via standard QMI WDS/QOS (requires DIAG 0xB800/0xB0E2)\n");
         if let Some(ref note) = w.note {
             s.push_str(&format!("  Note            : {note}\n"));
+        }
+        if !w.diagnostics.is_empty() {
+            s.push_str("  Probe Trace     :\n");
+            for line in &w.diagnostics {
+                s.push_str(&format!("    {line}\n"));
+            }
         }
     }
 
@@ -756,6 +789,7 @@ mod tests {
                     name: Some("internet".to_owned()),
                     apn: Some("ctnet".to_owned()),
                     pdp_type: Some(3),
+                    umts_qos: None,
                     lte_qos: Some(wds::LteQosParameters {
                         qci: 9,
                         guaranteed_dl_bps: 0,
@@ -765,7 +799,11 @@ mod tests {
                     }),
                 }),
                 qos_supported: Some(true),
+                qos_bound: true,
+                qos_bind_subscription: Some(1),
                 bound: true,
+                bound_ip_families: vec![wds::IP_FAMILY_IPV4],
+                diagnostics: vec!["WDSv4 0x0023: OK tlvs=[0x02:4,0x01:16]".to_owned()],
                 ..WdsSessionInfo::default()
             }),
             signal: Some(SignalInfo {
@@ -835,7 +873,9 @@ mod tests {
         assert!(text.contains("7.3.7-bixi"));
         assert!(text.contains("MPSS.DE.7.0"));
         assert!(text.contains("1.20 Gbps"));
-        assert!(text.contains("QCI=9"));
+        assert!(text.contains("QCI 9"));
+        assert!(text.contains("WDSv4 0x0023: OK tlvs=[0x02:4,0x01:16]"));
+        assert!(text.contains("QoS Svc (0x04)  : Supported  bound=true  sub=1"));
         assert!(text.contains("5QI / Sess-AMBR : N/A via standard QMI WDS/QOS"));
         assert!(text.contains("SA + NSA"));
         assert!(text.contains("PS Preferred"));
