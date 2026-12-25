@@ -427,14 +427,15 @@ setup_nft() {
 table inet bixi_hotspot {
     chain forward {
         type filter hook forward priority 0; policy accept;
-        tcp flags syn / syn,rst tcp option maxseg size set rt mtu
+        # Only clamp MSS downward (never inflate to Meta TUN's 9000 MTU).
+        tcp flags syn / syn,rst tcp option maxseg size 1361-65535 tcp option maxseg size set 1360
         iifname "$IFACE" accept
         oifname "$IFACE" ct state established,related accept
     }
     chain postrouting {
         type nat hook postrouting priority 100; policy accept;
         # Do not SNAT packets entering mihomo/TUN so the proxy sees real client IPs.
-        ip saddr $NET oifname != { "$IFACE", "Meta", "utun*", "tun*" } masquerade
+        ip saddr $NET oifname != "$IFACE" oifname != "Meta" oifname != "utun*" oifname != "tun*" masquerade
     }
 }
 EOF
