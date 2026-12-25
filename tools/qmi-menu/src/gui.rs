@@ -1153,11 +1153,12 @@ impl QmiApp {
         }
     }
 
-    fn ui_live(&mut self, ui: &mut egui::Ui) {
+    fn ui_live(&mut self, ui: &mut egui::Ui, card_w: f32) {
         let lang = self.lang;
+        let inner_w = compute_card_inner_w(card_w);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            let w = (ui.available_width() - 16.0) / 3.0;
+            let w = compute_tile_w(card_w, 3, 8.0);
             if m3_tonal_button(ui, tr(lang, "刷新", "Refresh"), true, w, 40.0) && !self.busy {
                 self.send_cmd(WorkerCmd::RefreshSnapshot);
             }
@@ -1173,7 +1174,7 @@ impl QmiApp {
         ui.add_space(12.0);
 
         let Some(snap) = self.snapshot.clone() else {
-            card(ui, |ui| {
+            card(ui, card_w, |ui| {
                 ui.label(
                     RichText::new(tr(lang, "暂无实时数据", "No live data yet"))
                         .size(15.0)
@@ -1198,7 +1199,7 @@ impl QmiApp {
         let ca_summary = nas::summarize_carriers(&snap.rf_bands);
 
         // 1) M3 Hero Summary Card: headline + 3-column RF signal metric tiles
-        card(ui, |ui| {
+        card(ui, card_w, |ui| {
             let mode_tag = match (tech, nr_state) {
                 (nas::Technology::G5, Nr5gState::Serving)
                     if snap.serving.radios.contains(&nas::RADIO_LTE) => "5G NSA",
@@ -1221,59 +1222,68 @@ impl QmiApp {
                 hero_parts.push(a.clone());
             }
 
+            let badge = if snap.serving.roaming == Some(true) {
+                Some((tr(lang, "漫游", "Roam").to_owned(), WARN_COLOR))
+            } else {
+                snap.signal.as_ref().and_then(|s| s.percent()).map(|pct| {
+                    let c = if pct >= 60 { OK_COLOR } else if pct >= 30 { WARN_COLOR } else { ERR_COLOR };
+                    (format!("{pct}%"), c)
+                })
+            };
+            let head_w = if badge.is_some() { (inner_w - 64.0).max(100.0) } else { inner_w };
             ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(hero_parts.join(" · "))
-                                .size(22.0)
-                                .strong()
-                                .color(if tech == nas::Technology::G5 { ACCENT } else { TEXT_PRIMARY }),
-                        )
-                        .wrap(),
-                    );
-                    let op = snap
-                        .serving
-                        .operator_name
-                        .as_deref()
-                        .unwrap_or(tr(lang, "无运营商", "No Operator"));
-                    let plmn = match (snap.serving.mcc, snap.serving.mnc) {
-                        (Some(c), Some(n)) => format!("{c:03}-{n:02}"),
-                        _ => "-".to_owned(),
-                    };
-                    let reg = tr_registration(lang, snap.serving.registration);
-                    let subtitle = if nr_state == Nr5gState::Serving {
-                        format!("{op} · {plmn} · {reg}")
-                    } else {
-                        format!("{op} · {plmn} · {reg} · {}", tr_nr_short(lang, nr_state))
-                    };
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(subtitle)
-                                .size(12.5)
-                                .color(TEXT_DIM),
-                        )
-                        .wrap(),
-                    );
-                });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                    if snap.serving.roaming == Some(true) {
-                        m3_badge(ui, tr(lang, "漫游", "Roam"), WARN_COLOR);
-                    } else if let Some(pct) = snap.signal.as_ref().and_then(|s| s.percent()) {
-                        let c = if pct >= 60 { OK_COLOR } else if pct >= 30 { WARN_COLOR } else { ERR_COLOR };
-                        m3_badge(ui, &format!("{pct}%"), c);
-                    }
-                });
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.allocate_ui_with_layout(
+                    Vec2::new(head_w, 0.0),
+                    egui::Layout::top_down(egui::Align::LEFT),
+                    |ui| {
+                        ui.set_min_width(head_w);
+                        ui.set_max_width(head_w);
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(hero_parts.join(" · "))
+                                    .size(21.0)
+                                    .strong()
+                                    .color(if tech == nas::Technology::G5 { ACCENT } else { TEXT_PRIMARY }),
+                            )
+                            .wrap(),
+                        );
+                        let op = snap
+                            .serving
+                            .operator_name
+                            .as_deref()
+                            .unwrap_or(tr(lang, "无运营商", "No Operator"));
+                        let plmn = match (snap.serving.mcc, snap.serving.mnc) {
+                            (Some(c), Some(n)) => format!("{c:03}-{n:02}"),
+                            _ => "-".to_owned(),
+                        };
+                        let reg = tr_registration(lang, snap.serving.registration);
+                        let subtitle = if nr_state == Nr5gState::Serving {
+                            format!("{op} · {plmn} · {reg}")
+                        } else {
+                            format!("{op} · {plmn} · {reg} · {}", tr_nr_short(lang, nr_state))
+                        };
+                        ui.add(
+                            egui::Label::new(RichText::new(subtitle).size(12.5).color(TEXT_DIM))
+                                .wrap(),
+                        );
+                    },
+                );
+                if let Some((b_txt, b_col)) = badge {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                        m3_badge(ui, &b_txt, b_col);
+                    });
+                }
             });
 
             // 3 equal-width M3 RF Signal Metric Tiles (RSRP / RSRQ / SINR)
             ui.add_space(12.0);
             let (rsrp_val, rsrp_frac, rsrp_col, rsrq_val, rsrq_frac, rsrq_col, sinr_val, sinr_frac, sinr_col) =
                 extract_hero_rf(&snap);
+            let tw = compute_tile_w(inner_w, 3, 8.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                let tw = (ui.available_width() - 16.0) / 3.0;
                 m3_metric_tile(ui, "RSRP", &rsrp_val, "dBm", Some((rsrp_frac, rsrp_col)), tw);
                 m3_metric_tile(ui, "RSRQ", &rsrq_val, "dB", Some((rsrq_frac, rsrq_col)), tw);
                 m3_metric_tile(ui, "SINR", &sinr_val, "dB", Some((sinr_frac, sinr_col)), tw);
@@ -1282,7 +1292,7 @@ impl QmiApp {
 
         // 2) Cell & Carriers Card (2-column Metric Grid, no raw hex protocol tags)
         ui.add_space(12.0);
-        card(ui, |ui| {
+        card(ui, card_w, |ui| {
             section_title(ui, tr(lang, "小区与载波", "Cell & Carriers"));
             let (pci_s, arfcn_s, tac_s, cid_s) = if let Some(ref nr) = snap.cell_location.as_ref().and_then(|c| c.nr5g.as_ref()) {
                 (
@@ -1336,7 +1346,7 @@ impl QmiApp {
                 "-".to_owned()
             };
 
-            let gw = (ui.available_width() - 8.0) / 2.0;
+            let gw = compute_tile_w(inner_w, 2, 8.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 m3_grid_cell(ui, "PCI", &pci_s, gw);
@@ -1370,7 +1380,7 @@ impl QmiApp {
 
         // 3) Neighbor Cells Card (compact, clean, no protocol clutter)
         ui.add_space(12.0);
-        card(ui, |ui| {
+        card(ui, card_w, |ui| {
             section_title(ui, tr(lang, "邻区信息", "Neighbor Cells"));
             let intra_count = snap
                 .cell_location
@@ -1399,7 +1409,7 @@ impl QmiApp {
                 Lang::Zh => format!("LTE 同频 {intra_count} · 异频 {inter_count} · NR 频点 {nr_count}"),
                 Lang::En => format!("LTE intra {intra_count} · inter {inter_count} · NR ARFCN {nr_count}"),
             };
-            ui.label(RichText::new(summary).size(12.0).color(TEXT_DIM));
+            ui.add(egui::Label::new(RichText::new(summary).size(12.0).color(TEXT_DIM)).wrap());
 
             // Inline 2-tap confirm banner for neighbor quick-lock.
             if let Some((earfcn, pci)) = self.pending_quick_lock {
@@ -1439,13 +1449,13 @@ impl QmiApp {
                 ui.add_space(8.0);
                 if let Some(ref l) = snap.cell_location.as_ref().and_then(|c| c.lte.as_ref()) {
                     for nb in &l.neighbors {
-                        self.ui_lte_neighbor_row(ui, lang, l.earfcn, nb, false);
+                        self.ui_lte_neighbor_row(ui, lang, l.earfcn, nb, false, inner_w);
                     }
                 }
                 if let Some(ref cl) = snap.cell_location {
                     for grp in &cl.lte_inter_freq {
                         for nb in &grp.cells {
-                            self.ui_lte_neighbor_row(ui, lang, grp.earfcn, nb, true);
+                            self.ui_lte_neighbor_row(ui, lang, grp.earfcn, nb, true, inner_w);
                         }
                     }
                 }
@@ -1455,25 +1465,31 @@ impl QmiApp {
                 ui.add_space(6.0);
                 if let Some(ref cl) = snap.cell_location {
                     for nb in &cl.lte_neighbor_wcdma {
-                        ui.label(
-                            RichText::new(format!(
-                                "3G · PSC {:<3} · CH {} · RSCP {:.1} · EcNo {:.1}",
-                                nb.psc, nb.uarfcn, nb.rscp_dbm(), nb.ecio_db()
-                            ))
-                            .size(11.5)
-                            .monospace()
-                            .color(TEXT_DIM),
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "3G · PSC {:<3} · CH {} · RSCP {:.1} · EcNo {:.1}",
+                                    nb.psc, nb.uarfcn, nb.rscp_dbm(), nb.ecio_db()
+                                ))
+                                .size(11.5)
+                                .monospace()
+                                .color(TEXT_DIM),
+                            )
+                            .wrap(),
                         );
                     }
                     for nb in &cl.lte_neighbor_gsm {
-                        ui.label(
-                            RichText::new(format!(
-                                "2G · CH {} · BSIC {:#04x} · RSSI {:.1}",
-                                nb.arfcn, nb.bsic, nb.rssi_dbm()
-                            ))
-                            .size(11.5)
-                            .monospace()
-                            .color(TEXT_DIM),
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "2G · CH {} · BSIC {:#04x} · RSSI {:.1}",
+                                    nb.arfcn, nb.bsic, nb.rssi_dbm()
+                                ))
+                                .size(11.5)
+                                .monospace()
+                                .color(TEXT_DIM),
+                            )
+                            .wrap(),
                         );
                     }
                 }
@@ -1521,7 +1537,7 @@ impl QmiApp {
 
         // 4) Data & Rates Card (clean key values only)
         ui.add_space(12.0);
-        card(ui, |ui| {
+        card(ui, card_w, |ui| {
             section_title(ui, tr(lang, "数据与速率", "Data & Rates"));
             if let Some(ref w) = snap.wds_info {
                 if let Some(ref apn) = w.apn {
@@ -1585,7 +1601,7 @@ impl QmiApp {
                 Lang::En => format!("Advanced Diagnostics ({} notices)", snap.warnings.len()),
             }
         };
-        card(ui, |ui| {
+        card(ui, card_w, |ui| {
             egui::CollapsingHeader::new(RichText::new(adv_title).size(13.5).strong().color(TEXT_DIM))
                 .default_open(false)
                 .show(ui, |ui| {
@@ -1697,12 +1713,12 @@ impl QmiApp {
                             let sub = w.qos_bind_subscription.map_or("-".to_owned(), |v| v.to_string());
                             kv_row(ui, "QoS Svc (0x04)", &format!("{sup} (bound={}, sub={sub})", w.qos_bound));
                         }
-                        ui.label(RichText::new(format!("DIAG: {}", ds.status)).size(10.5).color(TEXT_MUTED).monospace());
+                        ui.add(egui::Label::new(RichText::new(format!("DIAG: {}", ds.status)).size(10.5).color(TEXT_MUTED).monospace()).wrap());
                         if let Some(ref note) = w.note {
-                            ui.label(RichText::new(note).size(10.5).color(TEXT_MUTED).monospace());
+                            ui.add(egui::Label::new(RichText::new(note).size(10.5).color(TEXT_MUTED).monospace()).wrap());
                         }
                         for line in &w.diagnostics {
-                            ui.label(RichText::new(line).size(10.0).color(TEXT_MUTED).monospace());
+                            ui.add(egui::Label::new(RichText::new(line).size(10.0).color(TEXT_MUTED).monospace()).wrap());
                         }
                     }
 
@@ -1713,13 +1729,7 @@ impl QmiApp {
                     section_title(ui, tr(lang, "驱动与基带版本", "Driver & Modem FW"));
                     kv_row(ui, tr(lang, "内核版本", "Kernel"), snap.host_info.kernel_release.as_deref().unwrap_or("-"));
                     for m in &snap.host_info.modules {
-                        let color = if m.present { OK_COLOR } else { WARN_COLOR };
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(format!("{}:", m.name)).size(11.5).color(TEXT_MUTED));
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                ui.label(RichText::new(m.summary()).size(11.5).color(color));
-                            });
-                        });
+                        kv_row(ui, &m.name, &m.summary());
                     }
                     if let Some(ref di) = snap.device_info {
                         if let Some(ref v) = di.manufacturer { kv_row(ui, tr(lang, "厂商", "Mfr"), v); }
@@ -1750,36 +1760,55 @@ impl QmiApp {
         earfcn: u32,
         nb: &nas::LteNeighborCell,
         is_inter: bool,
+        parent_inner_w: f32,
     ) {
         let tag = if is_inter { "I" } else { "S" };
+        let row_inner_w = (parent_inner_w - 26.0).max(120.0);
+        let text_w = (row_inner_w - 56.0).max(80.0);
         egui::Frame::new()
             .fill(TILE_BG)
             .stroke(Stroke::new(1.0_f32, CARD_BORDER))
             .corner_radius(CornerRadius::same(12))
             .inner_margin(egui::Margin::symmetric(12, 8))
             .show(ui, |ui| {
+                ui.set_min_width(row_inner_w);
+                ui.set_width(row_inner_w);
+                ui.set_max_width(row_inner_w);
                 ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        ui.label(
-                            RichText::new(format!("[{tag}] PCI {:<3} · CH {earfcn}", nb.pci))
-                                .size(12.0)
-                                .strong()
-                                .monospace()
-                                .color(TEXT_PRIMARY),
-                        );
-                        ui.label(
-                            RichText::new(format!(
-                                "RSRP {:.1} · RSRQ {:.1} · RSSI {:.1}",
-                                nb.rsrp_dbm(),
-                                nb.rsrq_db(),
-                                nb.rssi_dbm(),
-                            ))
-                            .size(10.5)
-                            .monospace()
-                            .color(TEXT_MUTED),
-                        );
-                    });
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(text_w, 0.0),
+                        egui::Layout::top_down(egui::Align::LEFT),
+                        |ui| {
+                            ui.set_min_width(text_w);
+                            ui.set_max_width(text_w);
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("[{tag}] PCI {:<3} · CH {earfcn}", nb.pci))
+                                        .size(12.0)
+                                        .strong()
+                                        .monospace()
+                                        .color(TEXT_PRIMARY),
+                                )
+                                .truncate(),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!(
+                                        "RSRP {:.1} · RSRQ {:.1} · RSSI {:.1}",
+                                        nb.rsrp_dbm(),
+                                        nb.rsrq_db(),
+                                        nb.rssi_dbm(),
+                                    ))
+                                    .size(10.5)
+                                    .monospace()
+                                    .color(TEXT_MUTED),
+                                )
+                                .wrap(),
+                            );
+                        },
+                    );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let btn = egui::Button::new(
                             RichText::new(tr(lang, "锁", "Lock")).size(11.5).strong().color(ON_PRIMARY_CONTAINER),
@@ -1903,9 +1932,9 @@ impl QmiApp {
             });
     }
 
-    fn ui_cell_lock_card(&mut self, ui: &mut egui::Ui) {
+    fn ui_cell_lock_card(&mut self, ui: &mut egui::Ui, card_w: f32) {
         let lang = self.lang;
-        card(ui, |ui| {
+        card(ui, card_w, |ui| {
             section_title(ui, tr(lang, "手动锁小区 / 频点 (Cell & ARFCN Lock)", "CELL & ARFCN LOCK"));
             ui.horizontal(|ui| {
                 let w = (ui.available_width() - 8.0) / 2.0;
@@ -2105,9 +2134,9 @@ impl QmiApp {
         }
     }
 
-    fn ui_duration_toggle(&mut self, ui: &mut egui::Ui) {
+    fn ui_duration_toggle(&mut self, ui: &mut egui::Ui, card_w: f32) {
         let lang = self.lang;
-        card(ui, |ui| {
+        card(ui, card_w, |ui| {
             let labels = [
                 tr(lang, "重启失效 (安全)", "Power-Cycle"),
                 tr(lang, "永久保存 (NV)", "Permanent"),
@@ -2140,9 +2169,9 @@ impl QmiApp {
         });
     }
 
-    fn ui_mode(&mut self, ui: &mut egui::Ui) {
+    fn ui_mode(&mut self, ui: &mut egui::Ui, card_w: f32) {
         let lang = self.lang;
-        card(ui, |ui| {
+        card(ui, card_w, |ui| {
             section_title(ui, tr(lang, "网络制式偏好 (RAT)", "RAT PREFERENCE"));
             let w = (ui.available_width() - 8.0) / 2.0;
             ui.horizontal(|ui| {
@@ -2165,7 +2194,7 @@ impl QmiApp {
         });
 
         ui.add_space(12.0);
-        card(ui, |ui| {
+        card(ui, card_w, |ui| {
             section_title(ui, tr(lang, "NR5G 模式 (SA / NSA)", "NR5G MODE (SA / NSA)"));
             let w = (ui.available_width() - 24.0) / 4.0;
             ui.horizontal(|ui| {
@@ -2185,7 +2214,7 @@ impl QmiApp {
         });
 
         ui.add_space(12.0);
-        card(ui, |ui| {
+        card(ui, card_w, |ui| {
             section_title(ui, tr(lang, "语音域偏好", "VOICE DOMAIN"));
             let w = (ui.available_width() - 24.0) / 4.0;
             ui.horizontal(|ui| {
@@ -2228,7 +2257,7 @@ impl QmiApp {
         });
 
         ui.add_space(12.0);
-        self.ui_duration_toggle(ui);
+        self.ui_duration_toggle(ui, card_w);
         ui.add_space(12.0);
 
         let full_w = ui.available_width();
@@ -2303,7 +2332,7 @@ impl QmiApp {
 
         if let Some(ref p) = self.prefs {
             ui.add_space(12.0);
-            card(ui, |ui| {
+            card(ui, card_w, |ui| {
                 section_title(ui, tr(lang, "当前基带偏好", "CURRENT MODEM PREFERENCES"));
                 kv_row(ui, tr(lang, "制式偏好", "Mode Pref"), &p.mode_description());
                 kv_row(ui, tr(lang, "NR 模式", "NR Mode"), tr_nr_mode_desc(lang, p));
@@ -2314,7 +2343,7 @@ impl QmiApp {
         }
     }
 
-    fn ui_bands(&mut self, ui: &mut egui::Ui) {
+    fn ui_bands(&mut self, ui: &mut egui::Ui, card_w: f32) {
         let lang = self.lang;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
@@ -2367,7 +2396,7 @@ impl QmiApp {
             BandTab::NrSa | BandTab::NrNsa => "n",
         };
 
-        card(ui, |ui| {
+        card(ui, card_w, |ui| {
             ui.horizontal_wrapped(|ui| {
                 if ui.button(tr(lang, "全选", "Select All")).clicked() {
                     let set = self.active_band_set_mut();
@@ -2406,7 +2435,7 @@ impl QmiApp {
         });
 
         ui.add_space(12.0);
-        self.ui_duration_toggle(ui);
+        self.ui_duration_toggle(ui, card_w);
         ui.add_space(12.0);
 
         let all_empty = self.sel_lte_bands.is_empty()
@@ -2448,7 +2477,7 @@ impl QmiApp {
         }
 
         ui.add_space(10.0);
-        self.ui_cell_lock_card(ui);
+        self.ui_cell_lock_card(ui, card_w);
     }
 
     fn active_band_set(&self) -> &BTreeSet<u16> {
@@ -2467,9 +2496,9 @@ impl QmiApp {
         }
     }
 
-    fn ui_raw(&mut self, ui: &mut egui::Ui) {
+    fn ui_raw(&mut self, ui: &mut egui::Ui, card_w: f32) {
         let lang = self.lang;
-        card(ui, |ui| {
+        card(ui, card_w, |ui| {
             section_title(ui, tr(lang, "快捷指令预设", "QUICK PRESETS"));
             ui.horizontal_wrapped(|ui| {
                 for (label, svc, msg, tlvs) in [
@@ -2508,7 +2537,7 @@ impl QmiApp {
         });
 
         ui.add_space(8.0);
-        card(ui, |ui| {
+        card(ui, card_w, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(tr(lang, "快捷服务:", "Svc:")).size(12.0).color(TEXT_DIM));
                 for (label, code) in [
@@ -2526,7 +2555,7 @@ impl QmiApp {
                 }
             });
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(tr(lang, "服务:", "Service:"));
                 ui.add(egui::TextEdit::singleline(&mut self.raw_svc).desired_width(64.0));
                 ui.label(tr(lang, "消息:", "Msg ID:"));
@@ -2582,7 +2611,7 @@ impl QmiApp {
         });
 
         ui.add_space(8.0);
-        card(ui, |ui| {
+        card(ui, card_w, |ui| {
             section_title(ui, tr(lang, "解码响应", "DECODED RESPONSE"));
             egui::ScrollArea::horizontal().show(ui, |ui| {
                 ui.add(
@@ -2641,15 +2670,32 @@ impl eframe::App for QmiApp {
                     .inner_margin(egui::Margin::symmetric(16, 8)),
             )
             .show(ctx, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    match self.tab {
-                        Tab::Live => self.ui_live(ui),
-                        Tab::Mode => self.ui_mode(ui),
-                        Tab::Bands => self.ui_bands(ui),
-                        Tab::Raw => self.ui_raw(ui),
-                    }
-                    ui.add_space(16.0);
-                });
+                let viewport_w = ui.available_width();
+                let scroll_gutter = if ui.style().spacing.scroll.floating {
+                    2.0
+                } else {
+                    ui.style().spacing.scroll.bar_width + ui.style().spacing.scroll.bar_inner_margin + 2.0
+                };
+                let card_w = (viewport_w - scroll_gutter).max(200.0);
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(card_w, 0.0),
+                            egui::Layout::top_down(egui::Align::LEFT),
+                            |ui| {
+                                ui.set_min_width(card_w);
+                                ui.set_max_width(card_w);
+                                match self.tab {
+                                    Tab::Live => self.ui_live(ui, card_w),
+                                    Tab::Mode => self.ui_mode(ui, card_w),
+                                    Tab::Bands => self.ui_bands(ui, card_w),
+                                    Tab::Raw => self.ui_raw(ui, card_w),
+                                }
+                                ui.add_space(16.0);
+                            },
+                        );
+                    });
             });
     }
 }
@@ -2673,13 +2719,32 @@ fn configure_theme(ctx: &egui::Context) {
     ctx.set_style(style);
 }
 
-fn card(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
+const CARD_MARGIN_X: f32 = 16.0;
+const CARD_STROKE_W: f32 = 1.0;
+const CARD_CHROME_W: f32 = (CARD_MARGIN_X + CARD_STROKE_W) * 2.0;
+
+fn compute_card_inner_w(card_w: f32) -> f32 {
+    (card_w - CARD_CHROME_W).max(120.0)
+}
+
+fn compute_tile_w(inner_w: f32, cols: usize, gap: f32) -> f32 {
+    let gaps = gap * (cols.saturating_sub(1) as f32);
+    ((inner_w - gaps) / cols.max(1) as f32).floor().max(56.0)
+}
+
+fn card(ui: &mut egui::Ui, card_w: f32, add_contents: impl FnOnce(&mut egui::Ui)) {
+    let inner_w = compute_card_inner_w(card_w);
     egui::Frame::new()
         .fill(CARD_BG)
-        .stroke(Stroke::new(1.0_f32, CARD_BORDER))
+        .stroke(Stroke::new(CARD_STROKE_W, CARD_BORDER))
         .corner_radius(CornerRadius::same(16))
-        .inner_margin(egui::Margin::same(16))
-        .show(ui, add_contents);
+        .inner_margin(egui::Margin::same(CARD_MARGIN_X as i8))
+        .show(ui, |ui| {
+            ui.set_min_width(inner_w);
+            ui.set_width(inner_w);
+            ui.set_max_width(inner_w);
+            add_contents(ui);
+        });
 }
 
 fn section_title(ui: &mut egui::Ui, text: &str) {
@@ -2688,23 +2753,33 @@ fn section_title(ui: &mut egui::Ui, text: &str) {
 }
 
 fn kv_row(ui: &mut egui::Ui, key: &str, val: &str) {
-    if val.len() > 28 || ui.available_width() < 300.0 {
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 1.0;
-            ui.label(RichText::new(key).size(11.5).color(TEXT_MUTED));
-            ui.add(
-                egui::Label::new(RichText::new(val).size(12.5).color(TEXT_PRIMARY)).wrap(),
-            );
-        });
+    let row_w = ui.available_width();
+    let stack = val.len() > 26 || row_w < 230.0 || (key.chars().count() + val.chars().count()) > 34;
+    if stack {
+        ui.allocate_ui_with_layout(
+            Vec2::new(row_w, 0.0),
+            egui::Layout::top_down(egui::Align::LEFT),
+            |ui| {
+                ui.set_min_width(row_w);
+                ui.set_max_width(row_w);
+                ui.spacing_mut().item_spacing.y = 1.0;
+                ui.add(egui::Label::new(RichText::new(key).size(11.5).color(TEXT_MUTED)).truncate());
+                ui.add(egui::Label::new(RichText::new(val).size(12.5).color(TEXT_PRIMARY)).wrap());
+            },
+        );
     } else {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(key).size(12.5).color(TEXT_MUTED));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add(
-                    egui::Label::new(RichText::new(val).size(12.5).color(TEXT_PRIMARY)).wrap(),
-                );
-            });
-        });
+        ui.allocate_ui_with_layout(
+            Vec2::new(row_w, 0.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.set_min_width(row_w);
+                ui.set_max_width(row_w);
+                ui.label(RichText::new(key).size(12.5).color(TEXT_MUTED));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add(egui::Label::new(RichText::new(val).size(12.5).color(TEXT_PRIMARY)).truncate());
+                });
+            },
+        );
     }
 }
 
@@ -2803,44 +2878,66 @@ fn m3_metric_tile(
     bar: Option<(f32, Color32)>,
     width: f32,
 ) {
-    let inner_w = (width - 16.0).max(48.0);
+    let inner_w = (width - 16.0).max(40.0);
     egui::Frame::new()
         .fill(TILE_BG)
         .corner_radius(CornerRadius::same(12))
         .inner_margin(egui::Margin::symmetric(8, 10))
         .show(ui, |ui| {
-            ui.set_min_width(inner_w);
-            ui.set_max_width(inner_w);
-            ui.spacing_mut().item_spacing.y = 4.0;
-            ui.label(RichText::new(label).size(11.0).strong().color(TEXT_MUTED));
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 3.0;
-                let val_col = bar.map_or(TEXT_PRIMARY, |(_, c)| c);
-                ui.label(RichText::new(value).size(17.5).strong().color(val_col));
-                ui.label(RichText::new(unit).size(10.0).color(TEXT_MUTED));
-            });
-            if let Some((frac, col)) = bar {
-                let f = frac.clamp(0.0, 1.0);
-                let (rect, _) = ui.allocate_exact_size(Vec2::new(inner_w, 4.0), egui::Sense::hover());
-                ui.painter().rect_filled(rect, CornerRadius::same(2), CARD_BORDER);
-                let fill_rect = egui::Rect::from_min_size(rect.min, Vec2::new(rect.width() * f, rect.height()));
-                ui.painter().rect_filled(fill_rect, CornerRadius::same(2), col);
-            }
+            ui.allocate_ui_with_layout(
+                Vec2::new(inner_w, 0.0),
+                egui::Layout::top_down(egui::Align::LEFT),
+                |ui| {
+                    ui.set_min_width(inner_w);
+                    ui.set_max_width(inner_w);
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    ui.add(
+                        egui::Label::new(RichText::new(label).size(11.0).strong().color(TEXT_MUTED))
+                            .truncate(),
+                    );
+                    let val_col = bar.map_or(TEXT_PRIMARY, |(_, c)| c);
+                    let val_size = if width >= 108.0 { 15.5 } else { 13.5 };
+                    let val_text = if value == "-" || unit.is_empty() {
+                        value.to_owned()
+                    } else {
+                        format!("{value} {unit}")
+                    };
+                    ui.add(
+                        egui::Label::new(RichText::new(val_text).size(val_size).strong().color(val_col))
+                            .truncate(),
+                    );
+                    if let Some((frac, col)) = bar {
+                        let f = frac.clamp(0.0, 1.0);
+                        let (rect, _) = ui.allocate_exact_size(Vec2::new(inner_w, 4.0), egui::Sense::hover());
+                        ui.painter().rect_filled(rect, CornerRadius::same(2), CARD_BORDER);
+                        let fill_rect = egui::Rect::from_min_size(rect.min, Vec2::new(rect.width() * f, rect.height()));
+                        ui.painter().rect_filled(fill_rect, CornerRadius::same(2), col);
+                    }
+                },
+            );
         });
 }
 
 fn m3_grid_cell(ui: &mut egui::Ui, key: &str, value: &str, width: f32) {
+    let inner_w = (width - 20.0).max(56.0);
     egui::Frame::new()
         .fill(TILE_BG)
         .corner_radius(CornerRadius::same(12))
-        .inner_margin(egui::Margin::symmetric(12, 8))
+        .inner_margin(egui::Margin::symmetric(10, 8))
         .show(ui, |ui| {
-            ui.set_min_width((width - 24.0).max(80.0));
-            ui.set_max_width((width - 24.0).max(80.0));
-            ui.spacing_mut().item_spacing.y = 2.0;
-            ui.label(RichText::new(key).size(10.5).color(TEXT_MUTED));
-            ui.add(
-                egui::Label::new(RichText::new(value).size(13.0).strong().monospace().color(TEXT_PRIMARY)).wrap(),
+            ui.allocate_ui_with_layout(
+                Vec2::new(inner_w, 0.0),
+                egui::Layout::top_down(egui::Align::LEFT),
+                |ui| {
+                    ui.set_min_width(inner_w);
+                    ui.set_max_width(inner_w);
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.add(egui::Label::new(RichText::new(key).size(10.5).color(TEXT_MUTED)).truncate());
+                    ui.add(
+                        egui::Label::new(RichText::new(value).size(12.5).strong().monospace().color(TEXT_PRIMARY))
+                            .truncate(),
+                    );
+                },
             );
         });
 }
@@ -2986,5 +3083,17 @@ mod tests {
         assert_eq!(tr(Lang::En, "实时", "Live"), "Live");
         assert_eq!(tr_scell_state(Lang::Zh, nas::SCELL_STATE_ACTIVATED), "已激活");
         assert_eq!(tr_scell_state(Lang::En, nas::SCELL_STATE_ACTIVATED), "Activated");
+    }
+
+    #[test]
+    fn m3_width_helpers_never_overflow_narrow_viewports() {
+        for viewport in [320.0_f32, 360.0, 412.0, 460.0] {
+            let card_w = (viewport - 34.0).max(200.0);
+            let inner_w = compute_card_inner_w(card_w);
+            let tile_w = compute_tile_w(inner_w, 3, 8.0);
+            let cell_w = compute_tile_w(inner_w, 2, 8.0);
+            assert!(tile_w * 3.0 + 16.0 <= inner_w + 0.01, "3-col tiles overflow at {viewport}");
+            assert!(cell_w * 2.0 + 8.0 <= inner_w + 0.01, "2-col cells overflow at {viewport}");
+        }
     }
 }
