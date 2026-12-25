@@ -182,6 +182,22 @@ stop_processes() {
     rm -f "$STATUS" "$STATUS.tmp" "$HOSTAPD_CONF" "$DNSMASQ_CONF"
 }
 
+setup_policy_rules() {
+    if command -v ip >/dev/null 2>&1; then
+        ip -4 rule del pref 8990 iif "$IFACE" lookup main 2>/dev/null || true
+        ip -4 rule del pref 8991 to "$NET" lookup main 2>/dev/null || true
+        ip -4 rule add pref 8990 iif "$IFACE" lookup main 2>/dev/null || true
+        ip -4 rule add pref 8991 to "$NET" lookup main 2>/dev/null || true
+    fi
+}
+
+remove_policy_rules() {
+    if command -v ip >/dev/null 2>&1; then
+        ip -4 rule del pref 8990 iif "$IFACE" lookup main 2>/dev/null || true
+        ip -4 rule del pref 8991 to "$NET" lookup main 2>/dev/null || true
+    fi
+}
+
 remove_nft() {
     if command -v nft >/dev/null 2>&1; then
         nft delete table inet bixi_hotspot 2>/dev/null || true
@@ -217,6 +233,7 @@ cleanup_failed_start() {
     trap - ERR
     set +e
     stop_processes
+    remove_policy_rules
     remove_nft
     clear_address
     restore_nm
@@ -328,15 +345,31 @@ write_hostapd_conf() {
     chmod 600 "$HOSTAPD_CONF"
 }
 
+detect_dns_servers() {
+    local list=""
+    if [ -r /run/systemd/resolve/resolv.conf ]; then
+        list=$(awk '$1 == "nameserver" && $2 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ && $2 !~ /^127\./ { printf "%s%s", sep, $2; sep="," }' /run/systemd/resolve/resolv.conf 2>/dev/null || true)
+    fi
+    if [ -n "$list" ]; then
+        printf '%s,223.5.5.5,119.29.29.29' "$list"
+    else
+        printf '%s' '223.5.5.5,119.29.29.29'
+    fi
+}
+
 write_dnsmasq_conf() {
+    local dns_servers
+    dns_servers=$(detect_dns_servers)
     {
         printf '%s\n' \
+            "user=root" \
+            "port=0" \
             "interface=$IFACE" \
             "bind-interfaces" \
             "except-interface=lo" \
             "dhcp-range=$DHCP_RANGE" \
             "dhcp-option=3,10.42.0.1" \
-            "dhcp-option=6,10.42.0.1" \
+            "dhcp-option=6,$dns_servers" \
             "dhcp-leasefile=$DNSMASQ_LEASES" \
             "pid-file=$DNSMASQ_PID"
     } > "$DNSMASQ_CONF"
@@ -465,6 +498,7 @@ cmd_start() {
     write_dnsmasq_conf
     sysctl -w net.ipv4.ip_forward=1 >/dev/null
     setup_nft
+    setup_policy_rules
     effective_std=$std
     if ! start_hostapd; then
         if grep -q '^ieee80211be=1$' "$HOSTAPD_CONF"; then
@@ -518,6 +552,7 @@ cmd_stop() {
         IFACE=$DEFAULT_IFACE
     fi
     stop_processes
+    remove_policy_rules
     remove_nft
     clear_address
     rm -f "$STATUS" "$STATUS.tmp" "$HOSTAPD_CONF" "$DNSMASQ_CONF"
