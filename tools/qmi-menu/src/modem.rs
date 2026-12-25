@@ -445,8 +445,23 @@ pub fn format_snapshot(snap: &NetworkSnapshot) -> String {
                     ));
                 }
             }
+            for nb in &cl.lte_neighbor_wcdma {
+                s.push_str(&format!(
+                    "    [LTE->WCDMA] UARFCN={}  PSC={:<3}  RSCP={:.1} dBm  EcNo={:.1} dB\n",
+                    nb.uarfcn, nb.psc, nb.rscp_dbm(), nb.ecio_db()
+                ));
+            }
+            for nb in &cl.lte_neighbor_gsm {
+                s.push_str(&format!(
+                    "    [LTE->GSM] ARFCN={}  BSIC={:#04x}  RSSI={:.1} dBm\n",
+                    nb.arfcn, nb.bsic, nb.rssi_dbm()
+                ));
+            }
             if let Some(ta) = cl.lte_timing_advance {
                 s.push_str(&format!("  LTE TA          : {ta}\n"));
+            }
+            if !cl.raw_tlvs.is_empty() {
+                s.push_str(&format!("  CellLoc TLVs    : {}\n", cl.raw_tlvs));
             }
             if let Some(u) = &cl.umts {
                 s.push_str(&format!(

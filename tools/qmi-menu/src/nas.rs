@@ -1174,6 +1174,40 @@ impl LteNeighborCell {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LteNeighborGsmCell {
+    pub arfcn: u16,
+    pub bsic: u8,
+    pub rssi_raw: i16,
+}
+
+impl LteNeighborGsmCell {
+    /// RSSI in dBm (QMI 0x0043 reports tenths).
+    pub fn rssi_dbm(&self) -> f32 {
+        self.rssi_raw as f32 / 10.0
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LteNeighborWcdmaCell {
+    pub uarfcn: u16,
+    pub psc: u16,
+    pub rscp_raw: i16,
+    pub ecio_raw: i16,
+}
+
+impl LteNeighborWcdmaCell {
+    /// CPICH RSCP in dBm (QMI 0x0043 reports tenths).
+    pub fn rscp_dbm(&self) -> f32 {
+        self.rscp_raw as f32 / 10.0
+    }
+
+    /// CPICH Ec/No in dB (QMI 0x0043 reports tenths).
+    pub fn ecio_db(&self) -> f32 {
+        self.ecio_raw as f32 / 10.0
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LteInterFreqGroup {
     pub earfcn: u32,
     pub cells: Vec<LteNeighborCell>,
@@ -1250,13 +1284,27 @@ pub struct CellLocationInfo {
     pub umts: Option<UmtsCellInfo>,
     pub lte: Option<LteCellInfo>,
     pub lte_inter_freq: Vec<LteInterFreqGroup>,
+    /// Verified QMI 0x0043 TLV 0x15 (LTE Info Neighboring GSM).
+    pub lte_neighbor_gsm: Vec<LteNeighborGsmCell>,
+    /// Verified QMI 0x0043 TLV 0x16 (LTE Info Neighboring WCDMA).
+    pub lte_neighbor_wcdma: Vec<LteNeighborWcdmaCell>,
     pub lte_timing_advance: Option<u32>,
     pub nr5g_arfcn: Option<u32>,
     pub nr5g: Option<Nr5gCellInfo>,
+    /// Pure-ASCII `tag:len` layout of the 0x0043 response for spotting vendor NR TLVs.
+    pub raw_tlvs: String,
 }
 
 pub fn parse_cell_location_info(msg: &Message) -> CellLocationInfo {
-    let mut out = CellLocationInfo::default();
+    let raw_tlvs = msg
+        .tlvs()
+        .map(|(t, v)| format!("{t:#04x}:{}", v.len()))
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut out = CellLocationInfo {
+        raw_tlvs,
+        ..CellLocationInfo::default()
+    };
 
     if let Some(g) = msg.tlv(0x10) {
         if g.len() >= 18 {
@@ -1378,6 +1426,60 @@ pub fn parse_cell_location_info(msg: &Message) -> CellLocationInfo {
                     pos += 10;
                 }
                 out.lte_inter_freq.push(LteInterFreqGroup { earfcn, cells });
+            }
+        }
+    }
+
+    // TLV 0x15: LTE Info Neighboring GSM (upstream libqmi qmi-service-nas.json).
+    if let Some(gsm) = msg.tlv(0x15) {
+        if gsm.len() >= 2 {
+            let n_freqs = gsm[1] as usize;
+            let mut pos = 2usize;
+            for _ in 0..n_freqs {
+                if pos + 5 > gsm.len() {
+                    break;
+                }
+                let n_cells = gsm[pos + 4] as usize;
+                pos += 5;
+                for _ in 0..n_cells {
+                    if pos + 9 > gsm.len() {
+                        break;
+                    }
+                    out.lte_neighbor_gsm.push(LteNeighborGsmCell {
+                        arfcn: u16::from_le_bytes([gsm[pos], gsm[pos + 1]]),
+                        bsic: gsm[pos + 4],
+                        rssi_raw: i16::from_le_bytes([gsm[pos + 5], gsm[pos + 6]]),
+                    });
+                    pos += 9;
+                }
+            }
+        }
+    }
+
+    // TLV 0x16: LTE Info Neighboring WCDMA (upstream libqmi qmi-service-nas.json).
+    if let Some(wcdma) = msg.tlv(0x16) {
+        if wcdma.len() >= 2 {
+            let n_freqs = wcdma[1] as usize;
+            let mut pos = 2usize;
+            for _ in 0..n_freqs {
+                if pos + 8 > wcdma.len() {
+                    break;
+                }
+                let uarfcn = u16::from_le_bytes([wcdma[pos], wcdma[pos + 1]]);
+                let n_cells = wcdma[pos + 7] as usize;
+                pos += 8;
+                for _ in 0..n_cells {
+                    if pos + 8 > wcdma.len() {
+                        break;
+                    }
+                    out.lte_neighbor_wcdma.push(LteNeighborWcdmaCell {
+                        uarfcn,
+                        psc: u16::from_le_bytes([wcdma[pos], wcdma[pos + 1]]),
+                        rscp_raw: i16::from_le_bytes([wcdma[pos + 2], wcdma[pos + 3]]),
+                        ecio_raw: i16::from_le_bytes([wcdma[pos + 4], wcdma[pos + 5]]),
+                    });
+                    pos += 8;
+                }
             }
         }
     }
@@ -2200,10 +2302,31 @@ mod tests {
         let mut ext_inter = vec![1u8];
         ext_inter.extend_from_slice(&68586u32.to_le_bytes()); // B71 > 65535
 
+        // TLV 0x15: LTE Info Neighboring GSM (1 freq, 1 cell).
+        let mut nb_gsm = vec![0u8, 1u8, 4, 2, 1, 0xff, 1];
+        nb_gsm.extend_from_slice(&100u16.to_le_bytes()); // ARFCN
+        nb_gsm.extend_from_slice(&[0u8, 1u8, 0x2a]); // band1900, valid, BSIC
+        nb_gsm.extend_from_slice(&(-850i16).to_le_bytes()); // -85.0 dBm
+        nb_gsm.extend_from_slice(&5i16.to_le_bytes());
+
+        // TLV 0x16: LTE Info Neighboring WCDMA (1 freq, 1 cell).
+        let mut nb_wcdma = vec![0u8, 1u8];
+        nb_wcdma.extend_from_slice(&10713u16.to_le_bytes()); // UARFCN
+        nb_wcdma.push(3u8); // prio
+        nb_wcdma.extend_from_slice(&10u16.to_le_bytes()); // high
+        nb_wcdma.extend_from_slice(&5u16.to_le_bytes()); // low
+        nb_wcdma.push(1u8); // 1 cell
+        nb_wcdma.extend_from_slice(&222u16.to_le_bytes()); // PSC
+        nb_wcdma.extend_from_slice(&(-920i16).to_le_bytes()); // RSCP -92.0 dBm
+        nb_wcdma.extend_from_slice(&(-85i16).to_le_bytes()); // Ec/No -8.5 dB
+        nb_wcdma.extend_from_slice(&6i16.to_le_bytes()); // srxlev
+
         let msg = Message::response(1, GET_CELL_LOCATION_INFO)
             .with_ok_result()
             .with(0x13, lte)
             .with(0x14, inter)
+            .with(0x15, nb_gsm)
+            .with(0x16, nb_wcdma)
             .with(0x1e, 42u32.to_le_bytes())
             .with(0x27, 66536u32.to_le_bytes())
             .with(0x28, ext_inter)
@@ -2226,6 +2349,18 @@ mod tests {
         assert_eq!(cli.lte_inter_freq[0].earfcn, 68586);
         assert_eq!(cli.lte_inter_freq[0].cells[0].pci, 501);
         assert!((cli.lte_inter_freq[0].cells[0].rsrp_dbm() - (-104.5)).abs() < 0.01);
+        assert_eq!(cli.lte_neighbor_gsm.len(), 1);
+        assert_eq!(cli.lte_neighbor_gsm[0].arfcn, 100);
+        assert_eq!(cli.lte_neighbor_gsm[0].bsic, 0x2a);
+        assert!((cli.lte_neighbor_gsm[0].rssi_dbm() - (-85.0)).abs() < 0.01);
+        assert_eq!(cli.lte_neighbor_wcdma.len(), 1);
+        assert_eq!(cli.lte_neighbor_wcdma[0].uarfcn, 10713);
+        assert_eq!(cli.lte_neighbor_wcdma[0].psc, 222);
+        assert!((cli.lte_neighbor_wcdma[0].rscp_dbm() - (-92.0)).abs() < 0.01);
+        assert!((cli.lte_neighbor_wcdma[0].ecio_db() - (-8.5)).abs() < 0.01);
+        assert!(cli.raw_tlvs.contains("0x2f:22"));
+        assert!(cli.raw_tlvs.contains("0x15:"));
+        assert!(cli.raw_tlvs.contains("0x16:"));
         assert_eq!(cli.lte_timing_advance, Some(42));
 
         let n = cli.nr5g.unwrap();

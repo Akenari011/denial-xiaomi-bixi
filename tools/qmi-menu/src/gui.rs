@@ -1597,62 +1597,148 @@ impl QmiApp {
                         });
                 }
 
-                let intra_count = cl.lte.as_ref().map_or(0, |l| l.neighbors.len());
-                let inter_count: usize = cl.lte_inter_freq.iter().map(|g| g.cells.len()).sum();
-                if intra_count > 0 || inter_count > 0 {
-                    ui.add_space(6.0);
-                    ui.separator();
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(match lang {
-                            Lang::Zh => format!("LTE 邻区明细（同频 {intra_count} / 异频 {inter_count}）"),
-                            Lang::En => format!("LTE Neighbors (intra {intra_count} / inter {inter_count})"),
-                        })
-                        .size(12.0)
-                        .strong()
-                        .color(ACCENT),
-                    );
-                    ui.add_space(2.0);
-                    if let Some(ref l) = cl.lte {
-                        for nb in &l.neighbors {
-                            self.ui_lte_neighbor_row(ui, lang, l.earfcn, nb, false);
-                        }
-                    }
-                    for grp in &cl.lte_inter_freq {
-                        for nb in &grp.cells {
-                            self.ui_lte_neighbor_row(ui, lang, grp.earfcn, nb, true);
-                        }
-                    }
-                } else if cl.lte.is_some() {
-                    kv_row(ui, tr(lang, "LTE 邻区", "LTE Neighbors"), tr(lang, "无", "None"));
-                }
             } else {
                 ui.label(
                     RichText::new(tr(lang, "小区位置不可用", "Cell location unavailable"))
                         .color(TEXT_DIM),
                 );
             }
+        });
 
-            if let Some(ref ar) = snap.arfcn_list {
-                if let Some(ref nbs) = ar.nr_neighbor {
-                    ui.add_space(6.0);
-                    ui.separator();
-                    ui.add_space(4.0);
-                    let joined = if nbs.is_empty() {
-                        tr(lang, "无", "None").to_owned()
-                    } else {
-                        nbs.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(", ")
-                    };
-                    ui.label(
-                        RichText::new(match lang {
-                            Lang::Zh => format!("NR 邻区频点 ({}) (0x00D2)", nbs.len()),
-                            Lang::En => format!("NR Neighbor ARFCNs ({}) (0x00D2)", nbs.len()),
-                        })
-                        .size(12.0)
-                        .strong()
-                        .color(ACCENT),
-                    );
-                    ui.label(RichText::new(joined).size(12.0).monospace().color(Color32::WHITE));
+        ui.add_space(8.0);
+        card(ui, |ui| {
+            section_title(ui, tr(lang, "邻区信息 (0x0043 / 0x00D2)", "NEIGHBOR CELLS (0x0043 / 0x00D2)"));
+            let intra_count = snap
+                .cell_location
+                .as_ref()
+                .and_then(|c| c.lte.as_ref())
+                .map_or(0, |l| l.neighbors.len());
+            let inter_count: usize = snap
+                .cell_location
+                .as_ref()
+                .map_or(0, |c| c.lte_inter_freq.iter().map(|g| g.cells.len()).sum());
+            let wcdma_count = snap
+                .cell_location
+                .as_ref()
+                .map_or(0, |c| c.lte_neighbor_wcdma.len());
+            let gsm_count = snap
+                .cell_location
+                .as_ref()
+                .map_or(0, |c| c.lte_neighbor_gsm.len());
+            let nr_arfcns = snap
+                .arfcn_list
+                .as_ref()
+                .and_then(|a| a.nr_neighbor.as_ref());
+            let nr_count = nr_arfcns.map_or(0, |v| v.len());
+
+            let summary = match lang {
+                Lang::Zh => format!("LTE 同频 {intra_count} / 异频 {inter_count}  |  NR 频点 {nr_count}"),
+                Lang::En => format!("LTE intra {intra_count} / inter {inter_count}  |  NR ARFCN {nr_count}"),
+            };
+            ui.label(RichText::new(summary).size(12.0).strong().color(ACCENT));
+
+            if intra_count > 0 || inter_count > 0 {
+                ui.add_space(4.0);
+                if let Some(ref l) = snap.cell_location.as_ref().and_then(|c| c.lte.as_ref()) {
+                    for nb in &l.neighbors {
+                        self.ui_lte_neighbor_row(ui, lang, l.earfcn, nb, false);
+                    }
+                }
+                if let Some(ref cl) = snap.cell_location {
+                    for grp in &cl.lte_inter_freq {
+                        for nb in &grp.cells {
+                            self.ui_lte_neighbor_row(ui, lang, grp.earfcn, nb, true);
+                        }
+                    }
+                }
+            } else {
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(tr(
+                        lang,
+                        "LTE 邻区: 当前未上报",
+                        "LTE neighbors: none reported",
+                    ))
+                    .size(11.5)
+                    .color(TEXT_DIM),
+                );
+            }
+
+            if wcdma_count > 0 || gsm_count > 0 {
+                ui.add_space(4.0);
+                ui.separator();
+                if let Some(ref cl) = snap.cell_location {
+                    for nb in &cl.lte_neighbor_wcdma {
+                        ui.label(
+                            RichText::new(format!(
+                                "[3G] PSC {:<3} UARFCN {}  RSCP {:.1}  EcNo {:.1}",
+                                nb.psc, nb.uarfcn, nb.rscp_dbm(), nb.ecio_db()
+                            ))
+                            .size(11.0)
+                            .monospace()
+                            .color(Color32::WHITE),
+                        );
+                    }
+                    for nb in &cl.lte_neighbor_gsm {
+                        ui.label(
+                            RichText::new(format!(
+                                "[2G] ARFCN {} BSIC {:#04x}  RSSI {:.1}",
+                                nb.arfcn, nb.bsic, nb.rssi_dbm()
+                            ))
+                            .size(11.0)
+                            .monospace()
+                            .color(Color32::WHITE),
+                        );
+                    }
+                }
+            }
+
+            ui.add_space(4.0);
+            ui.separator();
+            ui.add_space(2.0);
+            if let Some(nbs) = nr_arfcns.filter(|v| !v.is_empty()) {
+                ui.label(
+                    RichText::new(tr(
+                        lang,
+                        "NR5G 邻区频点 (0x00D2/0x1D，标准 QMI 0x0043 无 NR 邻区 PCI/RSRP):",
+                        "NR5G Neighbor ARFCNs (0x00D2/0x1D; no NR neighbor PCI/RSRP in libqmi 0x0043):",
+                    ))
+                    .size(11.0)
+                    .color(TEXT_DIM),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    for arfcn in nbs {
+                        egui::Frame::new()
+                            .fill(BTN_IDLE)
+                            .stroke(Stroke::new(1.0_f32, CARD_BORDER))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(egui::Margin::symmetric(8, 3))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(format!("{arfcn}"))
+                                        .size(11.5)
+                                        .monospace()
+                                        .color(Color32::WHITE),
+                                );
+                            });
+                    }
+                });
+            } else {
+                ui.label(
+                    RichText::new(tr(
+                        lang,
+                        "NR5G 邻区频点 (0x00D2): 当前未上报 (标准 QMI 0x0043 无 NR 邻区 PCI/RSRP)",
+                        "NR5G neighbor ARFCNs (0x00D2): none reported (no NR neighbor PCI/RSRP in libqmi 0x0043)",
+                    ))
+                    .size(11.0)
+                    .color(TEXT_DIM),
+                );
+            }
+            if let Some(ref cl) = snap.cell_location {
+                if !cl.raw_tlvs.is_empty() {
+                    ui.collapsing(tr(lang, "0x0043 TLV 布局", "0x0043 TLV layout"), |ui| {
+                        ui.label(RichText::new(&cl.raw_tlvs).size(10.5).monospace().color(TEXT_DIM));
+                    });
                 }
             }
         });
@@ -1929,34 +2015,50 @@ impl QmiApp {
         is_inter: bool,
     ) {
         let tag = if is_inter { "I" } else { "S" };
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(format!(
-                    "[{tag}] PCI {:<3} CH {earfcn}  RSRP {:.1}  RSRQ {:.1}",
-                    nb.pci,
-                    nb.rsrp_dbm(),
-                    nb.rsrq_db()
-                ))
-                .size(11.5)
-                .monospace()
-                .color(Color32::WHITE),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let btn = egui::Button::new(
-                    RichText::new(tr(lang, "锁定", "Lock")).size(11.5).strong().color(Color32::WHITE),
-                )
-                .fill(BTN_IDLE)
-                .stroke(Stroke::new(1.0_f32, ACCENT.linear_multiply(0.7)))
-                .corner_radius(CornerRadius::same(6))
-                .min_size(Vec2::new(46.0, 26.0));
-                if ui.add(btn).clicked() {
-                    self.cell_lock_rat = CellLockRat::Lte;
-                    self.cell_lock_earfcn = earfcn.to_string();
-                    self.cell_lock_pci = nb.pci.to_string();
-                    self.pending_quick_lock = Some((earfcn, nb.pci));
-                }
+        egui::Frame::new()
+            .fill(BTN_IDLE.linear_multiply(0.75))
+            .stroke(Stroke::new(1.0_f32, CARD_BORDER))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(egui::Margin::symmetric(8, 5))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new(format!("[{tag}] PCI {:<3}  CH {earfcn}", nb.pci))
+                                .size(11.5)
+                                .strong()
+                                .monospace()
+                                .color(Color32::WHITE),
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "RSRP {:.1}  RSRQ {:.1}  RSSI {:.1}",
+                                nb.rsrp_dbm(),
+                                nb.rsrq_db(),
+                                nb.rssi_dbm(),
+                            ))
+                            .size(10.5)
+                            .monospace()
+                            .color(TEXT_DIM),
+                        );
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let btn = egui::Button::new(
+                            RichText::new(tr(lang, "锁定", "Lock")).size(11.5).strong().color(Color32::WHITE),
+                        )
+                        .fill(BTN_IDLE)
+                        .stroke(Stroke::new(1.0_f32, ACCENT.linear_multiply(0.7)))
+                        .corner_radius(CornerRadius::same(6))
+                        .min_size(Vec2::new(46.0, 28.0));
+                        if ui.add(btn).clicked() {
+                            self.cell_lock_rat = CellLockRat::Lte;
+                            self.cell_lock_earfcn = earfcn.to_string();
+                            self.cell_lock_pci = nb.pci.to_string();
+                            self.pending_quick_lock = Some((earfcn, nb.pci));
+                        }
+                    });
+                });
             });
-        });
         ui.add_space(2.0);
     }
 
