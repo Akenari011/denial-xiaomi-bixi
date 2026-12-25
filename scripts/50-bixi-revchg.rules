@@ -1,0 +1,18 @@
+// 50-bixi-revchg.rules - let the wheel group's local active sessions run the
+// bixi reverse wireless charging helper through pkexec without a password, as
+// NetworkManager's own actions do. Install as
+// /etc/polkit-1/rules.d/50-bixi-revchg.rules (0644, root:root); the action is
+// defined in /usr/share/polkit-1/actions/org.bixi.revchg.policy.
+polkit.addRule(function(action, subject) {
+    var allowed = subject.local && subject.active && subject.isInGroup("wheel");
+    if (!allowed) {
+        return;
+    }
+    if (action.id == "org.freedesktop.policykit.exec" &&
+        action.lookup("program") == "/usr/lib/bixi/bixi-revchg-ctl") {
+        return polkit.Result.YES;
+    }
+    if (action.id == "org.bixi.revchg") {
+        return polkit.Result.YES;
+    }
+});

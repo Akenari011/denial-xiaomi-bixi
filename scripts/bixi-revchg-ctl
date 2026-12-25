@@ -1,0 +1,67 @@
+#!/bin/bash
+# bixi-revchg-ctl - privileged reverse wireless charging helper for Denial on bixi.
+#
+# Installed as /usr/lib/bixi/bixi-revchg-ctl (0755, root:root) and run from
+# Settings and the control centre through pkexec:
+#   pkexec /usr/lib/bixi/bixi-revchg-ctl status
+#   pkexec /usr/lib/bixi/bixi-revchg-ctl on
+#   pkexec /usr/lib/bixi/bixi-revchg-ctl off
+#
+# The SC96281 reverse wireless charger driver exposes one misc device,
+# /dev/sc96281_wls: writing 1 requests TX, writing 0 stops it, and reading
+# returns its key=value status line. Only status, on and off exist.
+#
+# Install:
+#   install -Dm755 bixi-revchg-ctl /usr/lib/bixi/bixi-revchg-ctl
+#   install -Dm644 50-bixi-revchg.rules /etc/polkit-1/rules.d/50-bixi-revchg.rules
+#   install -Dm644 org.bixi.revchg.policy /usr/share/polkit-1/actions/org.bixi.revchg.policy
+set -euo pipefail
+LC_ALL=C
+export LC_ALL
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+DEVICE=/dev/sc96281_wls
+
+usage() {
+    printf '%s\n' "usage: $0 status|on|off" >&2
+}
+
+fail() {
+    printf 'bixi-revchg-ctl: %s\n' "$*" >&2
+    exit 1
+}
+
+main() {
+    if [ "$#" -ne 1 ]; then
+        usage
+        exit 2
+    fi
+    case "$1" in
+        status)
+            if [ ! -e "$DEVICE" ]; then
+                printf '%s\n' "available=0"
+                exit 0
+            fi
+            [ -r "$DEVICE" ] || fail "cannot read $DEVICE"
+            cat "$DEVICE"
+            ;;
+        on|off)
+            [ -e "$DEVICE" ] || fail "$DEVICE is not present"
+            [ -w "$DEVICE" ] || fail "cannot write $DEVICE"
+            if [ "$1" = on ]; then
+                printf '1\n' > "$DEVICE"
+            else
+                printf '0\n' > "$DEVICE"
+            fi
+            ;;
+        *)
+            usage
+            exit 2
+            ;;
+    esac
+}
+
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+    main "$@"
+fi

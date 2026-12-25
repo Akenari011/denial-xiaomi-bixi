@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<!--
+  org.bixi.revchg.policy - action for the bixi reverse wireless charging helper.
+  Install as /usr/share/polkit-1/actions/org.bixi.revchg.policy (0644,
+  root:root). 50-bixi-revchg.rules allows the wheel group's local active
+  sessions; everyone else authenticates as an administrator.
+-->
+<policyconfig>
+  <vendor>Denial</vendor>
+  <vendor_url>https://github.com/Akenari011/denial-xiaomi-bixi</vendor_url>
+  <action id="org.bixi.revchg">
+    <description>Manage reverse wireless charging</description>
+    <message>Authentication is required to manage reverse wireless charging</message>
+    <icon_name>battery-charging</icon_name>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+  </action>
+</policyconfig>

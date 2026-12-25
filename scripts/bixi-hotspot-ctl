@@ -1,0 +1,505 @@
+#!/bin/bash
+# bixi-hotspot-ctl - privileged hotspot helper for Denial on bixi.
+#
+# Installed as /usr/lib/bixi/bixi-hotspot-ctl (0755, root:root) and run from
+# Settings through pkexec:
+#   pkexec /usr/lib/bixi/bixi-hotspot-ctl start <ssid> <band> <std> <sec> <hidden> [password]
+#   pkexec /usr/lib/bixi/bixi-hotspot-ctl stop
+#
+# start runs hostapd + dnsmasq + nft NAT for Wi-Fi 6/7 and 6 GHz hotspots that
+# NetworkManager cannot drive; stop tears them down and gives wlan0 back to
+# NetworkManager. Only start and stop exist; running state is
+# /run/bixi-hotspot/status.json.
+#
+# Install:
+#   install -Dm755 bixi-hotspot-ctl /usr/lib/bixi/bixi-hotspot-ctl
+#   install -Dm644 50-bixi-hotspot.rules /etc/polkit-1/rules.d/50-bixi-hotspot.rules
+#   install -Dm644 org.bixi.hotspot.policy /usr/share/polkit-1/actions/org.bixi.hotspot.policy
+set -euo pipefail
+umask 077
+LC_ALL=C
+export LC_ALL
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+RUN_DIR=/run/bixi-hotspot
+HOSTAPD_CONF=$RUN_DIR/hostapd.conf
+HOSTAPD_PID=$RUN_DIR/hostapd.pid
+HOSTAPD_LOG=$RUN_DIR/hostapd.log
+FALLBACK_LOG=$RUN_DIR/fallback.log
+DNSMASQ_CONF=$RUN_DIR/dnsmasq.conf
+DNSMASQ_PID=$RUN_DIR/dnsmasq.pid
+DNSMASQ_LEASES=$RUN_DIR/dnsmasq.leases
+STATUS=$RUN_DIR/status.json
+REGDOM_FILE=/etc/conf.d/wireless-regdom
+DEFAULT_IFACE=wlan0
+ADDR=10.42.0.1/24
+NET=10.42.0.0/24
+DHCP_RANGE=10.42.0.10,10.42.0.250,12h
+
+usage() {
+    printf '%s\n' \
+        "usage: $0 start <ssid> <band:bg|a|6ghz> <std:5|6|7> <sec:wpa2|wpa3|open> <hidden:0|1> [password]" \
+        "       $0 stop" >&2
+}
+
+fail() {
+    printf 'bixi-hotspot-ctl: %s\n' "$*" >&2
+    exit 1
+}
+
+note() {
+    printf 'bixi-hotspot-ctl: %s\n' "$*" >&2
+}
+
+need_cmd() {
+    command -v "$1" >/dev/null 2>&1 || fail "missing required command: $1"
+}
+
+valid_iface() {
+    case "$1" in
+        ''|*[!A-Za-z0-9_.-]*) return 1 ;;
+    esac
+    [ "${#1}" -le 15 ]
+}
+
+validate_ssid() {
+    local ssid=$1
+    [ -n "$ssid" ] || return 1
+    [ "${#ssid}" -le 32 ] || return 1
+    if [[ "$ssid" == *[[:cntrl:]]* ]]; then
+        return 1
+    fi
+    case "$ssid" in
+        *'"'*|*\\*) return 1 ;;
+    esac
+    return 0
+}
+
+validate_password() {
+    local password=$1 len=${#1}
+    [ "$len" -ge 8 ] && [ "$len" -le 63 ] || return 1
+    case "$password" in
+        *[![:print:]]*) return 1 ;;
+        *'|'*) return 1 ;;
+    esac
+    return 0
+}
+
+detect_iface() {
+    if [ -d "/sys/class/net/$DEFAULT_IFACE" ]; then
+        printf '%s' "$DEFAULT_IFACE"
+        return 0
+    fi
+    if command -v iw >/dev/null 2>&1; then
+        local found=""
+        found=$(iw dev 2>/dev/null | awk '$1 == "Interface" { print $2; exit }' || true)
+        if [ -n "$found" ] && valid_iface "$found"; then
+            printf '%s' "$found"
+            return 0
+        fi
+    fi
+    return 1
+}
+
+detect_uplink() {
+    local skip=$1 iface=""
+    iface=$(ip -4 route show default 2>/dev/null | awk -v skip="$skip" '{ for (i = 1; i < NF; i++) if ($i == "dev" && $(i + 1) != skip) { print $(i + 1); exit } }' || true)
+    if [ -z "$iface" ]; then
+        iface=$(ip route show default 2>/dev/null | awk -v skip="$skip" '{ for (i = 1; i < NF; i++) if ($i == "dev" && $(i + 1) != skip) { print $(i + 1); exit } }' || true)
+    fi
+    if [ -z "$iface" ]; then
+        iface=$(ip -4 route get 1.1.1.1 2>/dev/null | awk -v skip="$skip" '{ for (i = 1; i < NF; i++) if ($i == "dev" && $(i + 1) != skip) { print $(i + 1); exit } }' || true)
+    fi
+    [ -n "$iface" ] || return 1
+    valid_iface "$iface" || return 1
+    printf '%s' "$iface"
+}
+
+read_country() {
+    local code="" line=""
+    if [ -r "$REGDOM_FILE" ]; then
+        line=$(grep -E '^[[:space:]]*WIRELESS_REGDOM=' "$REGDOM_FILE" 2>/dev/null | tail -n 1 || true)
+        if [ -n "$line" ]; then
+            code=${line#*=}
+            code=${code%%#*}
+            code=${code//[[:space:]]/}
+            code=${code//\"/}
+            code=${code//\'/}
+            code=$(printf '%s' "$code" | tr '[:lower:]' '[:upper:]')
+        fi
+    fi
+    if [ -z "$code" ] && command -v iw >/dev/null 2>&1; then
+        code=$(iw reg get 2>/dev/null | sed -n 's/^country \([A-Z][A-Z]\):.*/\1/p' | head -n 1 || true)
+    fi
+    case "$code" in
+        [A-Z][A-Z]) printf '%s' "$code" ;;
+        *) printf '%s' "00" ;;
+    esac
+}
+
+pid_of() {
+    local file=$1
+    [ -r "$file" ] || return 1
+    tr -dc '0-9' < "$file" 2>/dev/null
+}
+
+pid_alive() {
+    local file=$1 pid=""
+    pid=$(pid_of "$file" || true)
+    [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
+
+kill_pidfile() {
+    local file=$1 pid="" i=0
+    if [ -r "$file" ]; then
+        pid=$(pid_of "$file" || true)
+        if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+            kill "$pid" 2>/dev/null || true
+            while [ "$i" -lt 20 ] && kill -0 "$pid" 2>/dev/null; do
+                sleep 0.1
+                i=$((i + 1))
+            done
+            if kill -0 "$pid" 2>/dev/null; then
+                kill -9 "$pid" 2>/dev/null || true
+            fi
+        fi
+    fi
+    rm -f "$file"
+}
+
+kill_leftovers() {
+    if command -v pkill >/dev/null 2>&1; then
+        pkill -f '^([^ ]*/)?hostapd .*/run/bixi-hotspot/hostapd\.conf$' 2>/dev/null || true
+        pkill -f '^([^ ]*/)?dnsmasq .*/run/bixi-hotspot/dnsmasq\.conf$' 2>/dev/null || true
+    fi
+}
+
+stop_processes() {
+    kill_pidfile "$HOSTAPD_PID"
+    kill_pidfile "$DNSMASQ_PID"
+    kill_leftovers
+    rm -f "$STATUS" "$STATUS.tmp" "$HOSTAPD_CONF" "$DNSMASQ_CONF"
+}
+
+remove_nft() {
+    if command -v nft >/dev/null 2>&1; then
+        nft delete table inet bixi_hotspot 2>/dev/null || true
+    fi
+}
+
+clear_address() {
+    if command -v ip >/dev/null 2>&1; then
+        ip -4 addr del "$ADDR" dev "$IFACE" 2>/dev/null || true
+    fi
+}
+
+restore_nm() {
+    if command -v nmcli >/dev/null 2>&1; then
+        nmcli dev set "$IFACE" managed yes >/dev/null 2>&1 || note "could not return $IFACE to NetworkManager"
+    fi
+}
+
+cleanup_failed_start() {
+    trap - ERR
+    set +e
+    stop_processes
+    remove_nft
+    clear_address
+    restore_nm
+}
+
+abort_start() {
+    local why=${1:-"start failed"}
+    trap - ERR
+    printf 'bixi-hotspot-ctl: %s\n' "$why" >&2
+    cleanup_failed_start
+    exit 1
+}
+
+write_hostapd_conf() {
+    local band=$1 std=$2 sec=$3 hidden=$4 ssid=$5 password=$6 country=$7
+    {
+        printf '%s\n' \
+            "interface=$IFACE" \
+            "driver=nl80211" \
+            "ctrl_interface=$RUN_DIR/hostapd" \
+            "ssid=$ssid" \
+            "utf8_ssid=1" \
+            "wmm_enabled=1"
+        # hostapd rejects country_code=00 and ieee80211d=1 without a country.
+        if [ "$country" != "00" ]; then
+            printf '%s\n' "country_code=$country" "ieee80211d=1"
+        fi
+        printf '%s\n' "ignore_broadcast_ssid=$hidden"
+        case "$band" in
+            bg)
+                printf '%s\n' \
+                    "hw_mode=g" \
+                    "channel=6" \
+                    "ieee80211n=1" \
+                    "ht_capab=[HT40+][SHORT-GI-20][SHORT-GI-40]"
+                if [ "$std" -ge 6 ]; then
+                    printf '%s\n' "ieee80211ax=1"
+                fi
+                if [ "$std" -ge 7 ]; then
+                    printf '%s\n' "ieee80211be=1"
+                fi
+                ;;
+            a)
+                printf '%s\n' \
+                    "hw_mode=a" \
+                    "channel=36" \
+                    "ieee80211n=1" \
+                    "ieee80211ac=1" \
+                    "vht_oper_chwidth=1" \
+                    "vht_oper_centr_freq_seg0_idx=42"
+                if [ "$std" -ge 6 ]; then
+                    printf '%s\n' \
+                        "ieee80211ax=1" \
+                        "he_oper_chwidth=1" \
+                        "he_oper_centr_freq_seg0_idx=42"
+                fi
+                if [ "$std" -ge 7 ]; then
+                    printf '%s\n' \
+                        "ieee80211be=1" \
+                        "eht_oper_chwidth=1" \
+                        "eht_oper_centr_freq_seg0_idx=42"
+                fi
+                ;;
+            6ghz)
+                printf '%s\n' \
+                    "hw_mode=a" \
+                    "op_class=133" \
+                    "channel=5" \
+                    "ieee80211ax=1" \
+                    "he_oper_chwidth=1" \
+                    "he_oper_centr_freq_seg0_idx=7"
+                if [ "$std" -ge 7 ]; then
+                    printf '%s\n' \
+                        "ieee80211be=1" \
+                        "eht_oper_chwidth=1" \
+                        "eht_oper_centr_freq_seg0_idx=7"
+                fi
+                ;;
+        esac
+        case "$sec" in
+            wpa2)
+                printf '%s\n' \
+                    "wpa=2" \
+                    "wpa_key_mgmt=WPA-PSK" \
+                    "rsn_pairwise=CCMP" \
+                    "wpa_passphrase=$password"
+                ;;
+            wpa3)
+                printf '%s\n' \
+                    "wpa=2" \
+                    "wpa_key_mgmt=SAE" \
+                    "rsn_pairwise=CCMP" \
+                    "ieee80211w=2" \
+                    "sae_pwe=1" \
+                    "sae_password=$password"
+                ;;
+            open)
+                ;;
+        esac
+    } > "$HOSTAPD_CONF"
+    chmod 600 "$HOSTAPD_CONF"
+}
+
+write_dnsmasq_conf() {
+    {
+        printf '%s\n' \
+            "interface=$IFACE" \
+            "bind-interfaces" \
+            "except-interface=lo" \
+            "dhcp-range=$DHCP_RANGE" \
+            "dhcp-option=3,10.42.0.1" \
+            "dhcp-option=6,10.42.0.1" \
+            "dhcp-leasefile=$DNSMASQ_LEASES" \
+            "pid-file=$DNSMASQ_PID"
+    } > "$DNSMASQ_CONF"
+    chmod 644 "$DNSMASQ_CONF"
+}
+
+write_status() {
+    local active_std=$1 status_iface=$2 status_band=$3 status_ssid=$4 status_sec=$5 status_hidden=$6 hidden_json=false
+    if [ "$status_hidden" = 1 ]; then
+        hidden_json=true
+    fi
+    {
+        printf '{"active":true,"iface":"%s","band":"%s","standard":"%s","ssid":"%s","security":"%s","hidden":%s}\n' \
+            "$status_iface" "$status_band" "$active_std" "$status_ssid" "$status_sec" "$hidden_json"
+    } > "$STATUS.tmp"
+    chmod 0644 "$STATUS.tmp"
+    mv -f "$STATUS.tmp" "$STATUS"
+}
+
+start_hostapd() {
+    local i=0
+    rm -f "$HOSTAPD_PID"
+    if ! hostapd -B -P "$HOSTAPD_PID" "$HOSTAPD_CONF" >"$HOSTAPD_LOG" 2>&1; then
+        return 1
+    fi
+    while [ "$i" -lt 10 ]; do
+        if pid_alive "$HOSTAPD_PID"; then
+            return 0
+        fi
+        sleep 0.2
+        i=$((i + 1))
+    done
+    return 1
+}
+
+start_dnsmasq() {
+    local i=0
+    rm -f "$DNSMASQ_PID"
+    if ! dnsmasq --conf-file="$DNSMASQ_CONF" >"$RUN_DIR/dnsmasq.log" 2>&1; then
+        return 1
+    fi
+    while [ "$i" -lt 10 ]; do
+        if pid_alive "$DNSMASQ_PID"; then
+            return 0
+        fi
+        sleep 0.2
+        i=$((i + 1))
+    done
+    return 1
+}
+
+setup_nft() {
+    nft delete table inet bixi_hotspot 2>/dev/null || true
+    nft -f - <<EOF
+table inet bixi_hotspot {
+    chain forward {
+        type filter hook forward priority 0; policy accept;
+        iifname "$IFACE" oifname "$UPLINK" accept
+        iifname "$UPLINK" oifname "$IFACE" ct state established,related accept
+    }
+    chain postrouting {
+        type nat hook postrouting priority 100; policy accept;
+        ip saddr $NET oifname "$UPLINK" masquerade
+    }
+}
+EOF
+}
+
+cmd_start() {
+    local ssid band std sec hidden password effective_std
+    case "$#" in
+        5) ssid=$1; band=$2; std=$3; sec=$4; hidden=$5; password="" ;;
+        6) ssid=$1; band=$2; std=$3; sec=$4; hidden=$5; password=$6 ;;
+        *) usage; exit 2 ;;
+    esac
+    case "$band" in bg|a|6ghz) ;; *) fail "band must be bg, a or 6ghz" ;; esac
+    case "$std" in 5|6|7) ;; *) fail "standard must be 5, 6 or 7" ;; esac
+    case "$sec" in wpa2|wpa3|open) ;; *) fail "security must be wpa2, wpa3 or open" ;; esac
+    case "$hidden" in 0|1) ;; *) fail "hidden must be 0 or 1" ;; esac
+    validate_ssid "$ssid" || fail "invalid hotspot name"
+    if [ "$band" = 6ghz ] && [ "$sec" != wpa3 ]; then
+        if [ "$sec" = open ]; then
+            fail "6 GHz requires WPA3 with a password"
+        fi
+        sec=wpa3
+    fi
+    if [ "$sec" = open ]; then
+        [ -z "$password" ] || fail "an open hotspot takes no password"
+    else
+        [ -n "$password" ] || fail "a password is required for $sec"
+        validate_password "$password" || fail "invalid password (8-63 printable ASCII characters, no |)"
+    fi
+
+    need_cmd hostapd
+    need_cmd dnsmasq
+    need_cmd nft
+    need_cmd ip
+    need_cmd sysctl
+    need_cmd nmcli
+    need_cmd awk
+    IFACE=$(detect_iface) || fail "no wireless interface found"
+    valid_iface "$IFACE" || fail "invalid wireless interface name"
+    UPLINK=$(detect_uplink "$IFACE") || fail "no uplink default route found"
+    valid_iface "$UPLINK" || fail "invalid uplink interface name"
+    COUNTRY=$(read_country)
+    if [ "$COUNTRY" = "00" ]; then
+        note "no Wi-Fi country is set; starting without country_code"
+    fi
+
+    trap 'abort_start "start failed (line $LINENO)"' ERR
+    mkdir -p "$RUN_DIR" "$RUN_DIR/hostapd"
+    chmod 0755 "$RUN_DIR" "$RUN_DIR/hostapd"
+    stop_processes
+    remove_nft
+    rm -f "$STATUS" "$STATUS.tmp" "$HOSTAPD_CONF" "$DNSMASQ_CONF"
+    : > "$DNSMASQ_LEASES"
+    chmod 0644 "$DNSMASQ_LEASES"
+    if ! nmcli dev set "$IFACE" managed no >/dev/null 2>&1; then
+        abort_start "could not tell NetworkManager to release $IFACE"
+    fi
+    write_hostapd_conf "$band" "$std" "$sec" "$hidden" "$ssid" "$password" "$COUNTRY"
+    write_dnsmasq_conf
+    ip link set dev "$IFACE" up
+    ip -4 addr flush dev "$IFACE" 2>/dev/null || true
+    ip addr add "$ADDR" dev "$IFACE"
+    sysctl -w net.ipv4.ip_forward=1 >/dev/null
+    setup_nft
+    effective_std=$std
+    if ! start_hostapd; then
+        if grep -q '^ieee80211be=1$' "$HOSTAPD_CONF"; then
+            {
+                printf '%s hostapd failed with 802.11be; retrying without EHT\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')"
+                tail -n 5 "$HOSTAPD_LOG" 2>/dev/null || true
+            } >> "$FALLBACK_LOG" 2>/dev/null || true
+            sed -i -e '/^ieee80211be=/d' -e '/^eht_/d' "$HOSTAPD_CONF"
+            chmod 600 "$HOSTAPD_CONF"
+            effective_std=6
+            if ! start_hostapd; then
+                tail -n 5 "$HOSTAPD_LOG" >&2 2>/dev/null || true
+                abort_start "hostapd failed to start"
+            fi
+        else
+            tail -n 5 "$HOSTAPD_LOG" >&2 2>/dev/null || true
+            abort_start "hostapd failed to start"
+        fi
+    fi
+    if ! start_dnsmasq; then
+        tail -n 5 "$RUN_DIR/dnsmasq.log" >&2 2>/dev/null || true
+        abort_start "dnsmasq failed to start"
+    fi
+    write_status "$effective_std" "$IFACE" "$band" "$ssid" "$sec" "$hidden"
+    trap - ERR
+    printf 'bixi-hotspot-ctl: hotspot started on %s (%s, Wi-Fi %s, %s)\n' "$IFACE" "$band" "$effective_std" "$sec"
+}
+
+cmd_stop() {
+    if [ "$#" -ne 0 ]; then
+        usage
+        exit 2
+    fi
+    IFACE=$(detect_iface 2>/dev/null || true)
+    if [ -z "$IFACE" ] || ! valid_iface "$IFACE"; then
+        IFACE=$DEFAULT_IFACE
+    fi
+    stop_processes
+    remove_nft
+    clear_address
+    rm -f "$STATUS" "$STATUS.tmp" "$HOSTAPD_CONF" "$DNSMASQ_CONF"
+    restore_nm
+    printf 'bixi-hotspot-ctl: hotspot stopped\n'
+}
+
+main() {
+    if [ "$#" -lt 1 ]; then
+        usage
+        exit 2
+    fi
+    case "$1" in
+        start) shift; cmd_start "$@" ;;
+        stop) shift; cmd_stop "$@" ;;
+        *) usage; exit 2 ;;
+    esac
+}
+
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+    main "$@"
+fi
