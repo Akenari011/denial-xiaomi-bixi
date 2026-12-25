@@ -24,16 +24,22 @@ use bixi_qmi_menu::nas::{self, Nr5gState, SelectionPreferences, SelectionUpdate}
 use bixi_qmi_menu::qmi::{format_raw_response, parse_num_u16, parse_num_u32, parse_tlv_spec};
 use bixi_qmi_menu::wds;
 
-const BG_DARK: Color32 = Color32::from_rgb(16, 18, 24);
-const CARD_BG: Color32 = Color32::from_rgb(26, 30, 40);
-const CARD_BORDER: Color32 = Color32::from_rgb(48, 56, 74);
-const ACCENT: Color32 = Color32::from_rgb(46, 184, 172);
-const ACCENT_ACTIVE: Color32 = Color32::from_rgb(28, 128, 122);
-const WARN_COLOR: Color32 = Color32::from_rgb(235, 168, 52);
-const ERR_COLOR: Color32 = Color32::from_rgb(225, 82, 82);
-const OK_COLOR: Color32 = Color32::from_rgb(76, 199, 118);
-const BTN_IDLE: Color32 = Color32::from_rgb(38, 44, 58);
-const TEXT_DIM: Color32 = Color32::from_rgb(154, 164, 184);
+// Material Design 3 Dark Tonal Palette
+const BG_DARK: Color32 = Color32::from_rgb(0x11, 0x13, 0x18);              // Surface
+const CARD_BG: Color32 = Color32::from_rgb(0x1D, 0x20, 0x26);              // Surface Container
+const TILE_BG: Color32 = Color32::from_rgb(0x28, 0x2A, 0x30);              // Surface Container High
+const CARD_BORDER: Color32 = Color32::from_rgb(0x3C, 0x40, 0x48);          // Outline Variant
+const ACCENT: Color32 = Color32::from_rgb(0xA8, 0xC7, 0xFA);               // Primary
+const ACCENT_ACTIVE: Color32 = Color32::from_rgb(0x08, 0x42, 0xA0);        // Primary Container
+const ON_PRIMARY_CONTAINER: Color32 = Color32::from_rgb(0xD3, 0xE3, 0xFD); // On Primary Container
+const ON_PRIMARY: Color32 = Color32::from_rgb(0x06, 0x2E, 0x6F);           // On Primary
+const WARN_COLOR: Color32 = Color32::from_rgb(0xFD, 0xD6, 0x63);           // Warning
+const ERR_COLOR: Color32 = Color32::from_rgb(0xF2, 0xB8, 0xB5);            // Error
+const OK_COLOR: Color32 = Color32::from_rgb(0x81, 0xC9, 0x95);             // Tertiary / Green
+const BTN_IDLE: Color32 = Color32::from_rgb(0x28, 0x2A, 0x30);             // Surface Container High
+const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xE2, 0xE2, 0xE9);         // On Surface
+const TEXT_DIM: Color32 = Color32::from_rgb(0xC4, 0xC7, 0xD0);             // On Surface Variant
+const TEXT_MUTED: Color32 = Color32::from_rgb(0x8E, 0x91, 0x99);           // Secondary Muted
 
 const CJK_FONT_CANDIDATES: &[&str] = &[
     "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
@@ -1074,28 +1080,12 @@ impl QmiApp {
         let lang = self.lang;
         ui.horizontal(|ui| {
             ui.label(
-                RichText::new("BIXI QMI MENU")
-                    .size(20.0)
+                RichText::new(tr(lang, "QMI 信号与频段", "BIXI QMI"))
+                    .size(19.0)
                     .strong()
-                    .color(Color32::WHITE),
+                    .color(TEXT_PRIMARY),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let (pill_text, pill_color) = if self.busy {
-                    (tr(lang, "忙碌", "BUSY"), WARN_COLOR)
-                } else if self.connected {
-                    (tr(lang, "基带正常", "MODEM OK"), OK_COLOR)
-                } else {
-                    (tr(lang, "未连接", "OFFLINE"), ERR_COLOR)
-                };
-                egui::Frame::new()
-                    .fill(pill_color.linear_multiply(0.22))
-                    .stroke(Stroke::new(1.0_f32, pill_color))
-                    .corner_radius(CornerRadius::same(12))
-                    .inner_margin(egui::Margin::symmetric(10, 4))
-                    .show(ui, |ui| {
-                        ui.label(RichText::new(pill_text).size(12.0).strong().color(pill_color));
-                    });
-
                 let toggle_label = match lang {
                     Lang::Zh => "EN",
                     Lang::En => if self.has_cjk_font { "中文" } else { "EN" },
@@ -1104,12 +1094,12 @@ impl QmiApp {
                     RichText::new(toggle_label)
                         .size(12.0)
                         .strong()
-                        .color(if self.has_cjk_font { Color32::WHITE } else { TEXT_DIM }),
+                        .color(if self.has_cjk_font { TEXT_PRIMARY } else { TEXT_MUTED }),
                 )
-                .fill(BTN_IDLE)
+                .fill(TILE_BG)
                 .stroke(Stroke::new(1.0_f32, CARD_BORDER))
-                .corner_radius(CornerRadius::same(12))
-                .min_size(Vec2::new(46.0, 24.0));
+                .corner_radius(CornerRadius::same(24))
+                .min_size(Vec2::new(46.0, 28.0));
                 let resp = ui.add_enabled(self.has_cjk_font, toggle_btn);
                 if resp.clicked() {
                     self.lang = match self.lang {
@@ -1117,497 +1107,271 @@ impl QmiApp {
                         Lang::En => Lang::Zh,
                     };
                 }
+
+                let (pill_text, pill_color) = if self.busy {
+                    (tr(lang, "刷新中", "Syncing"), WARN_COLOR)
+                } else if self.connected {
+                    (tr(lang, "已连接", "Connected"), OK_COLOR)
+                } else {
+                    (tr(lang, "未连接", "Offline"), ERR_COLOR)
+                };
+                egui::Frame::new()
+                    .fill(pill_color.linear_multiply(0.14))
+                    .stroke(Stroke::new(1.0_f32, pill_color.linear_multiply(0.45)))
+                    .corner_radius(CornerRadius::same(24))
+                    .inner_margin(egui::Margin::symmetric(10, 4))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            let (rect, _) = ui.allocate_exact_size(Vec2::splat(7.0), egui::Sense::hover());
+                            ui.painter().circle_filled(rect.center(), 3.5, pill_color);
+                            ui.label(RichText::new(pill_text).size(11.5).strong().color(pill_color));
+                        });
+                    });
             });
         });
-        ui.add_space(6.0);
+        ui.add_space(10.0);
         let lang = self.lang;
-        ui.horizontal(|ui| {
-            let w = (ui.available_width() - 18.0) / 4.0;
-            for (tab, label) in [
-                (Tab::Live, tr(lang, "实时", "Live")),
-                (Tab::Mode, tr(lang, "制式", "RAT/NR")),
-                (Tab::Bands, tr(lang, "频段", "Bands")),
-                (Tab::Raw, "Raw QMI"),
-            ] {
-                let active = self.tab == tab;
-                let btn = egui::Button::new(
-                    RichText::new(label)
-                        .size(15.0)
-                        .strong()
-                        .color(if active { Color32::WHITE } else { TEXT_DIM }),
-                )
-                .fill(if active { ACCENT_ACTIVE } else { BTN_IDLE })
-                .stroke(Stroke::new(1.0_f32, if active { ACCENT } else { CARD_BORDER }))
-                .corner_radius(CornerRadius::same(10))
-                .min_size(Vec2::new(w, 44.0));
-                if ui.add(btn).clicked() {
-                    self.tab = tab;
-                    if matches!(tab, Tab::Bands | Tab::Mode) && !self.busy {
-                        if self.caps.is_none() {
-                            self.send_cmd(WorkerCmd::LoadCapsAndPrefs);
-                        } else if tab == Tab::Bands && self.lte_cell_lock.is_none() && self.nr_cell_lock.is_none() {
-                            self.send_cmd(WorkerCmd::QueryCellLocks);
-                        }
-                    }
+        let tabs = [
+            (Tab::Live, tr(lang, "实时", "Live")),
+            (Tab::Mode, tr(lang, "制式", "Mode")),
+            (Tab::Bands, tr(lang, "频段", "Bands")),
+            (Tab::Raw, "Raw"),
+        ];
+        let active_idx = tabs.iter().position(|(t, _)| *t == self.tab).unwrap_or(0);
+        let labels: Vec<&str> = tabs.iter().map(|(_, l)| *l).collect();
+        if let Some(new_idx) = m3_segmented_bar(ui, &labels, active_idx, 40.0) {
+            let tab = tabs[new_idx].0;
+            self.tab = tab;
+            if matches!(tab, Tab::Bands | Tab::Mode) && !self.busy {
+                if self.caps.is_none() {
+                    self.send_cmd(WorkerCmd::LoadCapsAndPrefs);
+                } else if tab == Tab::Bands && self.lte_cell_lock.is_none() && self.nr_cell_lock.is_none() {
+                    self.send_cmd(WorkerCmd::QueryCellLocks);
                 }
             }
-        });
+        }
     }
 
     fn ui_live(&mut self, ui: &mut egui::Ui) {
         let lang = self.lang;
         ui.horizontal(|ui| {
-            let w = (ui.available_width() - 12.0) / 3.0;
-            if touch_button(ui, tr(lang, "刷新", "Refresh"), ACCENT_ACTIVE, w, 46.0) && !self.busy {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let w = (ui.available_width() - 16.0) / 3.0;
+            if m3_tonal_button(ui, tr(lang, "刷新", "Refresh"), true, w, 40.0) && !self.busy {
                 self.send_cmd(WorkerCmd::RefreshSnapshot);
             }
-            let auto_color = if self.auto_refresh == AutoRefresh::Off {
-                BTN_IDLE
-            } else {
-                ACCENT_ACTIVE
-            };
-            if touch_button(ui, self.auto_refresh.label(lang), auto_color, w, 46.0) {
+            let auto_active = self.auto_refresh != AutoRefresh::Off;
+            if m3_tonal_button(ui, self.auto_refresh.label(lang), auto_active, w, 40.0) {
                 self.auto_refresh = self.auto_refresh.next();
                 self.last_refresh = Instant::now();
             }
-            if touch_button(ui, tr(lang, "保存诊断", "Save Diag"), BTN_IDLE, w, 46.0) {
+            if m3_tonal_button(ui, tr(lang, "保存", "Save"), false, w, 40.0) {
                 self.save_diag();
             }
         });
-        ui.add_space(10.0);
+        ui.add_space(12.0);
 
         let Some(snap) = self.snapshot.clone() else {
             card(ui, |ui| {
                 ui.label(
-                    RichText::new(tr(lang, "暂无实时数据。", "No live data yet."))
-                        .size(16.0)
-                        .color(TEXT_DIM),
+                    RichText::new(tr(lang, "暂无实时数据", "No live data yet"))
+                        .size(15.0)
+                        .strong()
+                        .color(TEXT_PRIMARY),
                 );
+                ui.add_space(4.0);
                 ui.label(
                     RichText::new(tr(
                         lang,
                         "请确认 QRTR/基带已就绪，然后点击刷新。",
                         "Ensure QRTR/modem is active and tap Refresh.",
                     ))
-                    .size(13.0)
-                    .color(TEXT_DIM),
+                    .size(12.5)
+                    .color(TEXT_MUTED),
                 );
             });
             return;
         };
 
         let (tech, nr_state) = snap.effective_tech();
+        let ca_summary = nas::summarize_carriers(&snap.rf_bands);
+
+        // 1) M3 Hero Summary Card: headline + 3-column RF signal metric tiles
         card(ui, |ui| {
+            let mode_tag = match (tech, nr_state) {
+                (nas::Technology::G5, Nr5gState::Serving)
+                    if snap.serving.radios.contains(&nas::RADIO_LTE) => "5G NSA",
+                (nas::Technology::G5, _) => "5G SA",
+                (_, Nr5gState::NsaOfferedUnrestricted | Nr5gState::NsaOfferedDcnrUnknown | Nr5gState::NsaOfferedDcnrRestricted) => "4G · NSA",
+                (other, _) => other.as_str(),
+            };
+            let band_short = snap.rf_bands.first().map(|b| {
+                b.band_name
+                    .trim_start_matches("NR ")
+                    .trim_start_matches("LTE ")
+                    .to_owned()
+            });
+            let apn_short = snap.wds_info.as_ref().and_then(|w| w.apn.as_deref()).map(|a| a.to_ascii_uppercase());
+            let mut hero_parts = vec![mode_tag.to_owned()];
+            if let Some(ref b) = band_short {
+                hero_parts.push(b.clone());
+            }
+            if let Some(ref a) = apn_short {
+                hero_parts.push(a.clone());
+            }
+
             ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(tech.as_str())
-                        .size(34.0)
-                        .strong()
-                        .color(if tech == nas::Technology::G5 { ACCENT } else { Color32::WHITE }),
-                );
-                ui.add_space(10.0);
                 ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(hero_parts.join(" · "))
+                                .size(22.0)
+                                .strong()
+                                .color(if tech == nas::Technology::G5 { ACCENT } else { TEXT_PRIMARY }),
+                        )
+                        .wrap(),
+                    );
                     let op = snap
                         .serving
                         .operator_name
                         .as_deref()
                         .unwrap_or(tr(lang, "无运营商", "No Operator"));
-                    ui.label(RichText::new(op).size(18.0).strong().color(Color32::WHITE));
                     let plmn = match (snap.serving.mcc, snap.serving.mnc) {
                         (Some(c), Some(n)) => format!("{c:03}-{n:02}"),
                         _ => "-".to_owned(),
                     };
-                    ui.label(
-                        RichText::new(format!("PLMN {plmn} | {}", tr_nr_short(lang, nr_state)))
-                            .size(13.0)
-                            .color(ACCENT),
-                    );
-                });
-            });
-            ui.add_space(6.0);
-            kv_row(ui, tr(lang, "注册状态", "Status"), tr_registration(lang, snap.serving.registration));
-            kv_row(
-                ui,
-                tr(lang, "附着状态", "Attach"),
-                &format!(
-                    "CS {} / PS {}",
-                    tr_attach(lang, snap.serving.cs_attach),
-                    tr_attach(lang, snap.serving.ps_attach)
-                ),
-            );
-            kv_row(ui, tr(lang, "无线制式", "Radios"), &nas::radio_names(&snap.serving.radios));
-            kv_row(ui, "NR5G / DCNR", tr_nr_detail(lang, nr_state));
-            if let Some(m) = snap.operating_mode {
-                kv_row(
-                    ui,
-                    tr(lang, "基带模式", "Modem Mode"),
-                    &format!("{} ({m})", tr_modem_mode(lang, m)),
-                );
-            }
-            if snap.serving.lac.is_some() || snap.serving.cell_id.is_some() || snap.serving.lte_tac.is_some() {
-                kv_row(
-                    ui,
-                    tr(lang, "服务 ID (0x0024)", "Serving IDs"),
-                    &format!(
-                        "LAC {} / CID {} / TAC {}",
-                        snap.serving.lac.map_or("-".into(), |v| v.to_string()),
-                        snap.serving.cell_id.map_or("-".into(), |v| format!("{v:#x}")),
-                        snap.serving.lte_tac.map_or("-".into(), |v| v.to_string()),
-                    ),
-                );
-            }
-            if let Some(ref si) = snap.system_info {
-                kv_row(
-                    ui,
-                    tr(lang, "SIM 拒网", "SIM Reject"),
-                    tr_sim_reject(lang, si.sim_reject_state),
-                );
-                if let Some(ref l) = si.lte_sys {
-                    kv_row(
-                        ui,
-                        "SysInfo LTE",
-                        &format!(
-                            "{} | TAC {} | CID {}",
-                            l.domain.map_or("-".into(), |v| nas::nas_service_domain_name(v).to_owned()),
-                            l.tac.map_or("-".into(), |v| v.to_string()),
-                            l.cell_id.map_or("-".into(), |v| format!("{v:#x}")),
-                        ),
-                    );
-                }
-                if let Some(ref n) = si.nr5g_sys {
-                    kv_row(
-                        ui,
-                        "SysInfo NR5G",
-                        &format!(
-                            "{} | TAC {} | CID {}",
-                            n.domain.map_or("-".into(), |v| nas::nas_service_domain_name(v).to_owned()),
-                            n.tac.map_or("-".into(), |v| v.to_string()),
-                            n.cell_id.map_or("-".into(), |v| format!("{v:#x}")),
-                        ),
-                    );
-                }
-            }
-            kv_row(
-                ui,
-                tr(lang, "漫游", "Roaming"),
-                match snap.serving.roaming {
-                    Some(true) => tr(lang, "漫游中", "Yes"),
-                    Some(false) => tr(lang, "归属网", "Home"),
-                    None => tr(lang, "未知", "Unknown"),
-                },
-            );
-        });
-
-        ui.add_space(8.0);
-        card(ui, |ui| {
-            section_title(ui, tr(lang, "活跃载波 / 载波聚合 (CA)", "ACTIVE CARRIERS / CA"));
-            let summary = nas::summarize_carriers(&snap.rf_bands);
-            let summary_text = match lang {
-                Lang::Zh => summary.format_zh(),
-                Lang::En => summary.format_en(),
-            };
-            let badge_color = if summary.is_ca() {
-                OK_COLOR
-            } else if summary.count == 1 {
-                ACCENT
-            } else {
-                TEXT_DIM
-            };
-            egui::Frame::new()
-                .fill(badge_color.linear_multiply(0.14))
-                .stroke(Stroke::new(1.0_f32, badge_color.linear_multiply(0.6)))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(egui::Margin::symmetric(10, 6))
-                .show(ui, |ui| {
-                    ui.label(RichText::new(summary_text).size(13.5).strong().color(badge_color));
-                });
-            ui.add_space(6.0);
-            if snap.rf_bands.is_empty() {
-                ui.label(
-                    RichText::new(tr(lang, "未上报活跃 RF 频段", "No active RF band reported"))
-                        .color(TEXT_DIM),
-                );
-            } else {
-                for (idx, b) in snap.rf_bands.iter().enumerate() {
-                    let role = if idx == 0 {
-                        "PCC".to_owned()
+                    let reg = tr_registration(lang, snap.serving.registration);
+                    let subtitle = if nr_state == Nr5gState::Serving {
+                        format!("{op} · {plmn} · {reg}")
                     } else {
-                        format!("SCC{idx}")
-                    };
-                    let role_color = if idx == 0 { ACCENT } else { OK_COLOR };
-                    ui.horizontal(|ui| {
-                        egui::Frame::new()
-                            .fill(role_color.linear_multiply(0.2))
-                            .stroke(Stroke::new(1.0_f32, role_color))
-                            .corner_radius(CornerRadius::same(6))
-                            .inner_margin(egui::Margin::symmetric(6, 2))
-                            .show(ui, |ui| {
-                                ui.label(RichText::new(role).size(11.0).strong().color(role_color));
-                            });
-                        ui.label(
-                            RichText::new(format!("{} {}", nas::radio_name(b.radio), b.band_name))
-                                .size(13.0)
-                                .strong()
-                                .color(Color32::WHITE),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(
-                                RichText::new(format!("CH {}  |  {}", b.channel, b.bandwidth_name()))
-                                    .size(12.5)
-                                    .color(TEXT_DIM),
-                            );
-                        });
-                    });
-                    ui.add_space(2.0);
-                }
-            }
-
-            if let Some(ref ar) = snap.arfcn_list {
-                if ar.nr_rrc.is_some() || ar.nr_serving.as_ref().map_or(false, |v| !v.is_empty()) {
-                    ui.add_space(6.0);
-                    ui.separator();
-                    ui.add_space(4.0);
-                    if let Some(ref srv) = ar.nr_serving {
-                        if srv.len() >= 2 {
-                            let nr_badge = match lang {
-                                Lang::Zh => format!("NR-CA: {} 载波 (0x00D2)", srv.len()),
-                                Lang::En => format!("NR-CA: {} carriers (0x00D2)", srv.len()),
-                            };
-                            egui::Frame::new()
-                                .fill(OK_COLOR.linear_multiply(0.16))
-                                .stroke(Stroke::new(1.0_f32, OK_COLOR))
-                                .corner_radius(CornerRadius::same(8))
-                                .inner_margin(egui::Margin::symmetric(8, 4))
-                                .show(ui, |ui| {
-                                    ui.label(RichText::new(nr_badge).size(12.5).strong().color(OK_COLOR));
-                                });
-                            ui.add_space(4.0);
-                        } else if !srv.is_empty() {
-                            ui.label(
-                                RichText::new(tr(lang, "NR 服务频点 (0x00D2)", "NR Serving ARFCN (0x00D2)"))
-                                    .size(11.5)
-                                    .strong()
-                                    .color(TEXT_DIM),
-                            );
-                        }
-                        for (i, ch) in srv.iter().enumerate() {
-                            let role = if i == 0 {
-                                "NR PCell".to_owned()
-                            } else {
-                                format!("NR SCell{i}")
-                            };
-                            kv_row(ui, &role, &format!("ARFCN {ch}"));
-                        }
-                    }
-                    if let Some(rrc) = ar.nr_rrc {
-                        kv_row(ui, "NR RRC", tr_nr_rrc(lang, rrc));
-                    }
-                    if ar.nr_serving.as_ref().map_or(false, |v| v.len() >= 2) {
-                        ui.label(
-                            RichText::new(tr(
-                                lang,
-                                "提示: 纯 QMI 对 NR SCell 仅上报频点，不含带宽/PCI。",
-                                "Note: QMI reports frequency only for NR SCells.",
-                            ))
-                            .size(11.0)
-                            .color(TEXT_DIM),
-                        );
-                    }
-                }
-            }
-
-            if let Some(ref ca) = snap.lte_ca_info {
-                if !ca.is_empty() {
-                    ui.add_space(6.0);
-                    ui.separator();
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(tr(lang, "LTE CA 辅助详情 (0x00AC)", "LTE Cphy CA Info (0x00AC)"))
-                            .size(11.5)
-                            .strong()
-                            .color(TEXT_DIM),
-                    );
-                    if let Some(ref p) = ca.pcell {
-                        kv_row(
-                            ui,
-                            &format!("PCell {}", p.band_name),
-                            &format!("PCI {} | CH {} | {}", p.pci, p.rx_channel, p.bandwidth_name()),
-                        );
-                    } else if let Some(bw) = ca.dl_bandwidth {
-                        kv_row(ui, "PCell DL BW", dl_bandwidth_name(bw));
-                    }
-                    for sc in &ca.scells {
-                        kv_row(
-                            ui,
-                            &format!("SCell{} {} [{}]", sc.index, sc.band_name, tr_scell_state(lang, sc.state)),
-                            &format!("PCI {} | CH {} | {}", sc.pci, sc.rx_channel, sc.bandwidth_name()),
-                        );
-                    }
-                }
-            }
-        });
-
-        ui.add_space(8.0);
-        card(ui, |ui| {
-            section_title(ui, tr(lang, "信号指标", "SIGNAL METRICS"));
-            if let Some(ref sig) = snap.signal {
-                if let Some(pct) = sig.percent() {
-                    let bar_color = if pct >= 60 {
-                        OK_COLOR
-                    } else if pct >= 30 {
-                        WARN_COLOR
-                    } else {
-                        ERR_COLOR
-                    };
-                    let bar_text = match lang {
-                        Lang::Zh => format!("信号强度 {pct}%"),
-                        Lang::En => format!("Strength {pct}%"),
+                        format!("{op} · {plmn} · {reg} · {}", tr_nr_short(lang, nr_state))
                     };
                     ui.add(
-                        egui::ProgressBar::new(pct as f32 / 100.0)
-                            .text(bar_text)
-                            .fill(bar_color),
+                        egui::Label::new(
+                            RichText::new(subtitle)
+                                .size(12.5)
+                                .color(TEXT_DIM),
+                        )
+                        .wrap(),
                     );
-                    ui.add_space(4.0);
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                    if snap.serving.roaming == Some(true) {
+                        m3_badge(ui, tr(lang, "漫游", "Roam"), WARN_COLOR);
+                    } else if let Some(pct) = snap.signal.as_ref().and_then(|s| s.percent()) {
+                        let c = if pct >= 60 { OK_COLOR } else if pct >= 30 { WARN_COLOR } else { ERR_COLOR };
+                        m3_badge(ui, &format!("{pct}%"), c);
+                    }
+                });
+            });
+
+            // 3 equal-width M3 RF Signal Metric Tiles (RSRP / RSRQ / SINR)
+            ui.add_space(12.0);
+            let (rsrp_val, rsrp_frac, rsrp_col, rsrq_val, rsrq_frac, rsrq_col, sinr_val, sinr_frac, sinr_col) =
+                extract_hero_rf(&snap);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let tw = (ui.available_width() - 16.0) / 3.0;
+                m3_metric_tile(ui, "RSRP", &rsrp_val, "dBm", Some((rsrp_frac, rsrp_col)), tw);
+                m3_metric_tile(ui, "RSRQ", &rsrq_val, "dB", Some((rsrq_frac, rsrq_col)), tw);
+                m3_metric_tile(ui, "SINR", &sinr_val, "dB", Some((sinr_frac, sinr_col)), tw);
+            });
+        });
+
+        // 2) Cell & Carriers Card (2-column Metric Grid, no raw hex protocol tags)
+        ui.add_space(12.0);
+        card(ui, |ui| {
+            section_title(ui, tr(lang, "小区与载波", "Cell & Carriers"));
+            let (pci_s, arfcn_s, tac_s, cid_s) = if let Some(ref nr) = snap.cell_location.as_ref().and_then(|c| c.nr5g.as_ref()) {
+                (
+                    nr.pci.to_string(),
+                    nr.arfcn.map_or("-".to_owned(), |a| a.to_string()),
+                    nr.tac.to_string(),
+                    format!("{:#x}", nr.global_cell_id),
+                )
+            } else if let Some(ref l) = snap.cell_location.as_ref().and_then(|c| c.lte.as_ref()) {
+                (
+                    l.pci.to_string(),
+                    l.earfcn.to_string(),
+                    l.tac.to_string(),
+                    format!("{:#x}", l.global_cell_id),
+                )
+            } else {
+                ("-".to_owned(), "-".to_owned(), "-".to_owned(), "-".to_owned())
+            };
+            let rrc_s = snap
+                .arfcn_list
+                .as_ref()
+                .and_then(|a| a.nr_rrc)
+                .map(|r| tr_nr_rrc(lang, r).to_owned())
+                .or_else(|| {
+                    snap.arfcn_list
+                        .as_ref()
+                        .and_then(|a| a.lte_rrc)
+                        .map(|r| nas::lte_rrc_state_name(r).to_owned())
+                })
+                .unwrap_or_else(|| "-".to_owned());
+            let ca_s = if let Some(nr_cc) = snap.arfcn_list.as_ref().map(|a| a.nr_ca_count()).filter(|&n| n >= 2) {
+                match lang {
+                    Lang::Zh => format!("NR-CA {nr_cc} 载波"),
+                    Lang::En => format!("NR-CA {nr_cc} CC"),
                 }
-                if sig.nr_rsrp_dbm.is_some() || sig.nr_rsrq_db.is_some() || sig.nr_snr_db.is_some() {
-                    kv_row(
-                        ui,
-                        "NR5G RSRP",
-                        &sig.nr_rsrp_dbm.map_or("-".into(), |v| format!("{v} dBm")),
-                    );
-                    kv_row(
-                        ui,
-                        "NR5G RSRQ",
-                        &sig.nr_rsrq_db.map_or("-".into(), |v| format!("{v} dB")),
-                    );
-                    kv_row(
-                        ui,
-                        "NR5G SNR",
-                        &sig.nr_snr_db.map_or("-".into(), |v| format!("{v:.1} dB")),
-                    );
-                }
-                if sig.lte_rsrp_dbm.is_some() || sig.lte_rsrq_db.is_some() || sig.lte_snr_db.is_some() {
-                    kv_row(
-                        ui,
-                        "LTE RSRP",
-                        &sig.lte_rsrp_dbm.map_or("-".into(), |v| format!("{v} dBm")),
-                    );
-                    kv_row(
-                        ui,
-                        "LTE RSRQ",
-                        &sig.lte_rsrq_db.map_or("-".into(), |v| format!("{v} dB")),
-                    );
-                    kv_row(
-                        ui,
-                        "LTE SNR",
-                        &sig.lte_snr_db.map_or("-".into(), |v| format!("{v:.1} dB")),
-                    );
-                    kv_row(
-                        ui,
-                        "LTE RSSI",
-                        &sig.lte_rssi_dbm.map_or("-".into(), |v| format!("{v} dBm")),
-                    );
-                }
-                if let Some(r) = sig.wcdma_rscp_dbm {
-                    kv_row(ui, "WCDMA RSCP", &format!("{r} dBm"));
-                }
-                if let Some(r) = sig.wcdma_rssi_dbm {
-                    kv_row(ui, "WCDMA RSSI", &format!("{r} dBm"));
-                }
-                if let Some(e) = sig.wcdma_ecio_db {
-                    kv_row(ui, "WCDMA Ec/Io", &format!("{e:.1} dB"));
-                }
-                if let Some(g) = sig.gsm_rssi_dbm {
-                    kv_row(ui, "GSM RSSI", &format!("{g} dBm"));
+            } else if ca_summary.count > 0 {
+                let bw_txt = if ca_summary.known_bw_count > 0 {
+                    if (ca_summary.total_mhz - ca_summary.total_mhz.round()).abs() < 0.05 {
+                        format!(" · {:.0} MHz", ca_summary.total_mhz)
+                    } else {
+                        format!(" · {:.1} MHz", ca_summary.total_mhz)
+                    }
+                } else {
+                    String::new()
+                };
+                match lang {
+                    Lang::Zh => format!("{} 载波{bw_txt}", ca_summary.count),
+                    Lang::En => format!("{} CC{bw_txt}", ca_summary.count),
                 }
             } else {
-                ui.label(
-                    RichText::new(tr(lang, "信号信息不可用", "Signal info unavailable"))
-                        .color(TEXT_DIM),
-                );
+                "-".to_owned()
+            };
+
+            let gw = (ui.available_width() - 8.0) / 2.0;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                m3_grid_cell(ui, "PCI", &pci_s, gw);
+                m3_grid_cell(ui, "ARFCN", &arfcn_s, gw);
+            });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                m3_grid_cell(ui, "TAC", &tac_s, gw);
+                m3_grid_cell(ui, "Cell ID", &cid_s, gw);
+            });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                m3_grid_cell(ui, tr(lang, "RRC 状态", "RRC State"), &rrc_s, gw);
+                m3_grid_cell(ui, tr(lang, "CA 载波", "Carriers"), &ca_s, gw);
+            });
+
+            if !snap.rf_bands.is_empty() {
+                ui.add_space(10.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                    for (idx, b) in snap.rf_bands.iter().enumerate() {
+                        let role = if idx == 0 { "PCC".to_owned() } else { format!("SCC{idx}") };
+                        let c = if idx == 0 { ACCENT } else { OK_COLOR };
+                        m3_badge(ui, &format!("{role} {} · {}", b.band_name, b.bandwidth_name()), c);
+                    }
+                });
             }
         });
 
-        ui.add_space(8.0);
+        // 3) Neighbor Cells Card (compact, clean, no protocol clutter)
+        ui.add_space(12.0);
         card(ui, |ui| {
-            section_title(ui, tr(lang, "小区位置", "CELL LOCATION"));
-            if let Some(ref cl) = snap.cell_location {
-                if let Some(ref nr) = cl.nr5g {
-                    kv_row(ui, "NR Cell ID", &format!("{:#x}  PCI {}", nr.global_cell_id, nr.pci));
-                    kv_row(
-                        ui,
-                        "NR TAC / ARFCN",
-                        &format!("{}  /  {}", nr.tac, nr.arfcn.map_or("-".into(), |a| a.to_string())),
-                    );
-                    kv_row(
-                        ui,
-                        tr(lang, "NR 小区信号", "NR Cell Signal"),
-                        &format!(
-                            "RSRP {:.1} | RSRQ {:.1} | SNR {:.1}",
-                            nr.rsrp_dbm(),
-                            nr.rsrq_db(),
-                            nr.snr_db()
-                        ),
-                    );
-                } else if let Some(a) = cl.nr5g_arfcn {
-                    kv_row(ui, "NR ARFCN", &a.to_string());
-                }
-                if let Some(ref l) = cl.lte {
-                    kv_row(ui, "LTE Cell ID", &format!("{:#x}  PCI {}", l.global_cell_id, l.pci));
-                    kv_row(ui, "LTE TAC / EARFCN", &format!("{}  /  {}", l.tac, l.earfcn));
-                }
-                if let Some(ta) = cl.lte_timing_advance {
-                    kv_row(ui, "LTE TA", &ta.to_string());
-                }
-                if let Some(ref u) = cl.umts {
-                    kv_row(ui, "UMTS CID / PSC", &format!("{} / {}", u.cell_id, u.psc));
-                }
-                if let Some(ref g) = cl.geran {
-                    kv_row(ui, "GERAN CID / LAC", &format!("{} / {}", g.cell_id, g.lac));
-                }
-
-                // Inline 2-tap confirm banner for neighbor quick-lock.
-                if let Some((earfcn, pci)) = self.pending_quick_lock {
-                    ui.add_space(6.0);
-                    egui::Frame::new()
-                        .fill(WARN_COLOR.linear_multiply(0.14))
-                        .stroke(Stroke::new(1.0_f32, WARN_COLOR))
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(egui::Margin::same(8))
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(match lang {
-                                    Lang::Zh => format!("确认锁定 LTE 小区 EARFCN={earfcn} PCI={pci}？（错误锁定可能导致断网）"),
-                                    Lang::En => format!("Lock LTE cell EARFCN={earfcn} PCI={pci}? (Wrong cell may drop service)"),
-                                })
-                                .size(12.0)
-                                .color(WARN_COLOR),
-                            );
-                            ui.add_space(4.0);
-                            ui.horizontal(|ui| {
-                                let bw = (ui.available_width() - 6.0) / 2.0;
-                                if touch_button(ui, tr(lang, "确认锁定", "Confirm Lock"), ACCENT_ACTIVE, bw, 36.0) && !self.busy {
-                                    self.send_cmd(WorkerCmd::LockLteCell { earfcn, pci });
-                                }
-                                if touch_button(ui, tr(lang, "取消", "Cancel"), BTN_IDLE, bw, 36.0) {
-                                    self.pending_quick_lock = None;
-                                }
-                            });
-                        });
-                }
-
-            } else {
-                ui.label(
-                    RichText::new(tr(lang, "小区位置不可用", "Cell location unavailable"))
-                        .color(TEXT_DIM),
-                );
-            }
-        });
-
-        ui.add_space(8.0);
-        card(ui, |ui| {
-            section_title(ui, tr(lang, "邻区信息 (0x0043 / 0x00D2)", "NEIGHBOR CELLS (0x0043 / 0x00D2)"));
+            section_title(ui, tr(lang, "邻区信息", "Neighbor Cells"));
             let intra_count = snap
                 .cell_location
                 .as_ref()
@@ -1632,13 +1396,47 @@ impl QmiApp {
             let nr_count = nr_arfcns.map_or(0, |v| v.len());
 
             let summary = match lang {
-                Lang::Zh => format!("LTE 同频 {intra_count} / 异频 {inter_count}  |  NR 频点 {nr_count}"),
-                Lang::En => format!("LTE intra {intra_count} / inter {inter_count}  |  NR ARFCN {nr_count}"),
+                Lang::Zh => format!("LTE 同频 {intra_count} · 异频 {inter_count} · NR 频点 {nr_count}"),
+                Lang::En => format!("LTE intra {intra_count} · inter {inter_count} · NR ARFCN {nr_count}"),
             };
-            ui.label(RichText::new(summary).size(12.0).strong().color(ACCENT));
+            ui.label(RichText::new(summary).size(12.0).color(TEXT_DIM));
+
+            // Inline 2-tap confirm banner for neighbor quick-lock.
+            if let Some((earfcn, pci)) = self.pending_quick_lock {
+                ui.add_space(8.0);
+                egui::Frame::new()
+                    .fill(WARN_COLOR.linear_multiply(0.12))
+                    .stroke(Stroke::new(1.0_f32, WARN_COLOR.linear_multiply(0.6)))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(egui::Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(match lang {
+                                    Lang::Zh => format!("确认锁定 LTE 小区 EARFCN={earfcn} PCI={pci}？"),
+                                    Lang::En => format!("Lock LTE cell EARFCN={earfcn} PCI={pci}?"),
+                                })
+                                .size(12.5)
+                                .color(WARN_COLOR),
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            let bw = (ui.available_width() - 8.0) / 2.0;
+                            if m3_tonal_button(ui, tr(lang, "确认锁定", "Confirm"), true, bw, 36.0) && !self.busy {
+                                self.send_cmd(WorkerCmd::LockLteCell { earfcn, pci });
+                            }
+                            if m3_tonal_button(ui, tr(lang, "取消", "Cancel"), false, bw, 36.0) {
+                                self.pending_quick_lock = None;
+                            }
+                        });
+                    });
+            }
 
             if intra_count > 0 || inter_count > 0 {
-                ui.add_space(4.0);
+                ui.add_space(8.0);
                 if let Some(ref l) = snap.cell_location.as_ref().and_then(|c| c.lte.as_ref()) {
                     for nb in &l.neighbors {
                         self.ui_lte_neighbor_row(ui, lang, l.earfcn, nb, false);
@@ -1651,120 +1449,88 @@ impl QmiApp {
                         }
                     }
                 }
-            } else {
-                ui.add_space(2.0);
-                ui.label(
-                    RichText::new(tr(
-                        lang,
-                        "LTE 邻区: 当前未上报",
-                        "LTE neighbors: none reported",
-                    ))
-                    .size(11.5)
-                    .color(TEXT_DIM),
-                );
             }
 
             if wcdma_count > 0 || gsm_count > 0 {
-                ui.add_space(4.0);
-                ui.separator();
+                ui.add_space(6.0);
                 if let Some(ref cl) = snap.cell_location {
                     for nb in &cl.lte_neighbor_wcdma {
                         ui.label(
                             RichText::new(format!(
-                                "[3G] PSC {:<3} UARFCN {}  RSCP {:.1}  EcNo {:.1}",
+                                "3G · PSC {:<3} · CH {} · RSCP {:.1} · EcNo {:.1}",
                                 nb.psc, nb.uarfcn, nb.rscp_dbm(), nb.ecio_db()
                             ))
-                            .size(11.0)
+                            .size(11.5)
                             .monospace()
-                            .color(Color32::WHITE),
+                            .color(TEXT_DIM),
                         );
                     }
                     for nb in &cl.lte_neighbor_gsm {
                         ui.label(
                             RichText::new(format!(
-                                "[2G] ARFCN {} BSIC {:#04x}  RSSI {:.1}",
+                                "2G · CH {} · BSIC {:#04x} · RSSI {:.1}",
                                 nb.arfcn, nb.bsic, nb.rssi_dbm()
                             ))
-                            .size(11.0)
+                            .size(11.5)
                             .monospace()
-                            .color(Color32::WHITE),
+                            .color(TEXT_DIM),
                         );
                     }
                 }
             }
 
-            ui.add_space(4.0);
-            ui.separator();
-            ui.add_space(2.0);
             if let Some(nbs) = nr_arfcns.filter(|v| !v.is_empty()) {
+                ui.add_space(8.0);
                 ui.label(
-                    RichText::new(tr(
-                        lang,
-                        "NR5G 邻区频点 (0x00D2/0x1D，标准 QMI 0x0043 无 NR 邻区 PCI/RSRP):",
-                        "NR5G Neighbor ARFCNs (0x00D2/0x1D; no NR neighbor PCI/RSRP in libqmi 0x0043):",
-                    ))
-                    .size(11.0)
-                    .color(TEXT_DIM),
+                    RichText::new(tr(lang, "NR 邻区频点", "NR Neighbor ARFCNs"))
+                        .size(11.5)
+                        .color(TEXT_MUTED),
                 );
+                ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
                     for arfcn in nbs {
                         egui::Frame::new()
-                            .fill(BTN_IDLE)
+                            .fill(TILE_BG)
                             .stroke(Stroke::new(1.0_f32, CARD_BORDER))
-                            .corner_radius(CornerRadius::same(6))
-                            .inner_margin(egui::Margin::symmetric(8, 3))
+                            .corner_radius(CornerRadius::same(24))
+                            .inner_margin(egui::Margin::symmetric(10, 4))
                             .show(ui, |ui| {
                                 ui.label(
                                     RichText::new(format!("{arfcn}"))
                                         .size(11.5)
                                         .monospace()
-                                        .color(Color32::WHITE),
+                                        .color(TEXT_PRIMARY),
                                 );
                             });
                     }
                 });
-            } else {
+            } else if intra_count == 0 && inter_count == 0 && wcdma_count == 0 && gsm_count == 0 {
+                ui.add_space(4.0);
                 ui.label(
                     RichText::new(tr(
                         lang,
-                        "NR5G 邻区频点 (0x00D2): 当前未上报 (标准 QMI 0x0043 无 NR 邻区 PCI/RSRP)",
-                        "NR5G neighbor ARFCNs (0x00D2): none reported (no NR neighbor PCI/RSRP in libqmi 0x0043)",
+                        "当前未上报邻区",
+                        "No neighbor cells reported",
                     ))
-                    .size(11.0)
-                    .color(TEXT_DIM),
+                    .size(12.0)
+                    .color(TEXT_MUTED),
                 );
-            }
-            if let Some(ref cl) = snap.cell_location {
-                if !cl.raw_tlvs.is_empty() {
-                    ui.collapsing(tr(lang, "0x0043 TLV 布局", "0x0043 TLV layout"), |ui| {
-                        ui.label(RichText::new(&cl.raw_tlvs).size(10.5).monospace().color(TEXT_DIM));
-                    });
-                }
             }
         });
 
-        ui.add_space(8.0);
+        // 4) Data & Rates Card (clean key values only)
+        ui.add_space(12.0);
         card(ui, |ui| {
-            section_title(ui, tr(lang, "数据会话、速率与 QCI/QoS (WDS)", "DATA SESSION, RATES & QOS (WDS)"));
+            section_title(ui, tr(lang, "数据与速率", "Data & Rates"));
             if let Some(ref w) = snap.wds_info {
                 if let Some(ref apn) = w.apn {
                     kv_row(ui, "APN", apn);
                 }
-                if let Some((pt, pi)) = w.profile_id {
-                    let pname = w.profile_name.as_deref().unwrap_or("-");
-                    kv_row(
-                        ui,
-                        tr(lang, "活跃 Profile", "Active Profile"),
-                        &format!("{} #{pi} ({pname})", wds::profile_type_name(pt)),
-                    );
-                }
                 if let Some(ref db) = w.data_bearer {
-                    kv_row(ui, tr(lang, "数据承载", "Data Bearer"), &db.describe());
+                    kv_row(ui, tr(lang, "承载", "Bearer"), &db.describe());
                 } else if let Some(et) = w.ext_tech {
-                    kv_row(ui, tr(lang, "扩展承载", "Ext Tech"), wds::ext_tech_name(et));
-                }
-                if let Some(pdp) = w.pdp_type {
-                    kv_row(ui, "PDP Type", wds::pdp_type_name(pdp));
+                    kv_row(ui, tr(lang, "承载", "Bearer"), wds::ext_tech_name(et));
                 }
                 if let Some(ip4) = w.ipv4_addr {
                     let pref = w.ipv4_prefix.map_or(String::new(), |p| format!("/{p}"));
@@ -1777,233 +1543,204 @@ impl QmiApp {
                     kv_row(ui, "MTU", &mtu.to_string());
                 }
                 if let Some(ref r) = w.channel_rates {
-                    let max_lbl = if r.extended {
-                        tr(lang, "空口硬件最大速率 (0x23/0x10)", "Air HW Max (0x23/0x10)")
-                    } else {
-                        tr(lang, "空口硬件最大速率 (0x23/0x01)", "Air HW Max (0x23/0x01)")
-                    };
-                    let cur_lbl = if r.extended {
-                        tr(lang, "空口当前速率 (0x23/0x10)", "Air Cur Rate (0x23/0x10)")
-                    } else {
-                        tr(lang, "空口当前速率 (0x23/0x01)", "Air Cur Rate (0x23/0x01)")
-                    };
                     kv_row(
                         ui,
-                        max_lbl,
-                        &format!("DL {} / UL {}", wds::format_bps(r.max_rx_bps), wds::format_bps(r.max_tx_bps)),
+                        tr(lang, "空口峰值速率", "Air Peak Rate"),
+                        &format!("DL {} · UL {}", wds::format_bps(r.max_rx_bps), wds::format_bps(r.max_tx_bps)),
                     );
-                    kv_row(
-                        ui,
-                        cur_lbl,
-                        &format!("DL {} / UL {}", wds::format_bps(r.rx_bps), wds::format_bps(r.tx_bps)),
-                    );
-                }
-                if let Some(ref q) = w.granted_qos {
-                    kv_row(
-                        ui,
-                        tr(lang, "授予 QoS Max (0x2D)", "Granted Max (0x2D)"),
-                        &format!(
-                            "DL {} / UL {} ({})",
-                            wds::format_bps(u64::from(q.max_dl_bps)),
-                            wds::format_bps(u64::from(q.max_ul_bps)),
-                            wds::traffic_class_name(q.traffic_class),
-                        ),
-                    );
-                    if q.guaranteed_dl_bps > 0 || q.guaranteed_ul_bps > 0 {
+                    if (r.rx_bps > 0 && r.rx_bps != wds::RATE_UNAVAILABLE)
+                        || (r.tx_bps > 0 && r.tx_bps != wds::RATE_UNAVAILABLE)
+                    {
                         kv_row(
                             ui,
-                            tr(lang, "授予 QoS GBR", "Granted GBR"),
-                            &format!(
-                                "DL {} / UL {}",
-                                wds::format_bps(u64::from(q.guaranteed_dl_bps)),
-                                wds::format_bps(u64::from(q.guaranteed_ul_bps)),
-                            ),
+                            tr(lang, "空口当前速率", "Air Cur Rate"),
+                            &format!("DL {} · UL {}", wds::format_bps(r.rx_bps), wds::format_bps(r.tx_bps)),
                         );
                     }
-                }
-                if let Some(ref prof) = w.active_profile {
-                    if let Some((vstart, vend)) = prof.vlan_range {
-                        kv_row(ui, "Profile VLAN (0x50)", &format!("{vstart}-{vend}"));
-                    }
-                    if let Some(ref lq) = prof.lte_qos {
-                        kv_row(
-                            ui,
-                            tr(lang, "Profile QCI (0x2B)", "Profile QCI (0x2B)"),
-                            &wds::format_qci(lq.qci),
-                        );
-                        kv_row(
-                            ui,
-                            tr(lang, "Profile MBR", "Profile MBR"),
-                            &format!(
-                                "DL {} / UL {}",
-                                wds::format_bps(u64::from(lq.max_dl_bps)),
-                                wds::format_bps(u64::from(lq.max_ul_bps)),
-                            ),
-                        );
-                        if lq.guaranteed_dl_bps > 0 || lq.guaranteed_ul_bps > 0 {
-                            kv_row(
-                                ui,
-                                tr(lang, "Profile GBR", "Profile GBR"),
-                                &format!(
-                                    "DL {} / UL {}",
-                                    wds::format_bps(u64::from(lq.guaranteed_dl_bps)),
-                                    wds::format_bps(u64::from(lq.guaranteed_ul_bps)),
-                                ),
-                            );
-                        }
-                    } else {
-                        kv_row(ui, tr(lang, "Profile QCI (0x2B)", "Profile QCI (0x2B)"), "N/A");
-                    }
-                } else {
-                    kv_row(ui, tr(lang, "Profile QCI (0x2B)", "Profile QCI (0x2B)"), "N/A");
-                }
-                if let Some(uq) = w.active_profile.as_ref().and_then(|p| p.umts_qos.as_ref()) {
-                    kv_row(
-                        ui,
-                        tr(lang, "Profile QoS (0x17)", "Profile QoS (0x17)"),
-                        &format!(
-                            "DL {} / UL {} ({})",
-                            wds::format_bps(u64::from(uq.max_dl_bps)),
-                            wds::format_bps(u64::from(uq.max_ul_bps)),
-                            wds::traffic_class_name(uq.traffic_class),
-                        ),
-                    );
-                }
-                if w.qos_supported.is_some() || w.qos_bound || w.qos_bind_subscription.is_some() {
-                    let sup = match w.qos_supported {
-                        Some(true) => tr(lang, "支持", "Supported"),
-                        Some(false) => tr(lang, "不支持", "Unsupported"),
-                        None => tr(lang, "未知", "Unknown"),
-                    };
-                    let sub = w.qos_bind_subscription.map_or("-".to_owned(), |v| v.to_string());
-                    kv_row(
-                        ui,
-                        tr(lang, "QoS 服务 (0x04)", "QoS Svc (0x04)"),
-                        &format!("{sup} (bound={}, sub={sub})", w.qos_bound),
-                    );
                 }
                 let ds = self.diag_monitor.snapshot();
                 if let Some(ref cap) = ds.last_capture {
                     let ambr_txt = cap.format_ambr().unwrap_or_else(|| "N/A".to_owned());
-                    kv_row(
-                        ui,
-                        tr(lang, "运营商签约速率 (AMBR)", "Carrier AMBR"),
-                        &format!("{ambr_txt} ({})", cap.source),
-                    );
+                    kv_row(ui, tr(lang, "签约速率 (AMBR)", "Carrier AMBR"), &ambr_txt);
                     let qos_txt = cap.format_qos_id().unwrap_or_else(|| "N/A".to_owned());
-                    kv_row(
-                        ui,
-                        tr(lang, "实时 QCI / 5QI", "Live 5QI / QCI"),
-                        &format!("{qos_txt} (ts={})", cap.timestamp_unix),
-                    );
-                    ui.label(RichText::new(&cap.summary).size(10.5).color(TEXT_DIM).monospace());
-                } else {
-                    let wait_txt = if ds.permission_denied {
-                        tr(lang, "需要 root 权限访问 RPMSG DIAG", "Root required for RPMSG DIAG")
-                    } else if ds.connected {
-                        tr(lang, "监听中，等待信令捕获...", "Listening, waiting for OTA...")
-                    } else {
-                        tr(lang, "已安全禁用 (SM8750)", "Disabled on SM8750")
-                    };
-                    kv_row(
-                        ui,
-                        tr(lang, "运营商签约速率 (AMBR)", "Carrier AMBR"),
-                        wait_txt,
-                    );
-                    kv_row(
-                        ui,
-                        tr(lang, "实时 QCI / 5QI", "Live 5QI / QCI"),
-                        wait_txt,
-                    );
-                }
-                ui.label(
-                    RichText::new(tr(
-                        lang,
-                        "说明: 原生 RPMSG DIAG_CNTL 会触发 SM8750 基带断言崩溃，已默认禁用以保护网络服务",
-                        "Note: Raw RPMSG DIAG_CNTL is disabled by default (crashes SM8750 MPSS glink_channel_migration)",
-                    ))
-                    .size(11.0)
-                    .color(WARN_COLOR),
-                );
-                ui.label(
-                    RichText::new(format!("DIAG: {}", ds.status))
-                        .size(10.5)
-                        .color(if ds.permission_denied { WARN_COLOR } else { TEXT_DIM }),
-                );
-                if let Some(ref note) = w.note {
-                    let note_disp = if lang == Lang::Zh && note.starts_with("Not reported") {
-                        "未上报 / 需活跃绑定会话"
-                    } else {
-                        note.as_str()
-                    };
-                    ui.label(RichText::new(note_disp).size(11.5).color(TEXT_DIM));
-                }
-                if !w.diagnostics.is_empty() {
-                    ui.collapsing(tr(lang, "WDS/QoS 探测详情 (TLV)", "WDS/QoS Probe Trace (TLV)"), |ui| {
-                        for line in &w.diagnostics {
-                            ui.label(RichText::new(line).size(10.5).color(TEXT_DIM).monospace());
-                        }
-                    });
+                    kv_row(ui, tr(lang, "实时 5QI / QCI", "Live 5QI / QCI"), &qos_txt);
                 }
             } else {
                 ui.label(
-                    RichText::new(tr(lang, "未上报 / 需会话绑定", "Not reported / requires bound session"))
-                        .color(TEXT_DIM),
+                    RichText::new(tr(lang, "当前无活跃数据会话", "No active data session"))
+                        .size(12.5)
+                        .color(TEXT_MUTED),
                 );
             }
         });
 
-        ui.add_space(8.0);
+        // 5) Collapsed Advanced Diagnostics (TLV traces, firmware, QCI/VLAN, DIAG status, warnings)
+        ui.add_space(12.0);
+        let ds = self.diag_monitor.snapshot();
+        let adv_title = if snap.warnings.is_empty() {
+            tr(lang, "高级诊断详情", "Advanced Diagnostics").to_owned()
+        } else {
+            match lang {
+                Lang::Zh => format!("高级诊断详情 ({} 项提示)", snap.warnings.len()),
+                Lang::En => format!("Advanced Diagnostics ({} notices)", snap.warnings.len()),
+            }
+        };
         card(ui, |ui| {
-            section_title(ui, tr(lang, "驱动与基带版本", "DRIVER & BASEBAND VERSION"));
-            kv_row(
-                ui,
-                tr(lang, "内核版本", "Kernel"),
-                snap.host_info.kernel_release.as_deref().unwrap_or("N/A"),
-            );
-            for m in &snap.host_info.modules {
-                let st_text = m.summary();
-                let color = if m.present { OK_COLOR } else { WARN_COLOR };
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("{}:", m.name)).size(12.5).color(TEXT_DIM));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(RichText::new(st_text).size(12.5).color(color));
-                    });
-                });
-            }
-            if let Some(ref di) = snap.device_info {
-                if !di.is_empty() {
-                    ui.add_space(4.0);
-                    ui.separator();
-                    ui.add_space(4.0);
-                    if let Some(ref v) = di.manufacturer {
-                        kv_row(ui, tr(lang, "厂商 (0x21)", "Mfr (0x21)"), v);
+            egui::CollapsingHeader::new(RichText::new(adv_title).size(13.5).strong().color(TEXT_DIM))
+                .default_open(false)
+                .show(ui, |ui| {
+                    ui.add_space(6.0);
+                    // Registration & System Info
+                    section_title(ui, tr(lang, "注册与系统信息", "Serving & SysInfo"));
+                    kv_row(
+                        ui,
+                        tr(lang, "附着状态", "Attach"),
+                        &format!(
+                            "CS {} / PS {}",
+                            tr_attach(lang, snap.serving.cs_attach),
+                            tr_attach(lang, snap.serving.ps_attach)
+                        ),
+                    );
+                    kv_row(ui, tr(lang, "无线制式", "Radios"), &nas::radio_names(&snap.serving.radios));
+                    kv_row(ui, "NR5G / DCNR", tr_nr_detail(lang, nr_state));
+                    if let Some(m) = snap.operating_mode {
+                        kv_row(ui, tr(lang, "基带模式", "Modem Mode"), &format!("{} ({m})", tr_modem_mode(lang, m)));
                     }
-                    if let Some(ref v) = di.model {
-                        kv_row(ui, tr(lang, "型号 (0x22)", "Model (0x22)"), v);
+                    if let Some(ref si) = snap.system_info {
+                        kv_row(ui, tr(lang, "SIM 拒网", "SIM Reject"), tr_sim_reject(lang, si.sim_reject_state));
+                        if let Some(ref l) = si.lte_sys {
+                            kv_row(
+                                ui,
+                                "SysInfo LTE",
+                                &format!(
+                                    "{} | TAC {} | CID {}",
+                                    l.domain.map_or("-".into(), |v| nas::nas_service_domain_name(v).to_owned()),
+                                    l.tac.map_or("-".into(), |v| v.to_string()),
+                                    l.cell_id.map_or("-".into(), |v| format!("{v:#x}")),
+                                ),
+                            );
+                        }
+                        if let Some(ref n) = si.nr5g_sys {
+                            kv_row(
+                                ui,
+                                "SysInfo NR5G",
+                                &format!(
+                                    "{} | TAC {} | CID {}",
+                                    n.domain.map_or("-".into(), |v| nas::nas_service_domain_name(v).to_owned()),
+                                    n.tac.map_or("-".into(), |v| v.to_string()),
+                                    n.cell_id.map_or("-".into(), |v| format!("{v:#x}")),
+                                ),
+                            );
+                        }
                     }
-                    if let Some(ref v) = di.revision {
-                        kv_row(ui, tr(lang, "基带版本 (0x23)", "Revision (0x23)"), v);
+                    if let Some(ref ar) = snap.arfcn_list {
+                        if let Some(ref srv) = ar.nr_serving {
+                            for (i, ch) in srv.iter().enumerate() {
+                                let role = if i == 0 { "NR PCell (0xD2)".to_owned() } else { format!("NR SCell{i} (0xD2)") };
+                                kv_row(ui, &role, &format!("ARFCN {ch}"));
+                            }
+                        }
                     }
-                    if let Some(ref v) = di.hw_revision {
-                        kv_row(ui, tr(lang, "硬件版本 (0x2C)", "HW Rev (0x2C)"), v);
+                    if let Some(ref ca) = snap.lte_ca_info {
+                        if let Some(ref p) = ca.pcell {
+                            kv_row(ui, &format!("PCell {} (0xAC)", p.band_name), &format!("PCI {} · CH {} · {}", p.pci, p.rx_channel, p.bandwidth_name()));
+                        } else if let Some(bw) = ca.dl_bandwidth {
+                            kv_row(ui, "PCell DL BW (0xAC)", dl_bandwidth_name(bw));
+                        }
+                        for sc in &ca.scells {
+                            kv_row(ui, &format!("SCell{} {} [{}]", sc.index, sc.band_name, tr_scell_state(lang, sc.state)), &format!("PCI {} · CH {} · {}", sc.pci, sc.rx_channel, sc.bandwidth_name()));
+                        }
                     }
-                    if let Some(ref v) = di.sw_version {
-                        kv_row(ui, tr(lang, "软件版本 (0x51)", "SW Ver (0x51)"), v);
+                    if let Some(ref cl) = snap.cell_location {
+                        if let Some(ta) = cl.lte_timing_advance {
+                            kv_row(ui, "LTE TA", &ta.to_string());
+                        }
+                        if !cl.raw_tlvs.is_empty() {
+                            kv_row(ui, "0x0043 TLVs", &cl.raw_tlvs);
+                        }
                     }
-                }
-            }
-        });
 
-        if !snap.warnings.is_empty() {
-            ui.add_space(8.0);
-            card(ui, |ui| {
-                section_title(ui, tr(lang, "告警与 QMI 错误码", "WARNINGS & QMI ERRORS"));
-                for w in &snap.warnings {
-                    ui.label(RichText::new(format!("! {w}")).size(11.5).color(WARN_COLOR));
-                }
-            });
-        }
+                    // Extra WDS / Profile / QoS / DIAG
+                    if let Some(ref w) = snap.wds_info {
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+                        section_title(ui, tr(lang, "WDS / QoS 与 DIAG", "WDS / QoS & DIAG"));
+                        if let Some((pt, pi)) = w.profile_id {
+                            let pname = w.profile_name.as_deref().unwrap_or("-");
+                            kv_row(ui, "Profile", &format!("{} #{pi} ({pname})", wds::profile_type_name(pt)));
+                        }
+                        if let Some(pdp) = w.pdp_type {
+                            kv_row(ui, "PDP Type", wds::pdp_type_name(pdp));
+                        }
+                        if let Some(ref r) = w.channel_rates {
+                            let src = if r.extended { "0x23/0x10" } else { "0x23/0x01" };
+                            kv_row(ui, &format!("Air Max ({src})"), &format!("DL {} / UL {}", wds::format_bps(r.max_rx_bps), wds::format_bps(r.max_tx_bps)));
+                        }
+                        if let Some(ref q) = w.granted_qos {
+                            kv_row(ui, "Granted QoS (0x2D)", &format!("DL {} / UL {} ({})", wds::format_bps(u64::from(q.max_dl_bps)), wds::format_bps(u64::from(q.max_ul_bps)), wds::traffic_class_name(q.traffic_class)));
+                        }
+                        if let Some(ref prof) = w.active_profile {
+                            if let Some((vs, ve)) = prof.vlan_range {
+                                kv_row(ui, "Profile VLAN (0x50)", &format!("{vs}-{ve}"));
+                            }
+                            if let Some(ref lq) = prof.lte_qos {
+                                kv_row(ui, "Profile QCI (0x2B)", &wds::format_qci(lq.qci));
+                                kv_row(ui, "Profile MBR", &format!("DL {} / UL {}", wds::format_bps(u64::from(lq.max_dl_bps)), wds::format_bps(u64::from(lq.max_ul_bps))));
+                            }
+                            if let Some(ref uq) = prof.umts_qos {
+                                kv_row(ui, "Profile QoS (0x17)", &format!("DL {} / UL {}", wds::format_bps(u64::from(uq.max_dl_bps)), wds::format_bps(u64::from(uq.max_ul_bps))));
+                            }
+                        }
+                        if w.qos_supported.is_some() || w.qos_bound || w.qos_bind_subscription.is_some() {
+                            let sup = match w.qos_supported { Some(true) => "Yes", Some(false) => "No", None => "Unknown" };
+                            let sub = w.qos_bind_subscription.map_or("-".to_owned(), |v| v.to_string());
+                            kv_row(ui, "QoS Svc (0x04)", &format!("{sup} (bound={}, sub={sub})", w.qos_bound));
+                        }
+                        ui.label(RichText::new(format!("DIAG: {}", ds.status)).size(10.5).color(TEXT_MUTED).monospace());
+                        if let Some(ref note) = w.note {
+                            ui.label(RichText::new(note).size(10.5).color(TEXT_MUTED).monospace());
+                        }
+                        for line in &w.diagnostics {
+                            ui.label(RichText::new(line).size(10.0).color(TEXT_MUTED).monospace());
+                        }
+                    }
+
+                    // Kernel / Drivers / Modem Firmware (DMS)
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    section_title(ui, tr(lang, "驱动与基带版本", "Driver & Modem FW"));
+                    kv_row(ui, tr(lang, "内核版本", "Kernel"), snap.host_info.kernel_release.as_deref().unwrap_or("-"));
+                    for m in &snap.host_info.modules {
+                        let color = if m.present { OK_COLOR } else { WARN_COLOR };
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(format!("{}:", m.name)).size(11.5).color(TEXT_MUTED));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(RichText::new(m.summary()).size(11.5).color(color));
+                            });
+                        });
+                    }
+                    if let Some(ref di) = snap.device_info {
+                        if let Some(ref v) = di.manufacturer { kv_row(ui, tr(lang, "厂商", "Mfr"), v); }
+                        if let Some(ref v) = di.model { kv_row(ui, tr(lang, "型号", "Model"), v); }
+                        if let Some(ref v) = di.revision { kv_row(ui, tr(lang, "基带版本", "Revision"), v); }
+                        if let Some(ref v) = di.hw_revision { kv_row(ui, tr(lang, "硬件版本", "HW Rev"), v); }
+                        if let Some(ref v) = di.sw_version { kv_row(ui, tr(lang, "软件版本", "SW Ver"), v); }
+                    }
+
+                    // Warnings
+                    if !snap.warnings.is_empty() {
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+                        section_title(ui, tr(lang, "告警与错误码", "Warnings & Errors"));
+                        for w in &snap.warnings {
+                            ui.add(egui::Label::new(RichText::new(format!("! {w}")).size(11.0).color(WARN_COLOR)).wrap());
+                        }
+                    }
+                });
+        });
     }
 
     fn ui_lte_neighbor_row(
@@ -2016,40 +1753,41 @@ impl QmiApp {
     ) {
         let tag = if is_inter { "I" } else { "S" };
         egui::Frame::new()
-            .fill(BTN_IDLE.linear_multiply(0.75))
+            .fill(TILE_BG)
             .stroke(Stroke::new(1.0_f32, CARD_BORDER))
-            .corner_radius(CornerRadius::same(6))
-            .inner_margin(egui::Margin::symmetric(8, 5))
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(egui::Margin::symmetric(12, 8))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
                         ui.label(
-                            RichText::new(format!("[{tag}] PCI {:<3}  CH {earfcn}", nb.pci))
-                                .size(11.5)
+                            RichText::new(format!("[{tag}] PCI {:<3} · CH {earfcn}", nb.pci))
+                                .size(12.0)
                                 .strong()
                                 .monospace()
-                                .color(Color32::WHITE),
+                                .color(TEXT_PRIMARY),
                         );
                         ui.label(
                             RichText::new(format!(
-                                "RSRP {:.1}  RSRQ {:.1}  RSSI {:.1}",
+                                "RSRP {:.1} · RSRQ {:.1} · RSSI {:.1}",
                                 nb.rsrp_dbm(),
                                 nb.rsrq_db(),
                                 nb.rssi_dbm(),
                             ))
                             .size(10.5)
                             .monospace()
-                            .color(TEXT_DIM),
+                            .color(TEXT_MUTED),
                         );
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let btn = egui::Button::new(
-                            RichText::new(tr(lang, "锁定", "Lock")).size(11.5).strong().color(Color32::WHITE),
+                            RichText::new(tr(lang, "锁", "Lock")).size(11.5).strong().color(ON_PRIMARY_CONTAINER),
                         )
-                        .fill(BTN_IDLE)
-                        .stroke(Stroke::new(1.0_f32, ACCENT.linear_multiply(0.7)))
-                        .corner_radius(CornerRadius::same(6))
-                        .min_size(Vec2::new(46.0, 28.0));
+                        .fill(ACCENT_ACTIVE)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(24))
+                        .min_size(Vec2::new(44.0, 28.0));
                         if ui.add(btn).clicked() {
                             self.cell_lock_rat = CellLockRat::Lte;
                             self.cell_lock_earfcn = earfcn.to_string();
@@ -2059,7 +1797,7 @@ impl QmiApp {
                     });
                 });
             });
-        ui.add_space(2.0);
+        ui.add_space(4.0);
     }
 
     fn active_num_buf_mut(&mut self, field: NumField) -> &mut String {
@@ -2122,7 +1860,7 @@ impl QmiApp {
                         CellLockRat::Lte => &[NumField::Arfcn, NumField::Pci],
                         CellLockRat::Nr5g => &[NumField::Arfcn, NumField::Pci, NumField::NrBand],
                     };
-                    let fw = (ui.available_width() - 6.0 * (fields.len() as f32 - 1.0)) / fields.len() as f32;
+                    let fw = (ui.available_width() - 8.0 * (fields.len() as f32 - 1.0)) / fields.len() as f32;
                     for &f in fields {
                         let label = if self.active_num_field == Some(f) {
                             format!("[{}]", f.label(rat))
@@ -2135,7 +1873,7 @@ impl QmiApp {
                     }
                 });
                 ui.add_space(6.0);
-                let bw = (ui.available_width() - 12.0) / 3.0;
+                let bw = (ui.available_width() - 16.0) / 3.0;
                 let rows: [&[(&str, &str, Color32)]; 4] = [
                     &[("7", "7", BTN_IDLE), ("8", "8", BTN_IDLE), ("9", "9", BTN_IDLE)],
                     &[("4", "4", BTN_IDLE), ("5", "5", BTN_IDLE), ("6", "6", BTN_IDLE)],
@@ -2170,7 +1908,7 @@ impl QmiApp {
         card(ui, |ui| {
             section_title(ui, tr(lang, "手动锁小区 / 频点 (Cell & ARFCN Lock)", "CELL & ARFCN LOCK"));
             ui.horizontal(|ui| {
-                let w = (ui.available_width() - 6.0) / 2.0;
+                let w = (ui.available_width() - 8.0) / 2.0;
                 if choice_button(ui, "LTE", self.cell_lock_rat == CellLockRat::Lte, w, 40.0) {
                     self.cell_lock_rat = CellLockRat::Lte;
                     if self.active_num_field == Some(NumField::NrBand) {
@@ -2197,7 +1935,7 @@ impl QmiApp {
             };
             match self.cell_lock_rat {
                 CellLockRat::Lte => {
-                    let w = (ui.available_width() - 6.0) / 2.0;
+                    let w = (ui.available_width() - 8.0) / 2.0;
                     ui.horizontal(|ui| {
                         let arfcn_lbl = format!("EARFCN: {arfcn_disp}");
                         if choice_button(ui, &arfcn_lbl, self.active_num_field == Some(NumField::Arfcn), w, 42.0) {
@@ -2210,7 +1948,7 @@ impl QmiApp {
                     });
                 }
                 CellLockRat::Nr5g => {
-                    let w = (ui.available_width() - 6.0) / 2.0;
+                    let w = (ui.available_width() - 8.0) / 2.0;
                     ui.horizontal(|ui| {
                         let arfcn_lbl = format!("ARFCN: {arfcn_disp}");
                         if choice_button(ui, &arfcn_lbl, self.active_num_field == Some(NumField::Arfcn), w, 42.0) {
@@ -2222,17 +1960,19 @@ impl QmiApp {
                         }
                     });
                     ui.add_space(4.0);
+                    let band_disp = if self.cell_lock_nr_band.is_empty() {
+                        "?".to_owned()
+                    } else {
+                        format!("n{}", self.cell_lock_nr_band)
+                    };
+                    let band_lbl = format!("Band: {band_disp}");
+                    if choice_button(ui, &band_lbl, self.active_num_field == Some(NumField::NrBand), ui.available_width(), 38.0) {
+                        self.active_num_field = Some(NumField::NrBand);
+                    }
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("SCS (kHz)").size(11.0).color(TEXT_MUTED));
                     ui.horizontal(|ui| {
-                        let band_disp = if self.cell_lock_nr_band.is_empty() {
-                            "?".to_owned()
-                        } else {
-                            format!("n{}", self.cell_lock_nr_band)
-                        };
-                        let band_lbl = format!("Band: {band_disp}");
-                        if choice_button(ui, &band_lbl, self.active_num_field == Some(NumField::NrBand), 108.0, 36.0) {
-                            self.active_num_field = Some(NumField::NrBand);
-                        }
-                        ui.label("SCS:");
+                        ui.spacing_mut().item_spacing.x = 6.0;
                         let sw = ((ui.available_width() - 24.0) / 5.0).max(32.0);
                         for khz in [15u32, 30, 60, 120, 240] {
                             let on = self.cell_lock_nr_scs == khz;
@@ -2259,7 +1999,7 @@ impl QmiApp {
             );
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                let w = (ui.available_width() - 12.0) / 3.0;
+                let w = (ui.available_width() - 16.0) / 3.0;
                 if touch_button(ui, tr(lang, "应用锁小区", "Lock Cell"), ACCENT_ACTIVE, w, 44.0) && !self.busy {
                     self.apply_manual_cell_lock();
                 }
@@ -2368,35 +2108,33 @@ impl QmiApp {
     fn ui_duration_toggle(&mut self, ui: &mut egui::Ui) {
         let lang = self.lang;
         card(ui, |ui| {
-            ui.horizontal(|ui| {
-                let w = (ui.available_width() - 6.0) / 2.0;
-                if choice_button(ui, tr(lang, "重启失效 (安全)", "Power-Cycle (Safe)"), !self.permanent, w, 42.0) {
-                    self.permanent = false;
-                }
-                if choice_button(ui, tr(lang, "永久保存 (NV)", "Permanent (NV)"), self.permanent, w, 42.0) {
-                    self.permanent = true;
-                }
-            });
+            let labels = [
+                tr(lang, "重启失效 (安全)", "Power-Cycle"),
+                tr(lang, "永久保存 (NV)", "Permanent"),
+            ];
+            if let Some(idx) = m3_segmented_bar(ui, &labels, usize::from(self.permanent), 40.0) {
+                self.permanent = idx == 1;
+            }
+            ui.add_space(6.0);
             if self.permanent {
-                ui.add_space(4.0);
                 ui.label(
                     RichText::new(tr(
                         lang,
                         "警告: 永久模式将在基带重启后仍然生效。",
                         "WARNING: Permanent mode persists across modem restarts.",
                     ))
-                    .size(12.0)
+                    .size(11.5)
                     .color(WARN_COLOR),
                 );
             } else {
                 ui.label(
                     RichText::new(tr(
                         lang,
-                        "默认安全模式 (TLV 0x17=0x00): 重启基带后自动还原。",
-                        "Default safe mode (TLV 0x17=0x00): reverts on modem restart.",
+                        "默认安全模式：重启基带后自动还原。",
+                        "Default safe mode: reverts on modem restart.",
                     ))
-                    .size(12.0)
-                    .color(TEXT_DIM),
+                    .size(11.5)
+                    .color(TEXT_MUTED),
                 );
             }
         });
@@ -2406,7 +2144,7 @@ impl QmiApp {
         let lang = self.lang;
         card(ui, |ui| {
             section_title(ui, tr(lang, "网络制式偏好 (RAT)", "RAT PREFERENCE"));
-            let w = (ui.available_width() - 6.0) / 2.0;
+            let w = (ui.available_width() - 8.0) / 2.0;
             ui.horizontal(|ui| {
                 if choice_button(ui, tr_rat_preset(lang, RatPreset::Auto), self.sel_rat == RatPreset::Auto, w, 48.0) {
                     self.sel_rat = RatPreset::Auto;
@@ -2426,10 +2164,10 @@ impl QmiApp {
             });
         });
 
-        ui.add_space(8.0);
+        ui.add_space(12.0);
         card(ui, |ui| {
             section_title(ui, tr(lang, "NR5G 模式 (SA / NSA)", "NR5G MODE (SA / NSA)"));
-            let w = (ui.available_width() - 18.0) / 4.0;
+            let w = (ui.available_width() - 24.0) / 4.0;
             ui.horizontal(|ui| {
                 if choice_button(ui, "SA+NSA", self.sel_nr == Some(NrMode::SaAndNsa), w, 44.0) {
                     self.sel_nr = Some(NrMode::SaAndNsa);
@@ -2446,10 +2184,10 @@ impl QmiApp {
             });
         });
 
-        ui.add_space(8.0);
+        ui.add_space(12.0);
         card(ui, |ui| {
             section_title(ui, tr(lang, "语音域偏好", "VOICE DOMAIN"));
-            let w = (ui.available_width() - 18.0) / 4.0;
+            let w = (ui.available_width() - 24.0) / 4.0;
             ui.horizontal(|ui| {
                 for (val, zh, en) in [
                     (nas::VOICE_PS_PREFERRED, "PS 优先", "PS Pref"),
@@ -2464,7 +2202,7 @@ impl QmiApp {
             });
             ui.add_space(6.0);
             section_title(ui, tr(lang, "服务域偏好", "SERVICE DOMAIN"));
-            let w3 = (ui.available_width() - 12.0) / 3.0;
+            let w3 = (ui.available_width() - 16.0) / 3.0;
             ui.horizontal(|ui| {
                 for (val, zh, en) in [
                     (nas::SERVICE_DOMAIN_CS_PS, "CS + PS", "CS + PS"),
@@ -2478,7 +2216,7 @@ impl QmiApp {
             });
             ui.add_space(6.0);
             section_title(ui, tr(lang, "使用倾向", "USAGE SETTING"));
-            let w2 = (ui.available_width() - 6.0) / 2.0;
+            let w2 = (ui.available_width() - 8.0) / 2.0;
             ui.horizontal(|ui| {
                 if choice_button(ui, tr(lang, "数据优先", "Data Centric"), self.sel_usage == nas::USAGE_DATA_CENTRIC, w2, 44.0) {
                     self.sel_usage = nas::USAGE_DATA_CENTRIC;
@@ -2489,17 +2227,16 @@ impl QmiApp {
             });
         });
 
-        ui.add_space(8.0);
+        ui.add_space(12.0);
         self.ui_duration_toggle(ui);
-        ui.add_space(8.0);
+        ui.add_space(12.0);
 
         let full_w = ui.available_width();
-        if touch_button(
+        if m3_primary_button(
             ui,
             tr(lang, "应用制式 / NR / 域设置", "APPLY RAT / NR / DOMAIN SETTINGS"),
-            ACCENT_ACTIVE,
             full_w,
-            52.0,
+            48.0,
         ) && !self.busy
         {
             let mut update = SelectionUpdate {
@@ -2565,7 +2302,7 @@ impl QmiApp {
         }
 
         if let Some(ref p) = self.prefs {
-            ui.add_space(8.0);
+            ui.add_space(12.0);
             card(ui, |ui| {
                 section_title(ui, tr(lang, "当前基带偏好", "CURRENT MODEM PREFERENCES"));
                 kv_row(ui, tr(lang, "制式偏好", "Mode Pref"), &p.mode_description());
@@ -2580,39 +2317,39 @@ impl QmiApp {
     fn ui_bands(&mut self, ui: &mut egui::Ui) {
         let lang = self.lang;
         ui.horizontal(|ui| {
-            let w = (ui.available_width() - 6.0) / 2.0;
-            if touch_button(ui, tr(lang, "读取硬件频段", "Read HW Caps"), ACCENT_ACTIVE, w, 46.0) && !self.busy {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let w = (ui.available_width() - 8.0) / 2.0;
+            if m3_tonal_button(ui, tr(lang, "读取硬件频段", "Read HW Caps"), true, w, 42.0) && !self.busy {
                 self.send_cmd(WorkerCmd::LoadCapsAndPrefs);
             }
-            if touch_button(
-                ui,
-                tr(lang, "恢复硬件默认", "Restore HW Defaults"),
-                Color32::from_rgb(108, 72, 32),
-                w,
-                46.0,
-            ) && !self.busy
-            {
+            if m3_tonal_button(ui, tr(lang, "恢复默认", "Restore"), false, w, 42.0) && !self.busy {
                 self.confirm_empty_band_lock = false;
                 self.send_cmd(WorkerCmd::RestoreDefaults {
                     permanent: self.permanent,
                 });
             }
         });
-        ui.add_space(8.0);
+        ui.add_space(12.0);
 
-        ui.horizontal(|ui| {
-            let w = (ui.available_width() - 12.0) / 3.0;
-            if choice_button(ui, &format!("LTE ({})", self.sel_lte_bands.len()), self.band_tab == BandTab::Lte, w, 44.0) {
-                self.band_tab = BandTab::Lte;
-            }
-            if choice_button(ui, &format!("NR-SA ({})", self.sel_nr_sa_bands.len()), self.band_tab == BandTab::NrSa, w, 44.0) {
-                self.band_tab = BandTab::NrSa;
-            }
-            if choice_button(ui, &format!("NR-NSA ({})", self.sel_nr_nsa_bands.len()), self.band_tab == BandTab::NrNsa, w, 44.0) {
-                self.band_tab = BandTab::NrNsa;
-            }
-        });
-        ui.add_space(6.0);
+        let band_tabs = [
+            format!("LTE ({})", self.sel_lte_bands.len()),
+            format!("NR-SA ({})", self.sel_nr_sa_bands.len()),
+            format!("NR-NSA ({})", self.sel_nr_nsa_bands.len()),
+        ];
+        let band_refs: Vec<&str> = band_tabs.iter().map(String::as_str).collect();
+        let cur_b = match self.band_tab {
+            BandTab::Lte => 0,
+            BandTab::NrSa => 1,
+            BandTab::NrNsa => 2,
+        };
+        if let Some(idx) = m3_segmented_bar(ui, &band_refs, cur_b, 40.0) {
+            self.band_tab = match idx {
+                0 => BandTab::Lte,
+                1 => BandTab::NrSa,
+                _ => BandTab::NrNsa,
+            };
+        }
+        ui.add_space(10.0);
 
         let available: Vec<u16> = match self.band_tab {
             BandTab::Lte => match &self.caps {
@@ -2631,7 +2368,7 @@ impl QmiApp {
         };
 
         card(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui.button(tr(lang, "全选", "Select All")).clicked() {
                     let set = self.active_band_set_mut();
                     for &b in &available {
@@ -2649,10 +2386,11 @@ impl QmiApp {
             let cell_w = (ui.available_width() - (cols as f32 - 1.0) * 6.0) / cols as f32;
             for chunk in available.chunks(cols) {
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
                     for &b in chunk {
                         let on = self.active_band_set().contains(&b);
-                        let label = format!("{prefix}{b}");
-                        if choice_button(ui, &label, on, cell_w, 44.0) {
+                        let label = if on { format!("✓ {prefix}{b}") } else { format!("{prefix}{b}") };
+                        if m3_filter_chip(ui, &label, on, cell_w, 40.0) {
                             let set = self.active_band_set_mut();
                             if on {
                                 set.remove(&b);
@@ -2667,9 +2405,9 @@ impl QmiApp {
             }
         });
 
-        ui.add_space(8.0);
+        ui.add_space(12.0);
         self.ui_duration_toggle(ui);
-        ui.add_space(8.0);
+        ui.add_space(12.0);
 
         let all_empty = self.sel_lte_bands.is_empty()
             && self.sel_nr_sa_bands.is_empty()
@@ -2686,7 +2424,7 @@ impl QmiApp {
         }
 
         let full_w = ui.available_width();
-        if touch_button(ui, tr(lang, "应用锁频", "APPLY BAND LOCK"), ACCENT_ACTIVE, full_w, 52.0) && !self.busy {
+        if m3_primary_button(ui, tr(lang, "应用锁频", "APPLY BAND LOCK"), full_w, 48.0) && !self.busy {
             if all_empty && !self.confirm_empty_band_lock {
                 self.confirm_empty_band_lock = true;
                 return;
@@ -2878,7 +2616,7 @@ impl eframe::App for QmiApp {
             .frame(
                 egui::Frame::new()
                     .fill(BG_DARK)
-                    .inner_margin(egui::Margin::symmetric(12, 10)),
+                    .inner_margin(egui::Margin::symmetric(16, 12)),
             )
             .show(ctx, |ui| {
                 self.ui_header(ui);
@@ -2889,18 +2627,18 @@ impl eframe::App for QmiApp {
                 egui::Frame::new()
                     .fill(CARD_BG)
                     .stroke(Stroke::new(1.0_f32, CARD_BORDER))
-                    .inner_margin(egui::Margin::symmetric(12, 8)),
+                    .inner_margin(egui::Margin::symmetric(16, 8)),
             )
             .show(ctx, |ui| {
                 let color = if self.status_is_err { ERR_COLOR } else { TEXT_DIM };
-                ui.label(RichText::new(&self.status_msg).size(12.0).color(color));
+                ui.add(egui::Label::new(RichText::new(&self.status_msg).size(11.5).color(color)).wrap());
             });
 
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
                     .fill(BG_DARK)
-                    .inner_margin(egui::Margin::symmetric(12, 8)),
+                    .inner_margin(egui::Margin::symmetric(16, 8)),
             )
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
@@ -2920,13 +2658,18 @@ fn configure_theme(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::dark();
     visuals.panel_fill = BG_DARK;
     visuals.window_fill = BG_DARK;
-    visuals.widgets.inactive.bg_fill = BTN_IDLE;
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(52, 62, 82);
+    visuals.override_text_color = Some(TEXT_PRIMARY);
+    visuals.widgets.inactive.bg_fill = TILE_BG;
+    visuals.widgets.inactive.weak_bg_fill = TILE_BG;
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, CARD_BORDER);
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(0x33, 0x35, 0x3C);
     visuals.widgets.active.bg_fill = ACCENT_ACTIVE;
+    visuals.selection.bg_fill = ACCENT_ACTIVE;
+    visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT);
     ctx.set_visuals(visuals);
 
     let mut style = (*ctx.style()).clone();
-    style.spacing.item_spacing = Vec2::new(6.0, 6.0);
+    style.spacing.item_spacing = Vec2::new(8.0, 8.0);
     ctx.set_style(style);
 }
 
@@ -2934,64 +2677,245 @@ fn card(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::new()
         .fill(CARD_BG)
         .stroke(Stroke::new(1.0_f32, CARD_BORDER))
-        .corner_radius(CornerRadius::same(12))
-        .inner_margin(egui::Margin::same(12))
+        .corner_radius(CornerRadius::same(16))
+        .inner_margin(egui::Margin::same(16))
         .show(ui, add_contents);
 }
 
 fn section_title(ui: &mut egui::Ui, text: &str) {
-    ui.label(RichText::new(text).size(12.0).strong().color(ACCENT));
-    ui.add_space(4.0);
+    ui.label(RichText::new(text).size(12.5).strong().color(ACCENT));
+    ui.add_space(6.0);
 }
 
 fn kv_row(ui: &mut egui::Ui, key: &str, val: &str) {
-    if val.len() > 26 || ui.available_width() < 340.0 {
+    if val.len() > 28 || ui.available_width() < 300.0 {
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 1.0;
-            ui.label(RichText::new(format!("{key}:")).size(11.5).color(TEXT_DIM));
+            ui.label(RichText::new(key).size(11.5).color(TEXT_MUTED));
             ui.add(
-                egui::Label::new(RichText::new(val).size(12.5).color(Color32::WHITE)).wrap(),
+                egui::Label::new(RichText::new(val).size(12.5).color(TEXT_PRIMARY)).wrap(),
             );
         });
     } else {
         ui.horizontal(|ui| {
-            ui.label(RichText::new(format!("{key}:")).size(12.5).color(TEXT_DIM));
+            ui.label(RichText::new(key).size(12.5).color(TEXT_MUTED));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add(
-                    egui::Label::new(RichText::new(val).size(12.5).color(Color32::WHITE)).wrap(),
+                    egui::Label::new(RichText::new(val).size(12.5).color(TEXT_PRIMARY)).wrap(),
                 );
             });
         });
     }
 }
 
+fn m3_badge(ui: &mut egui::Ui, text: &str, color: Color32) {
+    egui::Frame::new()
+        .fill(color.linear_multiply(0.14))
+        .stroke(Stroke::new(1.0_f32, color.linear_multiply(0.45)))
+        .corner_radius(CornerRadius::same(24))
+        .inner_margin(egui::Margin::symmetric(10, 3))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).size(11.0).strong().color(color));
+        });
+}
+
+fn m3_segmented_bar(ui: &mut egui::Ui, labels: &[&str], active: usize, height: f32) -> Option<usize> {
+    let mut clicked = None;
+    egui::Frame::new()
+        .fill(TILE_BG)
+        .stroke(Stroke::new(1.0_f32, CARD_BORDER))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(egui::Margin::same(3))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                let n = labels.len().max(1);
+                let w = (ui.available_width() - (n as f32 - 1.0) * 2.0) / n as f32;
+                for (i, label) in labels.iter().enumerate() {
+                    let on = i == active;
+                    let btn = egui::Button::new(
+                        RichText::new(*label)
+                            .size(13.0)
+                            .strong()
+                            .color(if on { ON_PRIMARY_CONTAINER } else { TEXT_DIM }),
+                    )
+                    .fill(if on { ACCENT_ACTIVE } else { Color32::TRANSPARENT })
+                    .stroke(Stroke::NONE)
+                    .corner_radius(CornerRadius::same(9))
+                    .min_size(Vec2::new(w, (height - 6.0).max(28.0)));
+                    if ui.add(btn).clicked() {
+                        clicked = Some(i);
+                    }
+                }
+            });
+        });
+    clicked
+}
+
+fn m3_tonal_button(ui: &mut egui::Ui, label: &str, emphasized: bool, w: f32, h: f32) -> bool {
+    let fill = if emphasized { ACCENT_ACTIVE } else { TILE_BG };
+    let fg = if emphasized { ON_PRIMARY_CONTAINER } else { TEXT_PRIMARY };
+    let stroke = if emphasized {
+        Stroke::NONE
+    } else {
+        Stroke::new(1.0_f32, CARD_BORDER)
+    };
+    ui.add(
+        egui::Button::new(RichText::new(label).size(13.0).strong().color(fg))
+            .fill(fill)
+            .stroke(stroke)
+            .corner_radius(CornerRadius::same(24))
+            .min_size(Vec2::new(w, h)),
+    )
+    .clicked()
+}
+
+fn m3_primary_button(ui: &mut egui::Ui, label: &str, w: f32, h: f32) -> bool {
+    ui.add(
+        egui::Button::new(RichText::new(label).size(14.0).strong().color(ON_PRIMARY))
+            .fill(ACCENT)
+            .stroke(Stroke::NONE)
+            .corner_radius(CornerRadius::same(24))
+            .min_size(Vec2::new(w, h)),
+    )
+    .clicked()
+}
+
+fn m3_filter_chip(ui: &mut egui::Ui, label: &str, selected: bool, w: f32, h: f32) -> bool {
+    let fill = if selected { ACCENT_ACTIVE } else { Color32::TRANSPARENT };
+    let fg = if selected { ON_PRIMARY_CONTAINER } else { TEXT_DIM };
+    let border = if selected { ACCENT } else { CARD_BORDER };
+    ui.add(
+        egui::Button::new(RichText::new(label).size(12.5).strong().color(fg))
+            .fill(fill)
+            .stroke(Stroke::new(1.0_f32, border))
+            .corner_radius(CornerRadius::same(12))
+            .min_size(Vec2::new(w, h)),
+    )
+    .clicked()
+}
+
+fn m3_metric_tile(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &str,
+    unit: &str,
+    bar: Option<(f32, Color32)>,
+    width: f32,
+) {
+    let inner_w = (width - 16.0).max(48.0);
+    egui::Frame::new()
+        .fill(TILE_BG)
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(egui::Margin::symmetric(8, 10))
+        .show(ui, |ui| {
+            ui.set_min_width(inner_w);
+            ui.set_max_width(inner_w);
+            ui.spacing_mut().item_spacing.y = 4.0;
+            ui.label(RichText::new(label).size(11.0).strong().color(TEXT_MUTED));
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 3.0;
+                let val_col = bar.map_or(TEXT_PRIMARY, |(_, c)| c);
+                ui.label(RichText::new(value).size(17.5).strong().color(val_col));
+                ui.label(RichText::new(unit).size(10.0).color(TEXT_MUTED));
+            });
+            if let Some((frac, col)) = bar {
+                let f = frac.clamp(0.0, 1.0);
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(inner_w, 4.0), egui::Sense::hover());
+                ui.painter().rect_filled(rect, CornerRadius::same(2), CARD_BORDER);
+                let fill_rect = egui::Rect::from_min_size(rect.min, Vec2::new(rect.width() * f, rect.height()));
+                ui.painter().rect_filled(fill_rect, CornerRadius::same(2), col);
+            }
+        });
+}
+
+fn m3_grid_cell(ui: &mut egui::Ui, key: &str, value: &str, width: f32) {
+    egui::Frame::new()
+        .fill(TILE_BG)
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(egui::Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_min_width((width - 24.0).max(80.0));
+            ui.set_max_width((width - 24.0).max(80.0));
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.label(RichText::new(key).size(10.5).color(TEXT_MUTED));
+            ui.add(
+                egui::Label::new(RichText::new(value).size(13.0).strong().monospace().color(TEXT_PRIMARY)).wrap(),
+            );
+        });
+}
+
+fn extract_hero_rf(snap: &NetworkSnapshot) -> (String, f32, Color32, String, f32, Color32, String, f32, Color32) {
+    let rsrp = snap
+        .signal
+        .as_ref()
+        .and_then(|s| s.nr_rsrp_dbm.or(s.lte_rsrp_dbm).map(|v| v as f32))
+        .or_else(|| snap.cell_location.as_ref().and_then(|c| c.nr5g.as_ref()).map(|n| n.rsrp_dbm()));
+    let rsrq = snap
+        .signal
+        .as_ref()
+        .and_then(|s| s.nr_rsrq_db.map(|v| v as f32).or_else(|| s.lte_rsrq_db.map(|v| v as f32)))
+        .or_else(|| snap.cell_location.as_ref().and_then(|c| c.nr5g.as_ref()).map(|n| n.rsrq_db()));
+    let sinr = snap
+        .signal
+        .as_ref()
+        .and_then(|s| s.nr_snr_db.or(s.lte_snr_db))
+        .or_else(|| snap.cell_location.as_ref().and_then(|c| c.nr5g.as_ref()).map(|n| n.snr_db()));
+
+    let (p_txt, p_f, p_c) = match rsrp {
+        Some(v) => {
+            let f = ((v + 125.0) / 50.0).clamp(0.05, 1.0);
+            let c = if v >= -95.0 { OK_COLOR } else if v >= -110.0 { WARN_COLOR } else { ERR_COLOR };
+            (format!("{v:.0}"), f, c)
+        }
+        None => ("-".to_owned(), 0.0, TEXT_MUTED),
+    };
+    let (q_txt, q_f, q_c) = match rsrq {
+        Some(v) => {
+            let f = ((v + 20.0) / 17.0).clamp(0.05, 1.0);
+            let c = if v >= -12.0 { OK_COLOR } else if v >= -16.0 { WARN_COLOR } else { ERR_COLOR };
+            (format!("{v:.0}"), f, c)
+        }
+        None => ("-".to_owned(), 0.0, TEXT_MUTED),
+    };
+    let (s_txt, s_f, s_c) = match sinr {
+        Some(v) => {
+            let f = ((v + 5.0) / 30.0).clamp(0.05, 1.0);
+            let c = if v >= 13.0 { OK_COLOR } else if v >= 3.0 { WARN_COLOR } else { ERR_COLOR };
+            (format!("{v:.1}"), f, c)
+        }
+        None => ("-".to_owned(), 0.0, TEXT_MUTED),
+    };
+    (p_txt, p_f, p_c, q_txt, q_f, q_c, s_txt, s_f, s_c)
+}
+
 fn touch_button(ui: &mut egui::Ui, label: &str, fill: Color32, w: f32, h: f32) -> bool {
     ui.add(
-        egui::Button::new(RichText::new(label).size(14.0).strong().color(Color32::WHITE))
+        egui::Button::new(RichText::new(label).size(13.5).strong().color(TEXT_PRIMARY))
             .fill(fill)
             .stroke(Stroke::new(1.0_f32, CARD_BORDER))
-            .corner_radius(CornerRadius::same(10))
+            .corner_radius(CornerRadius::same(24))
             .min_size(Vec2::new(w, h)),
     )
     .clicked()
 }
 
 fn choice_button(ui: &mut egui::Ui, label: &str, selected: bool, w: f32, h: f32) -> bool {
-    let fill = if selected { ACCENT_ACTIVE } else { BTN_IDLE };
+    let fill = if selected { ACCENT_ACTIVE } else { TILE_BG };
     let stroke = Stroke::new(
-        if selected { 2.0_f32 } else { 1.0_f32 },
+        if selected { 1.5_f32 } else { 1.0_f32 },
         if selected { ACCENT } else { CARD_BORDER },
     );
     ui.add(
         egui::Button::new(
             RichText::new(label)
-                .size(13.5)
+                .size(13.0)
                 .strong()
-                .color(if selected { Color32::WHITE } else { TEXT_DIM }),
+                .color(if selected { ON_PRIMARY_CONTAINER } else { TEXT_DIM }),
         )
         .fill(fill)
         .stroke(stroke)
-        .corner_radius(CornerRadius::same(10))
+        .corner_radius(CornerRadius::same(12))
         .min_size(Vec2::new(w, h)),
     )
     .clicked()
