@@ -27,6 +27,19 @@ pub const DIAG_DISABLED_REASON: &str = "DIAG off (manual QRTR 4097 toggle)";
 
 // DIAG framing & packet IDs (verified from linux-msm/diag & fgsect/scat).
 pub const DIAG_LOG_F: u8 = 0x10;
+/// Enhanced / secure log packet (`DIAG_LOG_ENHD_F`, named `DIAG_SECURE_LOG_F` in scat).
+///
+/// Verified from `fgsect/scat` `src/scat/parsers/qualcomm/diagcmd.py`
+/// (`DIAG_SECURE_LOG_F = 0x9e`) and `qualcommparser.py` `parse_diag_secure_log`
+/// (commit `1c620fcce61e`, struct format `<B B H H H B B H L L H H`, 24-byte header):
+/// - `[0]`: cmd_code = 0x9E
+/// - `[1..12]`: version/flags, subsystem/radio/diag fields (`unk1..unk7`)
+/// - `[12..16]`: sequence number (`seqnr`, u32 LE)
+/// - `[16..20]`: reserved/flags (`unk8`, u32 LE)
+/// - `[20..22]`: `item_len` (u16 LE) = `body.len() + 4` (counts `item_len(2) + log_id(2)`)
+/// - `[22..24]`: `log_id` (u16 LE)
+/// - `[24..]`: payload body (encrypted for secure-log items; never decrypted here)
+pub const DIAG_LOG_ENHD_F: u8 = 0x9e;
 /// Multi-SIM/multi-radio wrapper header (`<BBHL`: cmd, reserved1, reserved2, radio_id).
 /// Verified from `fgsect/scat` `qualcommparser.py:971-986`.
 pub const DIAG_MULTI_RADIO_CMD_F: u8 = 0x98;
@@ -170,7 +183,11 @@ pub struct DiagState {
     pub cmd_counts: BTreeMap<u8, u64>,
     /// Counts of 16-bit `DIAG_LOG_F (0x10)` `log_id`s seen.
     pub log_id_counts: BTreeMap<u16, u64>,
-    /// First 24 bytes hex of the first unmatched log_id or unrecognized DATA frame.
+    /// Count of `0x9E` (`DIAG_LOG_ENHD_F`) packets skipped as encrypted/unparseable
+    /// secure-log bodies (decryption is intentionally never attempted).
+    pub enhd_enc_count: u64,
+    /// Hex preview of the first `0x9E` packet (28B, prioritized over other samples
+    /// until NR cells or 5G AMBR are decoded) or an unmatched log_id / frame (24B).
     pub sample_hex: Option<String>,
     /// First 32 bytes hex of a `0xB97F` payload that failed to decode or returned 0 cells.
     pub b97f_sample_hex: Option<String>,
@@ -180,12 +197,15 @@ impl DiagState {
     pub fn format_cmd_counts(&self) -> String {
         let mut items: Vec<(u8, u64)> = self.cmd_counts.iter().map(|(&k, &v)| (k, v)).collect();
         items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        items
+        let mut out: Vec<String> = items
             .into_iter()
             .take(8)
             .map(|(k, v)| format!("{k:#04x}:{v}"))
-            .collect::<Vec<_>>()
-            .join(", ")
+            .collect();
+        if self.enhd_enc_count > 0 {
+            out.push(format!("0x9e_enc:{}", self.enhd_enc_count));
+        }
+        out.join(", ")
     }
 
     pub fn format_log_id_counts(&self) -> String {
@@ -227,6 +247,7 @@ impl DiagMonitor {
                 nr_meas_note: None,
                 cmd_counts: BTreeMap::new(),
                 log_id_counts: BTreeMap::new(),
+                enhd_enc_count: 0,
                 sample_hex: None,
                 b97f_sample_hex: None,
             })),
@@ -255,6 +276,7 @@ impl DiagMonitor {
             nr_meas_note: None,
             cmd_counts: BTreeMap::new(),
             log_id_counts: BTreeMap::new(),
+            enhd_enc_count: 0,
             sample_hex: None,
             b97f_sample_hex: None,
         }));
@@ -1260,7 +1282,43 @@ pub fn decode_lte_esm_nas(nas: &[u8], log_id: u16, now_unix: u64) -> Option<Diag
     })
 }
 
-/// Decoded DIAG log event produced from a raw `DIAG_LOG_F (0x10)` packet.
+/// Extract `(log_id, body)` from a `0x10` (`DIAG_LOG_F`, 16B header) or `0x9E`
+/// (`DIAG_LOG_ENHD_F`, 24B header) packet, unwrapping any `0x98` multi-radio wrapper.
+///
+/// Encrypted `0x9E` bodies are returned unmodified — decryption is never attempted.
+pub fn extract_diag_log_id_and_body(pkt: &[u8]) -> Option<(u16, &[u8])> {
+    let pkt = unwrap_diag_packet(pkt);
+    match pkt.first().copied()? {
+        DIAG_LOG_F => {
+            if pkt.len() < 16 {
+                return None;
+            }
+            let log_id = u16::from_le_bytes([pkt[6], pkt[7]]);
+            Some((log_id, &pkt[16..]))
+        }
+        DIAG_LOG_ENHD_F => {
+            if pkt.len() < 24 {
+                return None;
+            }
+            let item_len = u16::from_le_bytes([pkt[20], pkt[21]]) as usize;
+            let log_id = u16::from_le_bytes([pkt[22], pkt[23]]);
+            let body = &pkt[24..];
+            // item_len covers item_len(2) + log_id(2) + body. Trim to item_len when
+            // plausible so trailing bytes are excluded, but tolerate variant length
+            // fields on SM8750 rather than dropping the packet.
+            if item_len >= 4 {
+                let body_len = item_len - 4;
+                if body_len <= body.len() {
+                    return Some((log_id, &body[..body_len]));
+                }
+            }
+            Some((log_id, body))
+        }
+        _ => None,
+    }
+}
+
+/// Decoded DIAG log event produced from a `0x10` or `0x9E` log packet.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DiagLogEvent {
     NasCapture(DiagCapture),
@@ -1271,14 +1329,9 @@ pub enum DiagLogEvent {
     NrMeasNote(String),
 }
 
-/// Decode a raw (un-HDLC'd) `DIAG_LOG_F (0x10)` packet into a `DiagLogEvent` when relevant.
+/// Decode a raw (un-HDLC'd) `0x10` or `0x9E` log packet into a `DiagLogEvent` when relevant.
 pub fn decode_diag_log_event(pkt: &[u8], now_unix: u64) -> Option<DiagLogEvent> {
-    let pkt = unwrap_diag_packet(pkt);
-    if pkt.len() < 16 || pkt[0] != DIAG_LOG_F {
-        return None;
-    }
-    let log_id = u16::from_le_bytes([pkt[6], pkt[7]]);
-    let body = &pkt[16..];
+    let (log_id, body) = extract_diag_log_id_and_body(pkt)?;
     match log_id {
         LOG_NR_NAS_5GSM_PLAIN_IN | LOG_NR_NAS_5GSM_PLAIN_OUT => {
             if body.len() < 7 {
@@ -1557,6 +1610,8 @@ fn apply_data_chunk(
     let mut cmd_hits: Vec<u8> = Vec::new();
     let mut log_id_hits: Vec<u16> = Vec::new();
     let mut new_sample: Option<String> = None;
+    let mut new_9e_sample: Option<String> = None;
+    let mut new_9e_enc: u64 = 0;
     let mut new_b97f_sample: Option<String> = None;
 
     for frame in &raw_frames {
@@ -1572,38 +1627,47 @@ fn apply_data_chunk(
             }
         }
 
-        if inner.len() >= 16 && inner[0] == DIAG_LOG_F {
-            let log_id = u16::from_le_bytes([inner[6], inner[7]]);
-            log_id_hits.push(log_id);
-            let body = &inner[16..];
-            if let Some(ev) = decode_diag_log_event(inner, now) {
-                match &ev {
-                    DiagLogEvent::NrMeas { cells, .. } if cells.is_empty() => {
-                        if new_b97f_sample.is_none() {
-                            new_b97f_sample = Some(format!(
-                                "len={} raw={}",
-                                body.len(),
-                                hex_preview(body, 32)
-                            ));
-                        }
-                    }
-                    DiagLogEvent::NrMeasNote(note) => {
-                        if new_b97f_sample.is_none() {
-                            new_b97f_sample = Some(format!(
-                                "{note} len={} raw={}",
-                                body.len(),
-                                hex_preview(body, 32)
-                            ));
-                        }
-                    }
-                    _ => {}
+        if inner.first().copied() == Some(DIAG_LOG_F)
+            || inner.first().copied() == Some(DIAG_LOG_ENHD_F)
+        {
+            if let Some((log_id, body)) = extract_diag_log_id_and_body(inner) {
+                log_id_hits.push(log_id);
+                let is_enhd = inner[0] == DIAG_LOG_ENHD_F;
+                if is_enhd && new_9e_sample.is_none() {
+                    new_9e_sample = Some(format!("0x9e: {}", hex_preview(inner, 28)));
                 }
-                events.push(ev);
-            } else if new_sample.is_none() {
-                new_sample = Some(format!(
-                    "{outer_cmd:#04x}->0x10({log_id:#06x}): {}",
-                    hex_preview(frame, 24)
-                ));
+                if let Some(ev) = decode_diag_log_event(inner, now) {
+                    match &ev {
+                        DiagLogEvent::NrMeas { cells, .. } if cells.is_empty() => {
+                            if new_b97f_sample.is_none() {
+                                new_b97f_sample = Some(format!(
+                                    "len={} raw={}",
+                                    body.len(),
+                                    hex_preview(body, 32)
+                                ));
+                            }
+                        }
+                        DiagLogEvent::NrMeasNote(note) => {
+                            if new_b97f_sample.is_none() {
+                                new_b97f_sample = Some(format!(
+                                    "{note} len={} raw={}",
+                                    body.len(),
+                                    hex_preview(body, 32)
+                                ));
+                            }
+                        }
+                        _ => {}
+                    }
+                    events.push(ev);
+                } else if is_enhd {
+                    // Secure/encrypted 0x9E body or unsupported inner log_id: never decrypt.
+                    new_9e_enc = new_9e_enc.saturating_add(1);
+                } else if new_sample.is_none() {
+                    new_sample = Some(format!(
+                        "{outer_cmd:#04x}->0x10({log_id:#06x}): {}",
+                        hex_preview(frame, 24)
+                    ));
+                }
             }
         } else if new_sample.is_none() {
             new_sample = Some(format!(
@@ -1621,12 +1685,11 @@ fn apply_data_chunk(
         for id in log_id_hits {
             *s.log_id_counts.entry(id).or_insert(0) += 1;
         }
-        if s.sample_hex.is_none() {
-            s.sample_hex = new_sample;
-        }
         if s.b97f_sample_hex.is_none() {
             s.b97f_sample_hex = new_b97f_sample;
         }
+        let had_nr_or_ambr = !s.nr_neighbors.is_empty()
+            || s.last_capture.as_ref().is_some_and(|c| c.is_5g);
         for ev in events {
             match ev {
                 DiagLogEvent::NasCapture(cap) => {
@@ -1641,6 +1704,20 @@ fn apply_data_chunk(
                     s.nr_meas_note = Some(note);
                 }
             }
+        }
+        s.enhd_enc_count = s.enhd_enc_count.saturating_add(new_9e_enc);
+        let already_has_9e_sample = s
+            .sample_hex
+            .as_deref()
+            .is_some_and(|h| h.starts_with("0x9e: "));
+        if !had_nr_or_ambr && !already_has_9e_sample {
+            if let Some(s9e) = new_9e_sample {
+                s.sample_hex = Some(s9e);
+            } else if s.sample_hex.is_none() {
+                s.sample_hex = new_sample;
+            }
+        } else if s.sample_hex.is_none() {
+            s.sample_hex = new_sample.or(new_9e_sample);
         }
     });
 }
@@ -2050,6 +2127,17 @@ mod tests {
         pkt.extend_from_slice(&len2.to_le_bytes());
         pkt.extend_from_slice(&log_id.to_le_bytes());
         pkt.extend_from_slice(&0u64.to_le_bytes()); // timestamp
+        pkt.extend_from_slice(body);
+        pkt
+    }
+
+    fn wrap_enhd_log(log_id: u16, body: &[u8]) -> Vec<u8> {
+        let mut pkt = vec![0u8; 24];
+        pkt[0] = DIAG_LOG_ENHD_F;
+        pkt[1] = 1; // version/flags field
+        pkt[12..16].copy_from_slice(&42u32.to_le_bytes()); // seqnr
+        pkt[20..22].copy_from_slice(&((body.len() + 4) as u16).to_le_bytes()); // item_len
+        pkt[22..24].copy_from_slice(&log_id.to_le_bytes()); // log_id at [22..24]
         pkt.extend_from_slice(body);
         pkt
     }
@@ -2519,5 +2607,121 @@ mod tests {
         assert_eq!(pkts2[2][12], 3);
 
         assert_eq!(sess.pd_list_summary(), "2:root_pd,3:oem_pd");
+    }
+
+    #[test]
+    fn extracts_log_id_and_body_for_0x10_and_0x9e_headers() {
+        let body = [0x11u8, 0x22, 0x33, 0x44, 0x55];
+        let p10 = wrap_diag_log(0xB800, &body);
+        assert_eq!(
+            extract_diag_log_id_and_body(&p10),
+            Some((0xB800, body.as_slice()))
+        );
+
+        let mut p9e = wrap_enhd_log(0xB97F, &body);
+        p9e.extend_from_slice(&[0xaa, 0xbb, 0xcc]); // trailing bytes beyond item_len must be excluded
+        assert_eq!(
+            extract_diag_log_id_and_body(&p9e),
+            Some((0xB97F, body.as_slice()))
+        );
+
+        // Also wrapped in 0x98 multi-radio header.
+        let mut ext = vec![DIAG_MULTI_RADIO_CMD_F, 0, 0, 0, 1, 0, 0, 0];
+        ext.extend_from_slice(&wrap_enhd_log(0xB0E2, &body));
+        assert_eq!(
+            extract_diag_log_id_and_body(&ext),
+            Some((0xB0E2, body.as_slice()))
+        );
+
+        // Truncated 0x9E (<24B) and non-log cmd are rejected.
+        assert_eq!(extract_diag_log_id_and_body(&p9e[..23]), None);
+        assert_eq!(extract_diag_log_id_and_body(&[0x13, 0, 0, 0]), None);
+    }
+
+    #[test]
+    fn decodes_0x9e_wrapped_b97f_and_b800_and_prioritizes_sample_hex() {
+        // 5GSM 0xC2 body for 0xB800.
+        let rule = [0x01, 0x00, 0x03, 0x30, 0xff, 0x01];
+        let ambr = [0x06, 0x06, 0x01, 0xf4, 0x06, 0x00, 0x64];
+        let qfd = [0x79, 0x00, 0x06, 0x01, 0x20, 0x41, 0x01, 0x01, 0x09];
+        let mut nas = vec![EPD_5GSM, 0x01, 0x01, MSG_5GSM_PDU_SESSION_EST_ACCEPT, 0x11, 0x00, rule.len() as u8];
+        nas.extend_from_slice(&rule);
+        nas.extend_from_slice(&ambr);
+        nas.extend_from_slice(&qfd);
+        let mut b800_body = vec![1, 0, 0, 0, 15, 2, 0];
+        b800_body.extend_from_slice(&nas);
+        let p9e_b800 = wrap_enhd_log(LOG_NR_NAS_5GSM_PLAIN_IN, &b800_body);
+        let cap = decode_diag_log_packet(&p9e_b800, 1_766_000_500).unwrap();
+        assert_eq!(cap.log_id, LOG_NR_NAS_5GSM_PLAIN_IN);
+        assert_eq!(cap.dl_ambr_bps, Some(500_000_000));
+
+        // 0xB97F v3.0 body with 1 neighbor cell (pci=222).
+        let rsrp_nbr = encode_q7_neg(-94.0);
+        let rsrq_nbr = encode_q7_neg(-11.0);
+        let mut ml1_body = vec![0x00, 0x00, 0x03, 0x00];
+        ml1_body.extend_from_slice(&[0, 0, 0, 0, 1, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let mut car = vec![0u8; 40];
+        car[0..4].copy_from_slice(&633_984u32.to_le_bytes());
+        car[5] = 1;
+        car[6..8].copy_from_slice(&100u16.to_le_bytes());
+        ml1_body.extend_from_slice(&car);
+        ml1_body.extend_from_slice(&222u16.to_le_bytes());
+        ml1_body.extend_from_slice(&50u16.to_le_bytes());
+        ml1_body.push(0);
+        ml1_body.extend_from_slice(&[0u8; 3]);
+        ml1_body.extend_from_slice(&rsrp_nbr.to_le_bytes());
+        ml1_body.extend_from_slice(&rsrq_nbr.to_le_bytes());
+        let p9e_b97f = wrap_enhd_log(LOG_NR_ML1_MEAS_DB_UPDATE, &ml1_body);
+
+        // 0x13 bad-cmd frame arrives first, then 0x9E B800 and 0x9E B97F in one datagram.
+        let mut datagram = non_hdlc_encode(&[0x13, 0x01, 0x02, 0x03]);
+        datagram.extend_from_slice(&non_hdlc_encode(&p9e_b800));
+        datagram.extend_from_slice(&non_hdlc_encode(&p9e_b97f));
+
+        let state = Arc::new(Mutex::new(DiagState::default()));
+        let mut hdlc = HdlcDecoder::default();
+        apply_data_chunk(&datagram, &mut hdlc, &state);
+
+        let st = state.lock().unwrap();
+        assert_eq!(st.cmd_counts.get(&DIAG_LOG_ENHD_F), Some(&2));
+        assert_eq!(st.log_id_counts.get(&LOG_NR_NAS_5GSM_PLAIN_IN), Some(&1));
+        assert_eq!(st.log_id_counts.get(&LOG_NR_ML1_MEAS_DB_UPDATE), Some(&1));
+        assert_eq!(st.nr_neighbors.len(), 1);
+        assert_eq!(st.nr_neighbors[0].pci, 222);
+        assert_eq!(st.last_capture.as_ref().unwrap().dl_ambr_bps, Some(500_000_000));
+        // 0x9E sample takes priority over 0x13 and keeps the first 0x9E frame's 28B hex.
+        assert_eq!(
+            st.sample_hex.as_deref(),
+            Some(format!("0x9e: {}", hex_preview(&p9e_b800, 28)).as_str())
+        );
+    }
+
+    #[test]
+    fn skips_encrypted_0x9e_bodies_and_records_0x9e_enc_count_and_sample() {
+        let state = Arc::new(Mutex::new(DiagState::default()));
+        let mut hdlc = HdlcDecoder::default();
+        apply_data_chunk(&non_hdlc_encode(&[0x13, 0xaa, 0xbb]), &mut hdlc, &state);
+        assert!(state.lock().unwrap().sample_hex.as_deref().unwrap().starts_with("0x13:"));
+
+        // Encrypted-looking 0x9E wrapping 0xB800 (body won't match plaintext 5GSM EPD)
+        // and another 0x9E with an unknown inner log_id.
+        let enc_body = [0xde, 0xad, 0xbe, 0xef, 0x99, 0x88, 0x77, 0x66, 0x55, 0x44];
+        let e1 = wrap_enhd_log(LOG_NR_NAS_5GSM_PLAIN_IN, &enc_body);
+        let e2 = wrap_enhd_log(0x1d15, &enc_body); // RSA pubkey log id must still be counted
+        let mut chunk = non_hdlc_encode(&e1);
+        chunk.extend_from_slice(&non_hdlc_encode(&e2));
+        apply_data_chunk(&chunk, &mut hdlc, &state);
+
+        let st = state.lock().unwrap();
+        assert_eq!(st.enhd_enc_count, 2);
+        assert!(st.format_cmd_counts().contains("0x9e_enc:2"));
+        assert_eq!(st.log_id_counts.get(&LOG_NR_NAS_5GSM_PLAIN_IN), Some(&1));
+        assert_eq!(st.log_id_counts.get(&0x1d15), Some(&1));
+        assert!(st.last_capture.is_none());
+        assert!(st.nr_neighbors.is_empty());
+        assert_eq!(
+            st.sample_hex.as_deref(),
+            Some(format!("0x9e: {}", hex_preview(&e1, 28)).as_str())
+        );
     }
 }
