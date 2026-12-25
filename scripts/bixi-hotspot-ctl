@@ -194,7 +194,20 @@ clear_address() {
     fi
 }
 
+reset_iface_down() {
+    local mode=${1:-}
+    if command -v ip >/dev/null 2>&1; then
+        ip link set dev "$IFACE" down 2>/dev/null || true
+        sleep 0.3
+    fi
+    if [ -n "$mode" ] && command -v iw >/dev/null 2>&1; then
+        iw dev "$IFACE" set type "$mode" 2>/dev/null || true
+        sleep 0.2
+    fi
+}
+
 restore_nm() {
+    reset_iface_down managed
     if command -v nmcli >/dev/null 2>&1; then
         nmcli dev set "$IFACE" managed yes >/dev/null 2>&1 || note "could not return $IFACE to NetworkManager"
     fi
@@ -442,11 +455,11 @@ cmd_start() {
     if ! nmcli dev set "$IFACE" managed no >/dev/null 2>&1; then
         abort_start "could not tell NetworkManager to release $IFACE"
     fi
+    # Bring interface down cleanly so ath12k deletes any stale STA/AP vdev & peer
+    # before hostapd creates the new AP vdev (prevents peer create -EINVAL).
+    reset_iface_down __ap
     write_hostapd_conf "$band" "$std" "$sec" "$hidden" "$ssid" "$password" "$COUNTRY"
     write_dnsmasq_conf
-    ip link set dev "$IFACE" up
-    ip -4 addr flush dev "$IFACE" 2>/dev/null || true
-    ip addr add "$ADDR" dev "$IFACE"
     sysctl -w net.ipv4.ip_forward=1 >/dev/null
     setup_nft
     effective_std=$std
@@ -456,6 +469,7 @@ cmd_start() {
                 printf '%s hostapd failed with 802.11be; retrying without EHT\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')"
                 tail -n 5 "$HOSTAPD_LOG" 2>/dev/null || true
             } >> "$FALLBACK_LOG" 2>/dev/null || true
+            reset_iface_down __ap
             sed -i -e '/^ieee80211be=/d' -e '/^eht_/d' "$HOSTAPD_CONF"
             chmod 600 "$HOSTAPD_CONF"
             effective_std=6
@@ -468,6 +482,20 @@ cmd_start() {
             abort_start "hostapd failed to start"
         fi
     fi
+    # Wait briefly for hostapd to bring the AP up before assigning IPv4 and starting dnsmasq.
+    if command -v hostapd_cli >/dev/null 2>&1; then
+        local w=0
+        while [ "$w" -lt 25 ]; do
+            if hostapd_cli -p "$RUN_DIR/hostapd" status 2>/dev/null | grep -q '^state=ENABLED$'; then
+                break
+            fi
+            sleep 0.2
+            w=$((w + 1))
+        done
+    fi
+    ip link set dev "$IFACE" up 2>/dev/null || true
+    ip -4 addr flush dev "$IFACE" 2>/dev/null || true
+    ip addr add "$ADDR" dev "$IFACE"
     if ! start_dnsmasq; then
         tail -n 5 "$RUN_DIR/dnsmasq.log" >&2 2>/dev/null || true
         abort_start "dnsmasq failed to start"
