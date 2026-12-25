@@ -1227,6 +1227,7 @@ mod tests {
                     num_beams: 2,
                 }],
                 nr_meas_note: Some("0xB97F v3.0: 1 cells".to_owned()),
+                ..DiagState::default()
             }),
             signal: Some(SignalInfo {
                 nr_rsrp_dbm: Some(-90),

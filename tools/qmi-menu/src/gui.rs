@@ -1904,6 +1904,20 @@ impl QmiApp {
                             kv_row(ui, "QoS Svc (0x04)", &format!("{sup} (bound={}, sub={sub})", w.qos_bound));
                         }
                         ui.add(egui::Label::new(RichText::new(format!("DIAG: {}", ds.status)).size(10.5).color(TEXT_MUTED).monospace()).wrap());
+                        let cmds_txt = ds.format_cmd_counts();
+                        if !cmds_txt.is_empty() {
+                            ui.add(egui::Label::new(RichText::new(format!("DIAG Cmds: {cmds_txt}")).size(10.0).color(TEXT_MUTED).monospace()).wrap());
+                        }
+                        let logs_txt = ds.format_log_id_counts();
+                        if !logs_txt.is_empty() {
+                            ui.add(egui::Label::new(RichText::new(format!("DIAG LogIDs: {logs_txt}")).size(10.0).color(TEXT_MUTED).monospace()).wrap());
+                        }
+                        if let Some(ref sample) = ds.sample_hex {
+                            ui.add(egui::Label::new(RichText::new(format!("DIAG Sample: {sample}")).size(10.0).color(TEXT_MUTED).monospace()).wrap());
+                        }
+                        if let Some(ref b97f) = ds.b97f_sample_hex {
+                            ui.add(egui::Label::new(RichText::new(format!("0xB97F Raw: {b97f}")).size(10.0).color(TEXT_MUTED).monospace()).wrap());
+                        }
                         if let Some(ref note) = w.note {
                             ui.add(egui::Label::new(RichText::new(note).size(10.5).color(TEXT_MUTED).monospace()).wrap());
                         }

@@ -6,6 +6,7 @@
 //! `router/peripheral-qrtr.c`. Waits for modem-initiated `FEATURE_MASK (8)` and
 //! `DIAG_ID (33)` handshake before sending read-only log masks.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -26,6 +27,9 @@ pub const DIAG_DISABLED_REASON: &str = "DIAG off (manual QRTR 4097 toggle)";
 
 // DIAG framing & packet IDs (verified from linux-msm/diag & fgsect/scat).
 pub const DIAG_LOG_F: u8 = 0x10;
+/// Multi-SIM/multi-radio wrapper header (`<BBHL`: cmd, reserved1, reserved2, radio_id).
+/// Verified from `fgsect/scat` `qualcommparser.py:971-986`.
+pub const DIAG_MULTI_RADIO_CMD_F: u8 = 0x98;
 pub const DIAG_LOG_CONFIG_F: u32 = 0x73;
 pub const LOG_CONFIG_SET_MASK_OP: u32 = 3;
 const NHDLC_FLAG: u8 = 0x7e;
@@ -162,6 +166,38 @@ pub struct DiagState {
     pub last_capture: Option<DiagCapture>,
     pub nr_neighbors: Vec<NrNeighborCell>,
     pub nr_meas_note: Option<String>,
+    /// Counts of outer and unwrapped DIAG command bytes (e.g. `0x98`, `0x10`).
+    pub cmd_counts: BTreeMap<u8, u64>,
+    /// Counts of 16-bit `DIAG_LOG_F (0x10)` `log_id`s seen.
+    pub log_id_counts: BTreeMap<u16, u64>,
+    /// First 24 bytes hex of the first unmatched log_id or unrecognized DATA frame.
+    pub sample_hex: Option<String>,
+    /// First 32 bytes hex of a `0xB97F` payload that failed to decode or returned 0 cells.
+    pub b97f_sample_hex: Option<String>,
+}
+
+impl DiagState {
+    pub fn format_cmd_counts(&self) -> String {
+        let mut items: Vec<(u8, u64)> = self.cmd_counts.iter().map(|(&k, &v)| (k, v)).collect();
+        items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        items
+            .into_iter()
+            .take(8)
+            .map(|(k, v)| format!("{k:#04x}:{v}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    pub fn format_log_id_counts(&self) -> String {
+        let mut items: Vec<(u16, u64)> = self.log_id_counts.iter().map(|(&k, &v)| (k, v)).collect();
+        items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        items
+            .into_iter()
+            .take(8)
+            .map(|(k, v)| format!("{k:#06x}:{v}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
 }
 
 /// Background non-blocking QRTR 4097 DIAG listener handle.
@@ -189,6 +225,10 @@ impl DiagMonitor {
                 last_capture: None,
                 nr_neighbors: Vec::new(),
                 nr_meas_note: None,
+                cmd_counts: BTreeMap::new(),
+                log_id_counts: BTreeMap::new(),
+                sample_hex: None,
+                b97f_sample_hex: None,
             })),
             join: None,
         }
@@ -213,6 +253,10 @@ impl DiagMonitor {
             last_capture: None,
             nr_neighbors: Vec::new(),
             nr_meas_note: None,
+            cmd_counts: BTreeMap::new(),
+            log_id_counts: BTreeMap::new(),
+            sample_hex: None,
+            b97f_sample_hex: None,
         }));
         let stop_bg = Arc::clone(&stop);
         let state_bg = Arc::clone(&state);
@@ -351,6 +395,41 @@ pub fn decode_non_hdlc_frame(pkt: &[u8]) -> Option<&[u8]> {
         return None;
     }
     Some(&pkt[4..end])
+}
+
+/// Decode all concatenated `struct non_hdlc_pkt` frames in one QRTR DATA datagram.
+/// Returns `(frames, consumed_bytes)`.
+pub fn decode_non_hdlc_frames(buf: &[u8]) -> (Vec<&[u8]>, usize) {
+    let mut frames = Vec::new();
+    let mut off = 0usize;
+    while off + 5 <= buf.len() {
+        if buf[off] != NHDLC_FLAG || buf[off + 1] != NHDLC_VERSION {
+            break;
+        }
+        let len = u16::from_le_bytes([buf[off + 2], buf[off + 3]]) as usize;
+        let Some(end) = off.checked_add(4).and_then(|s| s.checked_add(len)) else {
+            break;
+        };
+        if end >= buf.len() || buf[end] != NHDLC_FLAG {
+            break;
+        }
+        frames.push(&buf[off + 4..end]);
+        off = end + 1;
+    }
+    (frames, off)
+}
+
+/// Strip Qualcomm `0x98` (`DIAG_MULTI_RADIO_CMD_F`) 8-byte wrapper headers (`<BBHL`).
+/// Caps iterations to avoid malformed loops.
+pub fn unwrap_diag_packet(mut pkt: &[u8]) -> &[u8] {
+    for _ in 0..4 {
+        if pkt.len() >= 8 && pkt[0] == DIAG_MULTI_RADIO_CMD_F {
+            pkt = &pkt[8..];
+        } else {
+            break;
+        }
+    }
+    pkt
 }
 
 pub struct HdlcDecoder {
@@ -1194,6 +1273,7 @@ pub enum DiagLogEvent {
 
 /// Decode a raw (un-HDLC'd) `DIAG_LOG_F (0x10)` packet into a `DiagLogEvent` when relevant.
 pub fn decode_diag_log_event(pkt: &[u8], now_unix: u64) -> Option<DiagLogEvent> {
+    let pkt = unwrap_diag_packet(pkt);
     if pkt.len() < 16 || pkt[0] != DIAG_LOG_F {
         return None;
     }
@@ -1304,6 +1384,37 @@ impl DiagQrtrSession {
 
     fn seen_summary(&self) -> String {
         self.cntl_seen.join(",")
+    }
+
+    fn pd_list_summary(&self) -> String {
+        self.diag_ids
+            .iter()
+            .map(|(name, id)| {
+                let short = name.rsplit('/').next().unwrap_or(name.as_str());
+                format!("{id}:{short}")
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    /// Assign `diag_id` for a modem PD and build the CNTL packets to activate streaming for it:
+    /// `[DIAG_ID_RESP, DIAG_MODE(id), BUFFERING_TX_MODE(id)]`.
+    fn build_diag_id_activation_pkts(
+        &mut self,
+        process_name: &str,
+        version: u32,
+        req_diag_id: u32,
+    ) -> (u32, Vec<Vec<u8>>) {
+        let assigned = self.assign_diag_id(process_name, version, req_diag_id);
+        let id_u8 = u8::try_from(assigned).unwrap_or(0);
+        self.diag_id = id_u8;
+        self.diag_id_done = true;
+        let pkts = vec![
+            build_cntl_diag_id_resp(assigned, process_name),
+            build_cntl_diag_mode_pkt(id_u8),
+            build_cntl_buffering_streaming_pkt(id_u8),
+        ];
+        (assigned, pkts)
     }
 
     /// True only when a QRTR `PORT_CTRL` client notification targets our active CNTL peer.
@@ -1422,26 +1533,100 @@ fn apply_data_chunk(
     state: &Arc<Mutex<DiagState>>,
 ) {
     let now = unix_now();
-    let mut events = Vec::new();
-    if let Some(payload) = decode_non_hdlc_frame(chunk) {
-        if let Some(ev) = decode_diag_log_event(payload, now) {
-            events.push(ev);
+    let (nhdlc_frames, consumed) = decode_non_hdlc_frames(chunk);
+    let mut raw_frames: Vec<Vec<u8>> = Vec::new();
+    if !nhdlc_frames.is_empty() {
+        for f in nhdlc_frames {
+            raw_frames.push(f.to_vec());
+        }
+        if consumed < chunk.len() {
+            for f in hdlc.push(&chunk[consumed..]) {
+                raw_frames.push(f);
+            }
         }
     } else {
-        for frame in hdlc.push(chunk) {
-            if let Some(ev) = decode_diag_log_event(&frame, now) {
-                events.push(ev);
+        for f in hdlc.push(chunk) {
+            raw_frames.push(f);
+        }
+        if raw_frames.is_empty() && !chunk.is_empty() {
+            raw_frames.push(chunk.to_vec());
+        }
+    }
+
+    let mut events = Vec::new();
+    let mut cmd_hits: Vec<u8> = Vec::new();
+    let mut log_id_hits: Vec<u16> = Vec::new();
+    let mut new_sample: Option<String> = None;
+    let mut new_b97f_sample: Option<String> = None;
+
+    for frame in &raw_frames {
+        if frame.is_empty() {
+            continue;
+        }
+        let outer_cmd = frame[0];
+        cmd_hits.push(outer_cmd);
+        let inner = unwrap_diag_packet(frame);
+        if let Some(&inner_cmd) = inner.first() {
+            if inner_cmd != outer_cmd {
+                cmd_hits.push(inner_cmd);
             }
         }
-        if events.is_empty() && chunk.first() == Some(&DIAG_LOG_F) {
-            if let Some(ev) = decode_diag_log_event(chunk, now) {
+
+        if inner.len() >= 16 && inner[0] == DIAG_LOG_F {
+            let log_id = u16::from_le_bytes([inner[6], inner[7]]);
+            log_id_hits.push(log_id);
+            let body = &inner[16..];
+            if let Some(ev) = decode_diag_log_event(inner, now) {
+                match &ev {
+                    DiagLogEvent::NrMeas { cells, .. } if cells.is_empty() => {
+                        if new_b97f_sample.is_none() {
+                            new_b97f_sample = Some(format!(
+                                "len={} raw={}",
+                                body.len(),
+                                hex_preview(body, 32)
+                            ));
+                        }
+                    }
+                    DiagLogEvent::NrMeasNote(note) => {
+                        if new_b97f_sample.is_none() {
+                            new_b97f_sample = Some(format!(
+                                "{note} len={} raw={}",
+                                body.len(),
+                                hex_preview(body, 32)
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
                 events.push(ev);
+            } else if new_sample.is_none() {
+                new_sample = Some(format!(
+                    "{outer_cmd:#04x}->0x10({log_id:#06x}): {}",
+                    hex_preview(frame, 24)
+                ));
             }
+        } else if new_sample.is_none() {
+            new_sample = Some(format!(
+                "{outer_cmd:#04x}: {}",
+                hex_preview(frame, 24)
+            ));
         }
     }
 
     update_state(state, |s| {
         s.packets_seen = s.packets_seen.saturating_add(1);
+        for c in cmd_hits {
+            *s.cmd_counts.entry(c).or_insert(0) += 1;
+        }
+        for id in log_id_hits {
+            *s.log_id_counts.entry(id).or_insert(0) += 1;
+        }
+        if s.sample_hex.is_none() {
+            s.sample_hex = new_sample;
+        }
+        if s.b97f_sample_hex.is_none() {
+            s.b97f_sample_hex = new_b97f_sample;
+        }
         for ev in events {
             match ev {
                 DiagLogEvent::NasCapture(cap) => {
@@ -1674,28 +1859,33 @@ fn run_qrtr_diag_loop(stop: Arc<AtomicBool>, state: Arc<Mutex<DiagState>>) {
                                     parse_diag_id_req(sub, session.agreed_features)
                                 {
                                     saw_known_step = true;
-                                    let assigned = session.assign_diag_id(&proc_name, ver, req_id);
-                                    session.diag_id = u8::try_from(assigned).unwrap_or(0);
-                                    session.diag_id_done = true;
-                                    let resp = build_cntl_diag_id_resp(assigned, &proc_name);
-                                    let _ = cntl_sock.send_to(&resp, from);
-                                    if session.masks_sent {
-                                        // Re-send masks with the newly assigned diag_id.
-                                        send_read_only_masks(
-                                            &cntl_sock,
-                                            from,
-                                            &cmd_sock,
-                                            session.cmd_peer,
-                                            session.diag_id,
-                                            session.agreed_features,
-                                        );
+                                    let (_assigned, pkts) = session
+                                        .build_diag_id_activation_pkts(&proc_name, ver, req_id);
+                                    for pkt in pkts {
+                                        let _ = cntl_sock.send_to(&pkt, from);
+                                    }
+                                    if !session.masks_sent {
+                                        let _ = cntl_sock.send_to(&build_cntl_log_mask_pkt(), from);
+                                        if let Some(cmd_addr) = session.cmd_peer {
+                                            let cmd = build_log_config_set_mask_cmd();
+                                            let framed = if (session.agreed_features & DIAG_FEATURE_APPS_HDLC_ENCODE) != 0 {
+                                                non_hdlc_encode(&cmd)
+                                            } else {
+                                                hdlc_encode(&cmd)
+                                            };
+                                            let _ = cmd_sock.send_to(&framed, cmd_addr);
+                                        }
+                                        session.masks_sent = true;
+                                    } else {
+                                        let _ = cntl_sock.send_to(&build_cntl_log_mask_pkt(), from);
                                     }
                                     let seen = session.seen_summary();
+                                    let ids = session.pd_list_summary();
                                     update_state(&state, |s| {
                                         s.connected = true;
-                                        s.handshake_done = session.masks_sent;
+                                        s.handshake_done = true;
                                         s.status = format!(
-                                            "Listening QRTR 4097 (diag_id={assigned}, {proc_name}, seen={seen})",
+                                            "Listening QRTR 4097 (ids={ids}, seen={seen})",
                                         );
                                     });
                                 }
@@ -2239,5 +2429,95 @@ mod tests {
         sess.cntl_rx = 7;
         sess.last_cntl_cmd = Some(9);
         assert!(sess.waiting_status().contains("seen=2(11B),8(14B),12(9B),27(12B),33(24B),9(20B)"));
+    }
+
+    #[test]
+    fn decodes_concatenated_non_hdlc_frames_and_0x98_wrapped_logs() {
+        // Build a 0xB800 5GSM 0xC2 log wrapped inside 0x98 (DIAG_MULTI_RADIO_CMD_F, radio_id=1).
+        let rule = [0x01, 0x00, 0x03, 0x30, 0xff, 0x01];
+        let ambr = [0x06, 0x06, 0x01, 0xf4, 0x06, 0x00, 0x64];
+        let qfd = [0x79, 0x00, 0x06, 0x01, 0x20, 0x41, 0x01, 0x01, 0x09];
+        let mut nas = vec![EPD_5GSM, 0x01, 0x01, MSG_5GSM_PDU_SESSION_EST_ACCEPT, 0x11, 0x00, rule.len() as u8];
+        nas.extend_from_slice(&rule);
+        nas.extend_from_slice(&ambr);
+        nas.extend_from_slice(&qfd);
+        let mut nas_body = vec![1, 0, 0, 0, 15, 2, 0];
+        nas_body.extend_from_slice(&nas);
+        let log_b800 = wrap_diag_log(LOG_NR_NAS_5GSM_PLAIN_IN, &nas_body);
+        let mut ext_b800 = vec![DIAG_MULTI_RADIO_CMD_F, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00];
+        ext_b800.extend_from_slice(&log_b800);
+
+        // Build a 0xB97F v3.0 log wrapped inside 0x98 (radio_id=2).
+        let rsrp_nbr = encode_q7_neg(-94.0);
+        let rsrq_nbr = encode_q7_neg(-11.0);
+        let mut ml1_body = vec![0x00, 0x00, 0x03, 0x00]; // v3.0
+        ml1_body.extend_from_slice(&[0, 0, 0, 0, 1, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let mut car = vec![0u8; 40];
+        car[0..4].copy_from_slice(&633_984u32.to_le_bytes());
+        car[5] = 1;
+        car[6..8].copy_from_slice(&100u16.to_le_bytes());
+        ml1_body.extend_from_slice(&car);
+        ml1_body.extend_from_slice(&222u16.to_le_bytes());
+        ml1_body.extend_from_slice(&50u16.to_le_bytes());
+        ml1_body.push(0); // 0 beams
+        ml1_body.extend_from_slice(&[0u8; 3]);
+        ml1_body.extend_from_slice(&rsrp_nbr.to_le_bytes());
+        ml1_body.extend_from_slice(&rsrq_nbr.to_le_bytes());
+        let log_b97f = wrap_diag_log(LOG_NR_ML1_MEAS_DB_UPDATE, &ml1_body);
+        let mut ext_b97f = vec![DIAG_MULTI_RADIO_CMD_F, 0x01, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00];
+        ext_b97f.extend_from_slice(&log_b97f);
+
+        // Also append an unknown log_id packet so sample_hex captures it.
+        let log_unk = wrap_diag_log(0x1234, &[0xaa, 0xbb, 0xcc, 0xdd]);
+
+        let mut datagram = non_hdlc_encode(&ext_b800);
+        datagram.extend_from_slice(&non_hdlc_encode(&ext_b97f));
+        datagram.extend_from_slice(&non_hdlc_encode(&log_unk));
+
+        let (frames, consumed) = decode_non_hdlc_frames(&datagram);
+        assert_eq!(frames.len(), 3);
+        assert_eq!(consumed, datagram.len());
+
+        let state = Arc::new(Mutex::new(DiagState::default()));
+        let mut hdlc = HdlcDecoder::default();
+        apply_data_chunk(&datagram, &mut hdlc, &state);
+
+        let st = state.lock().unwrap();
+        assert_eq!(st.packets_seen, 1);
+        assert_eq!(st.cmd_counts.get(&DIAG_MULTI_RADIO_CMD_F), Some(&2));
+        assert_eq!(st.cmd_counts.get(&DIAG_LOG_F), Some(&3));
+        assert_eq!(st.log_id_counts.get(&LOG_NR_NAS_5GSM_PLAIN_IN), Some(&1));
+        assert_eq!(st.log_id_counts.get(&LOG_NR_ML1_MEAS_DB_UPDATE), Some(&1));
+        assert_eq!(st.log_id_counts.get(&0x1234), Some(&1));
+        assert!(st.format_cmd_counts().contains("0x10:3"));
+        assert!(st.format_cmd_counts().contains("0x98:2"));
+        assert!(st.format_log_id_counts().contains("0xb97f:1"));
+        assert!(st.last_capture.as_ref().unwrap().dl_ambr_bps == Some(500_000_000));
+        assert_eq!(st.nr_neighbors.len(), 1);
+        assert_eq!(st.nr_neighbors[0].pci, 222);
+        assert!(st.sample_hex.as_deref().unwrap().starts_with("0x10->0x10(0x1234):"));
+    }
+
+    #[test]
+    fn activates_mode_and_buffering_for_each_modem_pd_diag_id() {
+        let mut sess = DiagQrtrSession::default();
+        let (id1, pkts1) = sess.build_diag_id_activation_pkts("msm/modem/root_pd", 3, 2);
+        assert_eq!(id1, 2);
+        assert_eq!(pkts1.len(), 3);
+        assert_eq!(u32::from_le_bytes(pkts1[0][0..4].try_into().unwrap()), DIAG_CNTL_CMD_DIAG_ID);
+        assert_eq!(u32::from_le_bytes(pkts1[1][0..4].try_into().unwrap()), DIAG_CNTL_CMD_DIAG_MODE);
+        assert_eq!(*pkts1[1].last().unwrap(), 2);
+        assert_eq!(u32::from_le_bytes(pkts1[2][0..4].try_into().unwrap()), DIAG_CNTL_CMD_BUFFERING_TX_MODE);
+        assert_eq!(pkts1[2][12], 2);
+
+        let (id2, pkts2) = sess.build_diag_id_activation_pkts("msm/modem/oem_pd", 3, 3);
+        assert_eq!(id2, 3);
+        assert_eq!(pkts2.len(), 3);
+        assert_eq!(u32::from_le_bytes(pkts2[1][0..4].try_into().unwrap()), DIAG_CNTL_CMD_DIAG_MODE);
+        assert_eq!(*pkts2[1].last().unwrap(), 3);
+        assert_eq!(u32::from_le_bytes(pkts2[2][0..4].try_into().unwrap()), DIAG_CNTL_CMD_BUFFERING_TX_MODE);
+        assert_eq!(pkts2[2][12], 3);
+
+        assert_eq!(sess.pd_list_summary(), "2:root_pd,3:oem_pd");
     }
 }
