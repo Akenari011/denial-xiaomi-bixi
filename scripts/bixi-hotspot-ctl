@@ -274,7 +274,7 @@ write_hostapd_conf() {
                     printf '%s\n' "ieee80211ax=1" "he_bss_color=1"
                 fi
                 if [ "$std" -ge 7 ]; then
-                    printf '%s\n' "ieee80211be=1" "mld_ap=1"
+                    printf '%s\n' "ieee80211be=1"
                 fi
                 ;;
             a)
@@ -296,7 +296,6 @@ write_hostapd_conf() {
                 if [ "$std" -ge 7 ]; then
                     printf '%s\n' \
                         "ieee80211be=1" \
-                        "mld_ap=1" \
                         "eht_oper_chwidth=1" \
                         "eht_oper_centr_freq_seg0_idx=42"
                 fi
@@ -315,7 +314,6 @@ write_hostapd_conf() {
                 if [ "$std" -ge 7 ]; then
                     printf '%s\n' \
                         "ieee80211be=1" \
-                        "mld_ap=1" \
                         "eht_oper_chwidth=1" \
                         "eht_oper_centr_freq_seg0_idx=7"
                 fi
