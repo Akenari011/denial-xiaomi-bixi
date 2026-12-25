@@ -1,6 +1,6 @@
 //! QMI NAS (0x03): Serving System (0x0024), System Info (0x004D), RF Band Info (0x0031),
-//! Signal Info (0x004F), Cell Location Info (0x0043), and Get/Set System Selection
-//! Preference (0x0034 / 0x0033).
+//! Signal Info (0x004F), Cell Location Info (0x0043), PHY Channel Info (0x0148), and
+//! Get/Set System Selection Preference (0x0034 / 0x0033).
 
 use std::time::Duration;
 
@@ -10,7 +10,7 @@ use crate::bands::{
 };
 use crate::qmi::{
     summarize_tlvs, Client, Error, Message, ERR_INFO_UNAVAILABLE, ERR_INVALID_ARG,
-    ERR_MALFORMED_MSG, ERR_NOT_SUPPORTED,
+    ERR_MALFORMED_MSG, ERR_NO_NETWORK_FOUND, ERR_NOT_SUPPORTED,
 };
 
 /// Verified upstream libqmi ID for NAS Get RF Band Information (0x0066 does not exist in libqmi).
@@ -28,6 +28,7 @@ pub const SET_LTE_CELL_LOCK: u16 = 0x00d8;
 pub const SET_NR_CELL_LOCK: u16 = 0x010e;
 pub const GET_NR_CELL_LOCK: u16 = 0x010f;
 pub const GET_ARFCN_LIST: u16 = 0x00d2;
+pub const GET_PHY_CHANNEL_INFO: u16 = 0x0148;
 
 pub const NRCELL_TYPE_PCI: u32 = 0;
 pub const NRCELL_TYPE_ARFCN: u32 = 1;
@@ -1608,6 +1609,73 @@ pub fn get_cell_location_info(nas: &Client) -> Result<Option<CellLocationInfo>, 
 }
 
 // ---------------------------------------------------------------------------
+// Get PHY Channel Info (0x0148) - 5G NR idle-state PCI / bandwidth fallback
+// ---------------------------------------------------------------------------
+
+/// Maximum 3GPP NR physical cell identity (NR PCI range 0..=1007; LTE is 0..=503).
+pub const MAX_NR_PCI: u32 = 1007;
+
+/// Serving physical-channel identifiers reported by NAS Get PHY Channel Info (0x0148).
+/// Unlike 0x0043 (Cell Location Info), this command still answers OK in 5G SA RRC Idle.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PhyChannelInfo {
+    /// TLV 0x10: active radio interface (e.g. 12 = NR5G).
+    pub radio: Option<u8>,
+    /// TLV 0x11 bytes 0..4: physical cell ID, validated to the NR range 0..=1007.
+    pub pci: Option<u16>,
+    /// TLV 0x11 bytes 4..8: `QmiNasDLBandwidth` enum (17 = NR 100 MHz).
+    pub bw_code: Option<u32>,
+    /// TLV 0x13: extra 16-bit field reported by the modem (e.g. 269 = NR band n78).
+    pub extra_u16: Option<u16>,
+}
+
+impl PhyChannelInfo {
+    /// Human-readable bandwidth name for `bw_code` (e.g. `NR 100 MHz`).
+    pub fn bandwidth_name(&self) -> Option<&'static str> {
+        self.bw_code.map(dl_bandwidth_name)
+    }
+}
+
+pub fn parse_phy_channel_info(msg: &Message) -> PhyChannelInfo {
+    let mut out = PhyChannelInfo::default();
+    if let Some(r) = msg.tlv(0x10) {
+        if let Some(&radio) = r.first() {
+            out.radio = Some(radio);
+        }
+    }
+    if let Some(ch) = msg.tlv(0x11) {
+        if ch.len() >= 4 {
+            let pci_raw = u32::from_le_bytes(ch[0..4].try_into().unwrap());
+            // Reject out-of-range values instead of displaying garbage.
+            if pci_raw <= MAX_NR_PCI {
+                out.pci = Some(pci_raw as u16);
+            }
+        }
+        if ch.len() >= 8 {
+            out.bw_code = Some(u32::from_le_bytes(ch[4..8].try_into().unwrap()));
+        }
+    }
+    if let Some(e) = msg.tlv(0x13) {
+        if e.len() >= 2 {
+            out.extra_u16 = Some(u16::from_le_bytes([e[0], e[1]]));
+        }
+    }
+    out
+}
+
+/// Query NAS Get PHY Channel Info (0x0148). Read-only; returns `Ok(None)` when the
+/// modem reports the information as unavailable, unsupported, or no network found.
+pub fn get_phy_channel_info(nas: &Client) -> Result<Option<PhyChannelInfo>, Error> {
+    match nas.call(Message::request(GET_PHY_CHANNEL_INFO), TIMEOUT) {
+        Ok(reply) => Ok(Some(parse_phy_channel_info(&reply))),
+        Err(Error::Qmi(ERR_INFO_UNAVAILABLE | ERR_NOT_SUPPORTED | ERR_NO_NETWORK_FOUND)) => {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Get / Set System Selection Preference (0x0034 / 0x0033)
 // ---------------------------------------------------------------------------
 
@@ -2786,5 +2854,55 @@ mod tests {
             .with_ok_result()
             .with(0x13, [1, 2, 3]);
         assert!(matches!(parse_lte_cphy_ca_info(&bad), Err(Error::Malformed(_))));
+    }
+
+    #[test]
+    fn parses_phy_channel_info_0x0148_real_device_bytes() {
+        // Real bixi capture (`raw 0x03 0x0148`):
+        // TLV 0x10=[0x0c] (RADIO_NR5G), TLV 0x11=[4b,01,00,00,11,00,00,00]
+        // (PCI=0x014b=331, BW enum 17 = NR 100 MHz), TLV 0x13=[0x0d,0x01] (269).
+        let msg = Message::response(1, GET_PHY_CHANNEL_INFO)
+            .with_ok_result()
+            .with(0x10, [0x0c])
+            .with(0x11, [0x4b, 0x01, 0x00, 0x00, 0x11, 0x00, 0x00, 0x00])
+            .with(0x13, [0x0d, 0x01]);
+        let phy = parse_phy_channel_info(&msg);
+        assert_eq!(phy.radio, Some(RADIO_5GNR));
+        assert_eq!(phy.pci, Some(331));
+        assert_eq!(phy.bw_code, Some(17));
+        assert_eq!(phy.bandwidth_name(), Some("NR 100 MHz"));
+        assert_eq!(phy.extra_u16, Some(269));
+
+        // Boundary: 1007 is the highest valid NR PCI.
+        let mut max_ch = 1007u32.to_le_bytes().to_vec();
+        max_ch.extend_from_slice(&17u32.to_le_bytes());
+        let max = Message::response(2, GET_PHY_CHANNEL_INFO)
+            .with_ok_result()
+            .with(0x11, max_ch);
+        let parsed_max = parse_phy_channel_info(&max);
+        assert_eq!(parsed_max.pci, Some(1007));
+        assert_eq!(parsed_max.bw_code, Some(17));
+        assert_eq!(parsed_max.radio, None);
+        assert_eq!(parsed_max.extra_u16, None);
+
+        // Out-of-range PCI (1008) must be dropped while the bandwidth still parses.
+        let mut bad_ch = 1008u32.to_le_bytes().to_vec();
+        bad_ch.extend_from_slice(&17u32.to_le_bytes());
+        let bad = Message::response(3, GET_PHY_CHANNEL_INFO)
+            .with_ok_result()
+            .with(0x10, [RADIO_5GNR])
+            .with(0x11, bad_ch);
+        let parsed_bad = parse_phy_channel_info(&bad);
+        assert_eq!(parsed_bad.pci, None);
+        assert_eq!(parsed_bad.bw_code, Some(17));
+
+        // Truncated TLVs must not panic and must leave fields unset.
+        let short = Message::response(4, GET_PHY_CHANNEL_INFO)
+            .with_ok_result()
+            .with(0x10, Vec::<u8>::new())
+            .with(0x11, [0x4b, 0x01, 0x00])
+            .with(0x13, [0x0d]);
+        let parsed_short = parse_phy_channel_info(&short);
+        assert_eq!(parsed_short, PhyChannelInfo::default());
     }
 }

@@ -75,6 +75,8 @@ pub struct NetworkSnapshot {
     pub diag_state: Option<DiagState>,
     pub signal: Option<SignalInfo>,
     pub cell_location: Option<CellLocationInfo>,
+    /// NAS PHY Channel Info (0x0148): idle-state PCI / bandwidth fallback.
+    pub phy_channel: Option<nas::PhyChannelInfo>,
     pub prefs: Option<SelectionPreferences>,
     pub warnings: Vec<String>,
 }
@@ -111,6 +113,16 @@ impl NetworkSnapshot {
                 out.cell_id = Some(u64::from(l.global_cell_id));
             } else if let Some(a) = cl.nr5g_arfcn {
                 out.arfcn = Some(a);
+            }
+        }
+
+        // Fallback PCI: 0x0148 PHY Channel Info still answers in 5G SA RRC Idle,
+        // where 0x0043 Cell Location Info returns NoNetworkFound.
+        if out.pci.is_none() {
+            let fb = self.phy_channel.as_ref().and_then(|p| p.pci);
+            if fb.is_some() {
+                out.pci = fb;
+                used_fallback = true;
             }
         }
 
@@ -173,6 +185,8 @@ impl NetworkSnapshot {
     /// combining `0x0031` (RF Band Info), `0x00AC` (LTE CA Info), and `0x00D2` (NR serving ARFCNs).
     pub fn effective_carriers(&self) -> Vec<CarrierRow> {
         let cell_sum = self.effective_cell_summary();
+        // PCC PCI fallback from 0x0148 when 0x0043 did not provide one.
+        let phy_pci = self.phy_channel.as_ref().and_then(|p| p.pci);
         let mut rows: Vec<CarrierRow> = Vec::new();
 
         // 1) RF Band Info (0x0031): primary + secondary entries with bandwidth when available.
@@ -189,9 +203,9 @@ impl NetworkSnapshot {
             };
             let pci = if idx == 0 {
                 if b.radio == nas::RADIO_5GNR {
-                    self.cell_location.as_ref().and_then(|c| c.nr5g.as_ref()).map(|n| n.pci).or(cell_sum.pci)
+                    self.cell_location.as_ref().and_then(|c| c.nr5g.as_ref()).map(|n| n.pci).or(cell_sum.pci).or(phy_pci)
                 } else if b.radio == nas::RADIO_LTE {
-                    self.cell_location.as_ref().and_then(|c| c.lte.as_ref()).map(|l| l.pci).or(cell_sum.pci)
+                    self.cell_location.as_ref().and_then(|c| c.lte.as_ref()).map(|l| l.pci).or(cell_sum.pci).or(phy_pci)
                 } else {
                     None
                 }
@@ -281,7 +295,7 @@ impl NetworkSnapshot {
                     bandwidth: None,
                     arfcn: Some(arfcn),
                     freq_mhz,
-                    pci: if is_pcc { cell_sum.pci } else { None },
+                    pci: if is_pcc { cell_sum.pci.or(phy_pci) } else { None },
                     state: None,
                 });
             }
@@ -758,17 +772,36 @@ pub fn format_snapshot(snap: &NetworkSnapshot) -> String {
         }
         None => {
             let fb = snap.effective_cell_summary();
-            if fb.arfcn.is_some() || fb.tac.is_some() || fb.cell_id.is_some() {
+            if fb.arfcn.is_some() || fb.tac.is_some() || fb.cell_id.is_some() || fb.pci.is_some() {
                 s.push_str(&format!(
-                    "  Cell Fallback   : ARFCN={}  TAC={}  CID={} (from 0x0031/0x004D/0x0024)\n",
+                    "  Cell Fallback   : ARFCN={}  TAC={}  CID={}  PCI={} (from 0x0031/0x004D/0x0024/0x0148)\n",
                     fb.arfcn.map_or("-".into(), |a| a.to_string()),
                     fb.tac.map_or("-".into(), |t| t.to_string()),
                     fb.cell_id.map_or("-".into(), |c| format!("{c:#x}")),
+                    fb.pci.map_or("-".into(), |p| p.to_string()),
                 ));
             } else {
                 s.push_str("  (unavailable)\n");
             }
         }
+    }
+
+    s.push_str("\n--- PHY Channel (0x0148) ---\n");
+    match &snap.phy_channel {
+        Some(p) => {
+            let radio = p
+                .radio
+                .map_or("-".to_owned(), |r| format!("{} ({r})", nas::radio_name(r)));
+            let pci = p.pci.map_or("-".to_owned(), |v| v.to_string());
+            let bw = p.bw_code.map_or("-".to_owned(), |b| {
+                format!("{} (enum {b})", crate::bands::dl_bandwidth_name(b))
+            });
+            let extra = p.extra_u16.map_or("-".to_owned(), |v| v.to_string());
+            s.push_str(&format!(
+                "  Summary         : RAT={radio}  PCI={pci}  BW={bw}  extra_u16={extra}\n"
+            ));
+        }
+        None => s.push_str("  Summary         : (unavailable)\n"),
     }
 
     if let Some(p) = &snap.prefs {
@@ -923,6 +956,13 @@ impl ModemSession {
                 None
             }
         };
+        let phy_channel = match nas::get_phy_channel_info(&self.nas) {
+            Ok(p) => p,
+            Err(e) => {
+                warnings.push(format!("NAS PHY channel info (0x0148): {e}"));
+                None
+            }
+        };
         let prefs = match nas::get_selection_preferences(&self.nas) {
             Ok(p) => Some(p),
             Err(e) => {
@@ -946,6 +986,7 @@ impl ModemSession {
             diag_state: None,
             signal,
             cell_location,
+            phy_channel,
             prefs,
             warnings,
         })
@@ -1262,6 +1303,12 @@ mod tests {
                 }],
                 ..CellLocationInfo::default()
             }),
+            phy_channel: Some(nas::PhyChannelInfo {
+                radio: Some(nas::RADIO_5GNR),
+                pci: Some(331),
+                bw_code: Some(17),
+                extra_u16: Some(269),
+            }),
             prefs: Some(SelectionPreferences {
                 mode_pref: Some(rat_mode::AUTO_ALL),
                 ext_lte_band_pref: Some(bands_to_mask_words::<4>(&[1, 3, 41])),
@@ -1290,6 +1337,8 @@ mod tests {
         assert!(text.contains("[LTE Intra] EARFCN=1650  PCI=322"));
         assert!(text.contains("-98.0 dBm"));
         assert!(text.contains("[LTE Inter] EARFCN=68586  PCI=501"));
+        assert!(text.contains("PHY Channel (0x0148)"));
+        assert!(text.contains("RAT=NR5G (12)  PCI=331  BW=NR 100 MHz (enum 17)  extra_u16=269"));
         assert!(text.contains("NR ARFCN List (0x00D2)"));
         assert!(text.contains("NR-CA           : 2 carriers"));
         assert!(text.contains("633984, 627264"));
@@ -1365,6 +1414,7 @@ mod tests {
             diag_state: None,
             signal: None,
             cell_location: None,
+            phy_channel: None,
             prefs: None,
             warnings: vec!["NAS cell location: QMI error 0x000d (NoNetworkFound)".to_owned()],
         };
@@ -1434,6 +1484,7 @@ mod tests {
                 }),
                 ..CellLocationInfo::default()
             }),
+            phy_channel: None,
             prefs: None,
             warnings: Vec::new(),
         };
@@ -1454,5 +1505,93 @@ mod tests {
         assert_eq!(rows[1].pci, None);
         let text = format_snapshot(&snap);
         assert!(text.contains("[SCC1] NR n78  CH=627264  3408.96 MHz"));
+    }
+
+    #[test]
+    fn effective_cell_summary_backfills_pci_from_phy_channel_in_idle() {
+        // 5G SA RRC Idle: 0x0043 returns NoNetworkFound (cell_location=None) while
+        // 0x0148 still reports radio=12, PCI=331, BW enum 17 (NR 100 MHz).
+        let snap = NetworkSnapshot {
+            sim_slot: 1,
+            timestamp_unix: 1_766_000_000,
+            host_info: HostSystemInfo::default(),
+            device_info: None,
+            operating_mode: Some(0),
+            serving: ServingSystem {
+                registration: 1,
+                cs_attach: 2,
+                ps_attach: 1,
+                selected_network: 2,
+                radios: vec![nas::RADIO_5GNR],
+                roaming: Some(false),
+                mcc: Some(460),
+                mnc: Some(11),
+                operator_name: Some("China Telecom".to_owned()),
+                lac: None,
+                cell_id: Some(0x999),
+                lte_tac: Some(777),
+                service_status: Some(2),
+                service_capability: Some(2),
+            },
+            system_info: Some(SystemInfo {
+                nr5g_avail: None,
+                dcnr_restricted: None,
+                sim_reject_state: None,
+                lte_sys: None,
+                nr5g_sys: Some(nas::RatSystemInfo {
+                    service_status: Some(2),
+                    true_service_status: Some(2),
+                    domain: Some(2),
+                    service_capability: Some(2),
+                    roaming: None,
+                    forbidden: None,
+                    lac: None,
+                    cell_id: Some(0x55aa),
+                    tac: Some(123456),
+                    mcc: Some("460".to_owned()),
+                    mnc: Some("11".to_owned()),
+                    reject_cause: None,
+                }),
+            }),
+            rf_bands: vec![RfBandEntry {
+                radio: nas::RADIO_5GNR,
+                band_enum: 269,
+                band_name: "NR n78".to_owned(),
+                channel: 633984,
+                bandwidth: Some(17),
+            }],
+            lte_ca_info: None,
+            arfcn_list: None,
+            wds_info: None,
+            diag_state: None,
+            signal: None,
+            cell_location: None,
+            phy_channel: Some(nas::PhyChannelInfo {
+                radio: Some(nas::RADIO_5GNR),
+                pci: Some(331),
+                bw_code: Some(17),
+                extra_u16: Some(269),
+            }),
+            prefs: None,
+            warnings: vec!["NAS cell location: QMI error 0x000d (NoNetworkFound)".to_owned()],
+        };
+        let summary = snap.effective_cell_summary();
+        assert_eq!(summary.pci, Some(331));
+        assert_eq!(summary.arfcn, Some(633984));
+        assert_eq!(summary.tac, Some(123456));
+        assert_eq!(summary.cell_id, Some(0x55aa));
+        assert!(summary.from_fallback);
+
+        // The PCC row must inherit the 0x0148 PCI when 0x0043 has no cell.
+        let rows = snap.effective_carriers();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].role, "PCC");
+        assert_eq!(rows[0].rat, "NR");
+        assert_eq!(rows[0].pci, Some(331));
+
+        let text = format_snapshot(&snap);
+        assert!(text.contains("PHY Channel (0x0148)"));
+        assert!(text.contains("RAT=NR5G (12)  PCI=331  BW=NR 100 MHz (enum 17)  extra_u16=269"));
+        assert!(text.contains("Cell Fallback   : ARFCN=633984  TAC=123456  CID=0x55aa  PCI=331"));
     }
 }
