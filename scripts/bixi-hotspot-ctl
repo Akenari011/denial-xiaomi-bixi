@@ -271,10 +271,10 @@ write_hostapd_conf() {
                     "ieee80211n=1" \
                     "ht_capab=[HT40+][SHORT-GI-20][SHORT-GI-40]"
                 if [ "$std" -ge 6 ]; then
-                    printf '%s\n' "ieee80211ax=1"
+                    printf '%s\n' "ieee80211ax=1" "he_bss_color=1"
                 fi
                 if [ "$std" -ge 7 ]; then
-                    printf '%s\n' "ieee80211be=1"
+                    printf '%s\n' "ieee80211be=1" "mld_ap=1"
                 fi
                 ;;
             a)
@@ -289,12 +289,14 @@ write_hostapd_conf() {
                 if [ "$std" -ge 6 ]; then
                     printf '%s\n' \
                         "ieee80211ax=1" \
+                        "he_bss_color=1" \
                         "he_oper_chwidth=1" \
                         "he_oper_centr_freq_seg0_idx=42"
                 fi
                 if [ "$std" -ge 7 ]; then
                     printf '%s\n' \
                         "ieee80211be=1" \
+                        "mld_ap=1" \
                         "eht_oper_chwidth=1" \
                         "eht_oper_centr_freq_seg0_idx=42"
                 fi
@@ -305,6 +307,7 @@ write_hostapd_conf() {
                     "op_class=133" \
                     "channel=5" \
                     "ieee80211ax=1" \
+                    "he_bss_color=1" \
                     "he_oper_chwidth=1" \
                     "he_oper_centr_freq_seg0_idx=7" \
                     "he_6ghz_reg_pwr_type=0" \
@@ -312,6 +315,7 @@ write_hostapd_conf() {
                 if [ "$std" -ge 7 ]; then
                     printf '%s\n' \
                         "ieee80211be=1" \
+                        "mld_ap=1" \
                         "eht_oper_chwidth=1" \
                         "eht_oper_centr_freq_seg0_idx=7"
                 fi
@@ -505,22 +509,33 @@ cmd_start() {
     setup_policy_rules
     effective_std=$std
     if ! start_hostapd; then
-        if grep -q '^ieee80211be=1$' "$HOSTAPD_CONF"; then
+        if grep -q '^mld_ap=1$' "$HOSTAPD_CONF"; then
             {
-                printf '%s hostapd failed with 802.11be; retrying without EHT\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')"
+                printf '%s hostapd failed with mld_ap=1; retrying single-link 802.11be\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')"
                 tail -n 5 "$HOSTAPD_LOG" 2>/dev/null || true
             } >> "$FALLBACK_LOG" 2>/dev/null || true
             reset_iface_down __ap
-            sed -i -e '/^ieee80211be=/d' -e '/^eht_/d' "$HOSTAPD_CONF"
+            sed -i -e '/^mld_ap=/d' "$HOSTAPD_CONF"
             chmod 600 "$HOSTAPD_CONF"
-            effective_std=6
-            if ! start_hostapd; then
+        fi
+        if ! pid_alive "$HOSTAPD_PID" && ! start_hostapd; then
+            if grep -q '^ieee80211be=1$' "$HOSTAPD_CONF"; then
+                {
+                    printf '%s hostapd failed with 802.11be; retrying without EHT\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')"
+                    tail -n 5 "$HOSTAPD_LOG" 2>/dev/null || true
+                } >> "$FALLBACK_LOG" 2>/dev/null || true
+                reset_iface_down __ap
+                sed -i -e '/^ieee80211be=/d' -e '/^eht_/d' "$HOSTAPD_CONF"
+                chmod 600 "$HOSTAPD_CONF"
+                effective_std=6
+                if ! start_hostapd; then
+                    tail -n 5 "$HOSTAPD_LOG" >&2 2>/dev/null || true
+                    abort_start "hostapd failed to start"
+                fi
+            else
                 tail -n 5 "$HOSTAPD_LOG" >&2 2>/dev/null || true
                 abort_start "hostapd failed to start"
             fi
-        else
-            tail -n 5 "$HOSTAPD_LOG" >&2 2>/dev/null || true
-            abort_start "hostapd failed to start"
         fi
     fi
     # Wait briefly for hostapd to bring the AP up before assigning IPv4 and starting dnsmasq.
