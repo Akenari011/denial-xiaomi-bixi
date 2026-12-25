@@ -226,8 +226,7 @@ write_hostapd_conf() {
             "ctrl_interface=$RUN_DIR/hostapd" \
             "ssid=$ssid" \
             "utf8_ssid=1" \
-            "wmm_enabled=1" \
-            "noscan=1"
+            "wmm_enabled=1"
         # hostapd rejects country_code=00 and ieee80211d=1 without a country.
         if [ "$country" != "00" ]; then
             printf '%s\n' "country_code=$country" "ieee80211d=1"
