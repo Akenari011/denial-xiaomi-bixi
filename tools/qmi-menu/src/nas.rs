@@ -573,6 +573,57 @@ impl RfBandEntry {
     }
 }
 
+/// 3GPP TS 38.104 Table 5.4.2.1-1: convert NR-ARFCN to center frequency in MHz.
+pub fn nr_arfcn_to_mhz(arfcn: u32) -> Option<f64> {
+    match arfcn {
+        0..=599_999 => Some(f64::from(arfcn) * 0.005),
+        600_000..=2_016_666 => Some(3000.0 + f64::from(arfcn - 600_000) * 0.015),
+        2_016_667..=3_279_165 => Some(24250.08 + f64::from(arfcn - 2_016_667) * 0.060),
+        _ => None,
+    }
+}
+
+/// Infer the common NR5G operating band label from downlink center frequency (MHz).
+pub fn infer_nr_band(freq_mhz: f64) -> &'static str {
+    if (3300.0..=3800.0).contains(&freq_mhz) {
+        "n78"
+    } else if (3800.0..=4200.0).contains(&freq_mhz) {
+        "n77"
+    } else if (4400.0..=5000.0).contains(&freq_mhz) {
+        "n79"
+    } else if (2496.0..=2690.0).contains(&freq_mhz) {
+        "n41"
+    } else if (2300.0..=2400.0).contains(&freq_mhz) {
+        "n40"
+    } else if (2110.0..=2170.0).contains(&freq_mhz) {
+        "n1"
+    } else if (1805.0..=1880.0).contains(&freq_mhz) {
+        "n3"
+    } else if (1930.0..=1990.0).contains(&freq_mhz) {
+        "n2"
+    } else if (1880.0..=1920.0).contains(&freq_mhz) {
+        "n39"
+    } else if (758.0..=803.0).contains(&freq_mhz) {
+        "n28"
+    } else if (728.0..=746.0).contains(&freq_mhz) {
+        "n12"
+    } else if (869.0..=894.0).contains(&freq_mhz) {
+        "n5"
+    } else if (925.0..=960.0).contains(&freq_mhz) {
+        "n8"
+    } else if (1427.0..=1518.0).contains(&freq_mhz) {
+        "n75"
+    } else if (24250.0..=27500.0).contains(&freq_mhz) {
+        "n258"
+    } else if (27500.0..=28350.0).contains(&freq_mhz) {
+        "n261"
+    } else if (37000.0..=40000.0).contains(&freq_mhz) {
+        "n260"
+    } else {
+        "NR"
+    }
+}
+
 /// Aggregate carrier count and total downlink bandwidth summary.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CarrierSummary {
@@ -2520,6 +2571,27 @@ mod tests {
         assert!(nr_cell_lock_pci_request(633984, 100, 25, 78).is_err());
         assert!(nr_cell_lock_pci_request(633984, 100, 30, 0).is_err());
         assert!(nr_cell_lock_arfcn_request(633984, 99).is_err());
+    }
+
+    #[test]
+    fn converts_nr_arfcn_to_mhz_and_infers_band() {
+        let f627 = nr_arfcn_to_mhz(627264).unwrap();
+        assert!((f627 - 3408.96).abs() < 0.001, "got {f627}");
+        assert_eq!(infer_nr_band(f627), "n78");
+
+        let f633 = nr_arfcn_to_mhz(633984).unwrap();
+        assert!((f633 - 3509.76).abs() < 0.001, "got {f633}");
+        assert_eq!(infer_nr_band(f633), "n78");
+
+        let f504 = nr_arfcn_to_mhz(504990).unwrap();
+        assert!((f504 - 2524.95).abs() < 0.001, "got {f504}");
+        assert_eq!(infer_nr_band(f504), "n41");
+
+        let f155 = nr_arfcn_to_mhz(155570).unwrap();
+        assert!((f155 - 777.85).abs() < 0.001, "got {f155}");
+        assert_eq!(infer_nr_band(f155), "n28");
+
+        assert_eq!(nr_arfcn_to_mhz(9_999_999), None);
     }
 
     #[test]

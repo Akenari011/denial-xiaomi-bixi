@@ -29,6 +29,35 @@ pub struct CellDisplaySummary {
     pub from_fallback: bool,
 }
 
+/// Unified carrier row fusing 0x0031 (RF bands), 0x00AC (LTE CA), and 0x00D2 (NR serving ARFCNs).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CarrierRow {
+    pub role: String,
+    pub rat: String,
+    pub band: String,
+    pub bandwidth: Option<String>,
+    pub arfcn: Option<u32>,
+    pub freq_mhz: Option<f64>,
+    pub pci: Option<u16>,
+    pub state: Option<String>,
+}
+
+fn short_rat_label(radio: u8) -> &'static str {
+    match radio {
+        nas::RADIO_5GNR => "NR",
+        nas::RADIO_LTE => "LTE",
+        other => nas::radio_name(other),
+    }
+}
+
+fn strip_rat_prefix(s: &str) -> &str {
+    s.strip_prefix("NR ")
+        .or_else(|| s.strip_prefix("LTE "))
+        .or_else(|| s.strip_prefix("WCDMA "))
+        .or_else(|| s.strip_prefix("GSM "))
+        .unwrap_or(s)
+}
+
 /// Complete live network diagnostic snapshot.
 #[derive(Clone, Debug)]
 pub struct NetworkSnapshot {
@@ -137,6 +166,134 @@ impl NetworkSnapshot {
 
         out.from_fallback = used_fallback;
         out
+    }
+
+    /// Deduplicated list of all active/serving carriers (`PCC`, `SCC1`, `SCC2`, ...)
+    /// combining `0x0031` (RF Band Info), `0x00AC` (LTE CA Info), and `0x00D2` (NR serving ARFCNs).
+    pub fn effective_carriers(&self) -> Vec<CarrierRow> {
+        let cell_sum = self.effective_cell_summary();
+        let mut rows: Vec<CarrierRow> = Vec::new();
+
+        // 1) RF Band Info (0x0031): primary + secondary entries with bandwidth when available.
+        for (idx, b) in self.rf_bands.iter().enumerate() {
+            let rat = short_rat_label(b.radio).to_owned();
+            let band = strip_rat_prefix(&b.band_name).to_owned();
+            let bandwidth = b
+                .bandwidth
+                .map(|bw| strip_rat_prefix(crate::bands::dl_bandwidth_name(bw)).to_owned());
+            let freq_mhz = if b.radio == nas::RADIO_5GNR {
+                nas::nr_arfcn_to_mhz(b.channel)
+            } else {
+                None
+            };
+            let pci = if idx == 0 {
+                if b.radio == nas::RADIO_5GNR {
+                    self.cell_location.as_ref().and_then(|c| c.nr5g.as_ref()).map(|n| n.pci).or(cell_sum.pci)
+                } else if b.radio == nas::RADIO_LTE {
+                    self.cell_location.as_ref().and_then(|c| c.lte.as_ref()).map(|l| l.pci).or(cell_sum.pci)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            rows.push(CarrierRow {
+                role: String::new(),
+                rat,
+                band,
+                bandwidth,
+                arfcn: Some(b.channel),
+                freq_mhz,
+                pci,
+                state: None,
+            });
+        }
+
+        // 2) LTE Cphy CA Info (0x00AC): enrich matching LTE carriers or append missing ones.
+        if let Some(ref ca) = self.lte_ca_info {
+            if let Some(ref p) = ca.pcell {
+                let p_ch = u32::from(p.rx_channel);
+                let bw = strip_rat_prefix(p.bandwidth_name()).to_owned();
+                if let Some(existing) = rows.iter_mut().find(|r| r.rat == "LTE" && r.arfcn == Some(p_ch)) {
+                    if existing.pci.is_none() {
+                        existing.pci = Some(p.pci);
+                    }
+                    if existing.bandwidth.is_none() && bw != "-" {
+                        existing.bandwidth = Some(bw);
+                    }
+                } else {
+                    rows.push(CarrierRow {
+                        role: String::new(),
+                        rat: "LTE".to_owned(),
+                        band: strip_rat_prefix(&p.band_name).to_owned(),
+                        bandwidth: (bw != "-").then_some(bw),
+                        arfcn: Some(p_ch),
+                        freq_mhz: None,
+                        pci: Some(p.pci),
+                        state: None,
+                    });
+                }
+            }
+            for sc in &ca.scells {
+                let sc_ch = u32::from(sc.rx_channel);
+                let bw = strip_rat_prefix(sc.bandwidth_name()).to_owned();
+                let st = nas::scell_state_name(sc.state).to_owned();
+                if let Some(existing) = rows.iter_mut().find(|r| r.rat == "LTE" && r.arfcn == Some(sc_ch)) {
+                    if existing.pci.is_none() {
+                        existing.pci = Some(sc.pci);
+                    }
+                    if existing.bandwidth.is_none() && bw != "-" {
+                        existing.bandwidth = Some(bw);
+                    }
+                    existing.state = Some(st);
+                } else {
+                    rows.push(CarrierRow {
+                        role: String::new(),
+                        rat: "LTE".to_owned(),
+                        band: strip_rat_prefix(&sc.band_name).to_owned(),
+                        bandwidth: (bw != "-").then_some(bw),
+                        arfcn: Some(sc_ch),
+                        freq_mhz: None,
+                        pci: Some(sc.pci),
+                        state: Some(st),
+                    });
+                }
+            }
+        }
+
+        // 3) NR Serving ARFCN list (0x00D2 TLV 0x1C): append any NR-CA carriers absent from 0x0031.
+        if let Some(srv) = self.arfcn_list.as_ref().and_then(|a| a.nr_serving.as_ref()) {
+            for &arfcn in srv {
+                if let Some(existing) = rows.iter_mut().find(|r| r.rat == "NR" && r.arfcn == Some(arfcn)) {
+                    if existing.freq_mhz.is_none() {
+                        existing.freq_mhz = nas::nr_arfcn_to_mhz(arfcn);
+                    }
+                    continue;
+                }
+                let freq_mhz = nas::nr_arfcn_to_mhz(arfcn);
+                let band = freq_mhz.map(nas::infer_nr_band).unwrap_or("NR").to_owned();
+                let is_pcc = rows.is_empty();
+                rows.push(CarrierRow {
+                    role: String::new(),
+                    rat: "NR".to_owned(),
+                    band,
+                    bandwidth: None,
+                    arfcn: Some(arfcn),
+                    freq_mhz,
+                    pci: if is_pcc { cell_sum.pci } else { None },
+                    state: None,
+                });
+            }
+        }
+
+        for (idx, r) in rows.iter_mut().enumerate() {
+            r.role = if idx == 0 {
+                "PCC".to_owned()
+            } else {
+                format!("SCC{idx}")
+            };
+        }
+        rows
     }
 }
 
@@ -259,6 +416,20 @@ pub fn format_snapshot(snap: &NetworkSnapshot) -> String {
                 b.band_enum,
                 b.channel,
                 b.bandwidth_name()
+            ));
+        }
+    }
+    let eff_carriers = snap.effective_carriers();
+    if eff_carriers.len() > snap.rf_bands.len() {
+        s.push_str("\n--- Effective Carriers (0x0031/0x00AC/0x00D2) ---\n");
+        for c in &eff_carriers {
+            let freq = c.freq_mhz.map_or(String::new(), |f| format!("  {f:.2} MHz"));
+            let pci = c.pci.map_or(String::new(), |p| format!("  PCI={p}"));
+            let bw = c.bandwidth.as_deref().unwrap_or("-");
+            let ch = c.arfcn.map_or("-".into(), |a| a.to_string());
+            s.push_str(&format!(
+                "  [{:<4}] {} {}  CH={ch}{freq}  BW={bw}{pci}\n",
+                c.role, c.rat, c.band
             ));
         }
     }
@@ -1130,5 +1301,82 @@ mod tests {
         assert!(summary.from_fallback);
         let text = format_snapshot(&snap);
         assert!(text.contains("Cell Fallback   : ARFCN=633984  TAC=123456  CID=0x55aa"));
+    }
+
+    #[test]
+    fn effective_carriers_fuses_nr_ca_from_arfcn_list() {
+        let snap = NetworkSnapshot {
+            timestamp_unix: 1_766_000_000,
+            host_info: HostSystemInfo::default(),
+            device_info: None,
+            operating_mode: Some(0),
+            serving: ServingSystem {
+                registration: 1,
+                cs_attach: 2,
+                ps_attach: 1,
+                selected_network: 2,
+                radios: vec![nas::RADIO_5GNR],
+                roaming: Some(false),
+                mcc: Some(460),
+                mnc: Some(1),
+                operator_name: Some("China Unicom".to_owned()),
+                lac: None,
+                cell_id: Some(0x100),
+                lte_tac: Some(200),
+                service_status: Some(2),
+                service_capability: Some(2),
+            },
+            system_info: None,
+            rf_bands: vec![RfBandEntry {
+                radio: nas::RADIO_5GNR,
+                band_enum: 269,
+                band_name: "NR n78".to_owned(),
+                channel: 633984,
+                bandwidth: Some(17), // NR 100 MHz
+            }],
+            lte_ca_info: None,
+            arfcn_list: Some(ArfcnList {
+                lte_rrc: None,
+                nr_rrc: Some(1),
+                nr_serving: Some(vec![633984, 627264]),
+                nr_neighbor: None,
+            }),
+            wds_info: None,
+            diag_state: None,
+            signal: None,
+            cell_location: Some(CellLocationInfo {
+                nr5g: Some(nas::Nr5gCellInfo {
+                    mcc: "460".to_owned(),
+                    mnc: "01".to_owned(),
+                    tac: 200,
+                    global_cell_id: 0x100,
+                    pci: 331,
+                    arfcn: Some(633984),
+                    rsrq_raw: -110,
+                    rsrp_raw: -900,
+                    snr_raw: 180,
+                }),
+                ..CellLocationInfo::default()
+            }),
+            prefs: None,
+            warnings: Vec::new(),
+        };
+        let rows = snap.effective_carriers();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].role, "PCC");
+        assert_eq!(rows[0].rat, "NR");
+        assert_eq!(rows[0].band, "n78");
+        assert_eq!(rows[0].bandwidth.as_deref(), Some("100 MHz"));
+        assert_eq!(rows[0].arfcn, Some(633984));
+        assert_eq!(rows[0].pci, Some(331));
+        assert!((rows[0].freq_mhz.unwrap() - 3509.76).abs() < 0.001);
+        assert_eq!(rows[1].role, "SCC1");
+        assert_eq!(rows[1].rat, "NR");
+        assert_eq!(rows[1].band, "n78");
+        assert_eq!(rows[1].arfcn, Some(627264));
+        assert!((rows[1].freq_mhz.unwrap() - 3408.96).abs() < 0.001);
+        assert_eq!(rows[1].pci, None);
+        let text = format_snapshot(&snap);
+        assert!(text.contains("[SCC1] NR n78  CH=627264  3408.96 MHz"));
     }
 }

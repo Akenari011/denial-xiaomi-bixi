@@ -924,15 +924,31 @@ impl QmiApp {
                         }
                     }
                     self.cell_loc_cached = used_cache;
-                    let warn_cnt = snap.warnings.len();
+                    let fb = snap.effective_cell_summary();
+                    let has_cell_fallback = fb.arfcn.is_some() || fb.tac.is_some() || fb.cell_id.is_some();
+                    let actionable_warns = snap
+                        .warnings
+                        .iter()
+                        .filter(|w| {
+                            let is_idle_0043 = snap.serving.registration == 1
+                                && has_cell_fallback
+                                && w.contains("NAS cell location")
+                                && (w.contains("NoNetworkFound") || w.contains("0x000d"));
+                            !is_idle_0043
+                        })
+                        .count();
                     self.snapshot = Some(snap);
-                    if warn_cnt > 0 {
+                    let ts = format_hms_local();
+                    if actionable_warns > 0 {
                         self.set_ok(match lang {
-                            Lang::Zh => format!("实时网络已更新（{warn_cnt} 条告警，见底部）"),
-                            Lang::En => format!("Live updated ({warn_cnt} warning(s), see below)"),
+                            Lang::Zh => format!("实时网络已更新  {ts}（{actionable_warns} 条提示）"),
+                            Lang::En => format!("Live updated  {ts} ({actionable_warns} notice(s))"),
                         });
                     } else {
-                        self.set_ok(tr(lang, "实时网络已更新", "Live network updated"));
+                        self.set_ok(match lang {
+                            Lang::Zh => format!("实时网络已更新  {ts}"),
+                            Lang::En => format!("Live updated  {ts}"),
+                        });
                     }
                 }
                 WorkerEvent::Snapshot(Err(e)) => {
@@ -1381,12 +1397,14 @@ impl QmiApp {
                         .map(|r| nas::lte_rrc_state_name(r).to_owned())
                 })
                 .unwrap_or_else(|| "-".to_owned());
+            let carriers = snap.effective_carriers();
             let ca_s = if let Some(nr_cc) = snap.arfcn_list.as_ref().map(|a| a.nr_ca_count()).filter(|&n| n >= 2) {
                 match lang {
                     Lang::Zh => format!("NR-CA {nr_cc} 载波"),
                     Lang::En => format!("NR-CA {nr_cc} CC"),
                 }
-            } else if ca_summary.count > 0 {
+            } else if ca_summary.count > 0 || !carriers.is_empty() {
+                let cnt = ca_summary.count.max(carriers.len());
                 let bw_txt = if ca_summary.known_bw_count > 0 {
                     if (ca_summary.total_mhz - ca_summary.total_mhz.round()).abs() < 0.05 {
                         format!(" · {:.0} MHz", ca_summary.total_mhz)
@@ -1397,8 +1415,8 @@ impl QmiApp {
                     String::new()
                 };
                 match lang {
-                    Lang::Zh => format!("{} 载波{bw_txt}", ca_summary.count),
-                    Lang::En => format!("{} CC{bw_txt}", ca_summary.count),
+                    Lang::Zh => format!("{cnt} 载波{bw_txt}"),
+                    Lang::En => format!("{cnt} CC{bw_txt}"),
                 }
             } else {
                 "-".to_owned()
@@ -1423,16 +1441,12 @@ impl QmiApp {
                 m3_grid_cell(ui, tr(lang, "CA 载波", "Carriers"), &ca_s, gw);
             });
 
-            if !snap.rf_bands.is_empty() {
+            if !carriers.is_empty() {
                 ui.add_space(10.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-                    for (idx, b) in snap.rf_bands.iter().enumerate() {
-                        let role = if idx == 0 { "PCC".to_owned() } else { format!("SCC{idx}") };
-                        let c = if idx == 0 { ACCENT } else { OK_COLOR };
-                        m3_badge(ui, &format!("{role} {} · {}", b.band_name, b.bandwidth_name()), c);
-                    }
-                });
+                for row in &carriers {
+                    m3_carrier_row(ui, row, inner_w);
+                    ui.add_space(6.0);
+                }
             }
         });
 
@@ -2834,6 +2848,79 @@ fn kv_row(ui: &mut egui::Ui, key: &str, val: &str) {
             },
         );
     }
+}
+
+fn format_hms_local() -> String {
+    let now = unsafe { libc::time(std::ptr::null_mut()) };
+    if now >= 0 {
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        if !unsafe { libc::localtime_r(&now, &mut tm) }.is_null() {
+            return format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec);
+        }
+    }
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format!("{:02}:{:02}:{:02}", (secs / 3600) % 24, (secs / 60) % 60, secs % 60)
+}
+
+fn m3_carrier_row(ui: &mut egui::Ui, row: &modem::CarrierRow, parent_inner_w: f32) {
+    let row_inner_w = (parent_inner_w - 22.0).max(120.0);
+    let is_pcc = row.role == "PCC";
+    let role_col = if is_pcc { ACCENT } else { OK_COLOR };
+    let title = if row.band.eq_ignore_ascii_case(&row.rat) {
+        row.band.clone()
+    } else {
+        format!("{} {}", row.rat, row.band)
+    };
+    let mut meta = Vec::new();
+    if let Some(a) = row.arfcn {
+        meta.push(format!("ARFCN {a}"));
+    }
+    if let Some(f) = row.freq_mhz {
+        meta.push(format!("{f:.2} MHz"));
+    }
+    if let Some(p) = row.pci {
+        meta.push(format!("PCI {p}"));
+    }
+    egui::Frame::new()
+        .fill(TILE_BG)
+        .stroke(Stroke::new(1.0_f32, CARD_BORDER))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(egui::Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_min_width(row_inner_w);
+            ui.set_width(row_inner_w);
+            ui.set_max_width(row_inner_w);
+            ui.spacing_mut().item_spacing.y = 4.0;
+            ui.allocate_ui_with_layout(
+                Vec2::new(row_inner_w, 0.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.set_min_width(row_inner_w);
+                    ui.set_max_width(row_inner_w);
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    m3_badge(ui, &row.role, role_col);
+                    ui.add(egui::Label::new(RichText::new(&title).size(13.0).strong().color(TEXT_PRIMARY)).truncate());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        if let Some(ref st) = row.state {
+                            m3_badge(ui, st, TEXT_DIM);
+                        }
+                        if let Some(ref bw) = row.bandwidth {
+                            m3_badge(ui, bw, role_col);
+                        }
+                    });
+                },
+            );
+            if !meta.is_empty() {
+                ui.add(
+                    egui::Label::new(RichText::new(meta.join(" · ")).size(11.0).monospace().color(TEXT_MUTED))
+                        .wrap(),
+                );
+            }
+        });
 }
 
 fn m3_badge(ui: &mut egui::Ui, text: &str, color: Color32) {
