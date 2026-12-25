@@ -288,7 +288,9 @@ write_hostapd_conf() {
                     "channel=5" \
                     "ieee80211ax=1" \
                     "he_oper_chwidth=1" \
-                    "he_oper_centr_freq_seg0_idx=7"
+                    "he_oper_centr_freq_seg0_idx=7" \
+                    "he_6ghz_reg_pwr_type=0" \
+                    "fils_discovery_max_interval=20"
                 if [ "$std" -ge 7 ]; then
                     printf '%s\n' \
                         "ieee80211be=1" \
@@ -392,12 +394,13 @@ setup_nft() {
 table inet bixi_hotspot {
     chain forward {
         type filter hook forward priority 0; policy accept;
-        iifname "$IFACE" oifname "$UPLINK" accept
-        iifname "$UPLINK" oifname "$IFACE" ct state established,related accept
+        tcp flags syn / syn,rst tcp option maxseg size set rt mtu
+        iifname "$IFACE" accept
+        oifname "$IFACE" ct state established,related accept
     }
     chain postrouting {
         type nat hook postrouting priority 100; policy accept;
-        ip saddr $NET oifname "$UPLINK" masquerade
+        ip saddr $NET oifname != "$IFACE" masquerade
     }
 }
 EOF
