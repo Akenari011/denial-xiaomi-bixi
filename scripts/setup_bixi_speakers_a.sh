@@ -171,7 +171,8 @@ do_rollback() {
                     ;;
                 FILE)
                     mkdir -p "$(dirname "$abs")"
-                    cp -a "$bdir/files/$extra" "$abs"
+                    rm -f "$abs"
+                    cp -a --remove-destination "$bdir/files/$extra" "$abs"
                     echo "  restored file: $abs"
                     ;;
                 *)
