@@ -1005,7 +1005,17 @@ impl ModemSession {
     }
 
     pub fn apply_update(&self, update: &SelectionUpdate) -> Result<(), Error> {
-        let prefer_ext_lte = if update.ext_lte_band_pref.is_some() {
+        self.apply_update_with_prefer_ext(update, false)
+    }
+
+    /// Like `apply_update`, but `prefer_ext_lte` forces extended LTE TLV 0x24
+    /// even when all selected bands fit in 1..=64 (with legacy fallback).
+    pub fn apply_update_with_prefer_ext(
+        &self,
+        update: &SelectionUpdate,
+        prefer_ext_lte: bool,
+    ) -> Result<(), Error> {
+        let prefer_ext_lte = prefer_ext_lte || if update.ext_lte_band_pref.is_some() {
             nas::get_selection_preferences(&self.nas)
                 .map(|p| p.ext_lte_band_pref.is_some())
                 .unwrap_or(false)
@@ -1017,6 +1027,18 @@ impl ModemSession {
             false
         };
         nas::set_selection_preferences_ext(&self.nas, update, prefer_ext_lte)
+    }
+
+    pub fn network_scan(&self, rat: nas::PlmnScanRat) -> Result<Vec<nas::ScannedPlmn>, Error> {
+        nas::network_scan(&self.nas, rat)
+    }
+
+    pub fn set_network_selection(
+        &self,
+        selection: &nas::NetworkSelection,
+        permanent: bool,
+    ) -> Result<(), Error> {
+        nas::set_network_selection(&self.nas, selection, permanent)
     }
 
     pub fn query_lte_cell_lock(&self) -> Result<nas::LteCellLockState, Error> {

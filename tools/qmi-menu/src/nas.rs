@@ -17,6 +17,7 @@ use crate::qmi::{
 pub const GET_RF_BAND_INFO: u16 = 0x0031;
 pub const SET_SYSTEM_SELECTION_PREFERENCE: u16 = 0x0033;
 pub const GET_SYSTEM_SELECTION_PREFERENCE: u16 = 0x0034;
+pub const NETWORK_SCAN: u16 = 0x0021;
 pub const GET_CELL_LOCATION_INFO: u16 = 0x0043;
 pub const BIND_SUBSCRIPTION: u16 = 0x0045;
 pub const GET_SERVING_SYSTEM: u16 = 0x0024;
@@ -41,6 +42,8 @@ pub const SUBSCRIPTION_PRIMARY: u8 = 0;
 pub const SUBSCRIPTION_SECONDARY: u8 = 1;
 
 const TIMEOUT: Duration = Duration::from_secs(8);
+/// NAS Network Scan (0x0021) can take tens of seconds on NR/LTE discovery.
+const NETWORK_SCAN_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub const RADIO_GSM: u8 = 4;
 pub const RADIO_UMTS: u8 = 5;
@@ -1968,6 +1971,464 @@ pub fn set_selection_preferences_ext(
 }
 
 // ---------------------------------------------------------------------------
+// Network Scan (0x0021) and Network Selection Preference (SSP TLV 0x16 / 0x1A)
+// Wire layouts verified against libqmi qmi-service-nas.json / qmi-enums-nas.h.
+// ---------------------------------------------------------------------------
+
+/// Network status bit flags in Network Scan output TLV 0x10 (`QmiNasNetworkStatus`).
+pub const NETWORK_STATUS_CURRENT_SERVING: u8 = 0x01;
+pub const NETWORK_STATUS_AVAILABLE: u8 = 0x02;
+pub const NETWORK_STATUS_HOME: u8 = 0x04;
+pub const NETWORK_STATUS_ROAMING: u8 = 0x08;
+pub const NETWORK_STATUS_FORBIDDEN: u8 = 0x10;
+pub const NETWORK_STATUS_NOT_FORBIDDEN: u8 = 0x20;
+pub const NETWORK_STATUS_PREFERRED: u8 = 0x40;
+
+/// Network Scan request TLV 0x10 network type mask values.
+pub const SCAN_TYPE_LTE: u8 = 0x04;
+pub const SCAN_TYPE_NR: u8 = 0x40;
+pub const SCAN_TYPE_AUTO_RETRY: u8 = 0x44;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlmnScanRat {
+    Auto,
+    Nr,
+    Lte,
+}
+
+impl PlmnScanRat {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "nr" | "5g" | "nr5g" => Some(Self::Nr),
+            "lte" | "4g" => Some(Self::Lte),
+            _ => None,
+        }
+    }
+
+    pub fn network_type(self) -> u8 {
+        match self {
+            Self::Auto | Self::Lte => SCAN_TYPE_LTE,
+            Self::Nr => SCAN_TYPE_NR,
+        }
+    }
+
+    pub fn retry_network_type(self) -> Option<u8> {
+        match self {
+            Self::Auto => Some(SCAN_TYPE_AUTO_RETRY),
+            Self::Nr | Self::Lte => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Nr => "nr",
+            Self::Lte => "lte",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScannedPlmn {
+    pub mcc: u16,
+    pub mnc: u16,
+    pub pcs: bool,
+    pub current: bool,
+    pub home: bool,
+    pub roaming: bool,
+    pub forbidden: bool,
+    pub preferred: bool,
+    pub has_5g: bool,
+    pub has_4g: bool,
+    pub desc: String,
+}
+
+impl ScannedPlmn {
+    pub fn mcc_str(&self) -> String {
+        format!("{:03}", self.mcc)
+    }
+
+    pub fn mnc_str(&self) -> String {
+        if self.pcs {
+            format!("{:03}", self.mnc)
+        } else {
+            format!("{:02}", self.mnc)
+        }
+    }
+
+    pub fn plmn_str(&self) -> String {
+        format!("{}-{}", self.mcc_str(), self.mnc_str())
+    }
+
+    pub fn rat_label(&self) -> &'static str {
+        match (self.has_5g, self.has_4g) {
+            (true, false) => "5G",
+            (false, true) => "4G",
+            _ => "5G/4G",
+        }
+    }
+
+    pub fn display_name(&self) -> String {
+        if !self.desc.trim().is_empty() {
+            return self.desc.trim().to_owned();
+        }
+        if self.mcc == 460 {
+            return decode_plmn_name_ascii(self.mcc, self.mnc, &[]);
+        }
+        self.plmn_str()
+    }
+
+    fn status_flags_label(&self) -> String {
+        let mut tags = Vec::new();
+        if self.current {
+            tags.push("current");
+        }
+        if self.home {
+            tags.push("home");
+        }
+        if self.roaming {
+            tags.push("roaming");
+        }
+        if self.forbidden {
+            tags.push("forbidden");
+        }
+        if self.preferred {
+            tags.push("preferred");
+        }
+        if tags.is_empty() {
+            "available".to_owned()
+        } else {
+            tags.join(",")
+        }
+    }
+}
+
+/// Sort PLMNs: current serving -> non-forbidden -> home -> preferred -> MCC -> MNC.
+pub fn sort_scanned_plmns(items: &mut [ScannedPlmn]) {
+    items.sort_by(|a, b| {
+        b.current
+            .cmp(&a.current)
+            .then(a.forbidden.cmp(&b.forbidden))
+            .then(b.home.cmp(&a.home))
+            .then(b.preferred.cmp(&a.preferred))
+            .then(a.mcc.cmp(&b.mcc))
+            .then(a.mnc.cmp(&b.mnc))
+    });
+}
+
+struct TlvCursor<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> TlvCursor<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let end = self.pos.checked_add(n)?;
+        if end > self.buf.len() {
+            return None;
+        }
+        let slice = &self.buf[self.pos..end];
+        self.pos = end;
+        Some(slice)
+    }
+
+    fn u8(&mut self) -> Option<u8> {
+        Some(self.take(1)?[0])
+    }
+
+    fn u16(&mut self) -> Option<u16> {
+        let b = self.take(2)?;
+        Some(u16::from_le_bytes([b[0], b[1]]))
+    }
+}
+
+/// Parse NAS Network Scan response TLVs 0x10 (network info), 0x11 (RAT list),
+/// and 0x12 (MNC PCS 3-digit include flag). Malformed tails are ignored safely.
+pub fn parse_network_scan(msg: &Message) -> Vec<ScannedPlmn> {
+    let mut items: Vec<ScannedPlmn> = Vec::new();
+
+    if let Some(tlv) = msg.tlv(0x10) {
+        let mut cur = TlvCursor::new(tlv);
+        if let Some(count) = cur.u16() {
+            for _ in 0..count {
+                let (Some(mcc), Some(mnc), Some(status), Some(dlen)) =
+                    (cur.u16(), cur.u16(), cur.u8(), cur.u8())
+                else {
+                    break;
+                };
+                let Some(desc_bytes) = cur.take(dlen as usize) else {
+                    break;
+                };
+                if mcc == 0 {
+                    continue;
+                }
+                let desc = String::from_utf8_lossy(desc_bytes)
+                    .trim_matches('\0')
+                    .trim()
+                    .to_owned();
+                if let Some(existing) = items.iter_mut().find(|it| it.mcc == mcc && it.mnc == mnc) {
+                    existing.current |= status & NETWORK_STATUS_CURRENT_SERVING != 0;
+                    existing.home |= status & NETWORK_STATUS_HOME != 0;
+                    existing.roaming |= status & NETWORK_STATUS_ROAMING != 0;
+                    existing.forbidden |= status & NETWORK_STATUS_FORBIDDEN != 0;
+                    existing.preferred |= status & NETWORK_STATUS_PREFERRED != 0;
+                    if existing.desc.is_empty() && !desc.is_empty() {
+                        existing.desc = desc;
+                    }
+                } else {
+                    items.push(ScannedPlmn {
+                        mcc,
+                        mnc,
+                        pcs: mnc >= 100,
+                        current: status & NETWORK_STATUS_CURRENT_SERVING != 0,
+                        home: status & NETWORK_STATUS_HOME != 0,
+                        roaming: status & NETWORK_STATUS_ROAMING != 0,
+                        forbidden: status & NETWORK_STATUS_FORBIDDEN != 0,
+                        preferred: status & NETWORK_STATUS_PREFERRED != 0,
+                        has_5g: false,
+                        has_4g: false,
+                        desc,
+                    });
+                }
+            }
+        }
+    }
+
+    if let Some(tlv) = msg.tlv(0x12) {
+        let mut cur = TlvCursor::new(tlv);
+        if let Some(count) = cur.u16() {
+            for _ in 0..count {
+                let (Some(mcc), Some(mnc), Some(inc)) = (cur.u16(), cur.u16(), cur.u8()) else {
+                    break;
+                };
+                for item in items.iter_mut().filter(|it| it.mcc == mcc && it.mnc == mnc) {
+                    item.pcs = inc != 0 || item.mnc >= 100;
+                }
+            }
+        }
+    }
+
+    if let Some(tlv) = msg.tlv(0x11) {
+        let mut cur = TlvCursor::new(tlv);
+        if let Some(count) = cur.u16() {
+            for _ in 0..count {
+                let (Some(mcc), Some(mnc), Some(radio)) = (cur.u16(), cur.u16(), cur.u8()) else {
+                    break;
+                };
+                for item in items.iter_mut().filter(|it| it.mcc == mcc && it.mnc == mnc) {
+                    if radio == RADIO_5GNR {
+                        item.has_5g = true;
+                    } else if radio == RADIO_LTE {
+                        item.has_4g = true;
+                    }
+                }
+            }
+        }
+    }
+
+    sort_scanned_plmns(&mut items);
+    items
+}
+
+/// Run NAS Network Scan (0x0021) with a 60s per-request timeout. `Auto` sends
+/// 0x04 first and retries with 0x44 on empty result or failure.
+pub fn network_scan(nas: &Client, rat: PlmnScanRat) -> Result<Vec<ScannedPlmn>, Error> {
+    let first = nas.call(
+        Message::request(NETWORK_SCAN).with(0x10, [rat.network_type()]),
+        NETWORK_SCAN_TIMEOUT,
+    );
+    let first_items = match &first {
+        Ok(reply) => parse_network_scan(reply),
+        Err(_) => Vec::new(),
+    };
+    if !first_items.is_empty() {
+        return Ok(first_items);
+    }
+    match rat.retry_network_type() {
+        Some(retry_mask) => {
+            let reply = nas.call(
+                Message::request(NETWORK_SCAN).with(0x10, [retry_mask]),
+                NETWORK_SCAN_TIMEOUT,
+            )?;
+            Ok(parse_network_scan(&reply))
+        }
+        None => match first {
+            Ok(_) => Ok(first_items),
+            Err(e) => Err(e),
+        },
+    }
+}
+
+/// Network selection preference for NAS Set SSP TLV 0x16 (mode 0 = auto, 1 = manual).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NetworkSelection {
+    Auto,
+    Manual { mcc: u16, mnc: u16, mnc_len: u8 },
+}
+
+impl NetworkSelection {
+    pub fn parse(mode: &str, mcc: Option<&str>, mnc: Option<&str>) -> Result<Self, Error> {
+        match mode.trim().to_ascii_lowercase().as_str() {
+            "auto" | "automatic" => {
+                if mcc.is_some() || mnc.is_some() {
+                    return Err(Error::InvalidInput(
+                        "plmn-select auto does not take <mcc> <mnc>".to_owned(),
+                    ));
+                }
+                Ok(Self::Auto)
+            }
+            "manual" => {
+                let mcc_s = mcc.ok_or_else(|| {
+                    Error::InvalidInput("plmn-select manual requires <mcc> <mnc>".to_owned())
+                })?;
+                let mnc_s = mnc.ok_or_else(|| {
+                    Error::InvalidInput("plmn-select manual requires <mcc> <mnc>".to_owned())
+                })?;
+                if mcc_s.len() != 3 || !mcc_s.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(Error::InvalidInput(format!(
+                        "MCC must be exactly 3 digits, got '{mcc_s}'"
+                    )));
+                }
+                if !(1..=3).contains(&mnc_s.len()) || !mnc_s.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(Error::InvalidInput(format!(
+                        "MNC must be 1..=3 digits, got '{mnc_s}'"
+                    )));
+                }
+                let mcc_num = mcc_s.parse::<u16>().unwrap_or(0);
+                let mnc_num = mnc_s.parse::<u16>().unwrap_or(0);
+                Ok(Self::Manual {
+                    mcc: mcc_num,
+                    mnc: mnc_num,
+                    mnc_len: mnc_s.len() as u8,
+                })
+            }
+            other => Err(Error::InvalidInput(format!(
+                "unknown network selection mode '{other}' (use auto|manual)"
+            ))),
+        }
+    }
+
+    /// Encode NAS Set System Selection Preference (0x0033) request.
+    /// Always includes TLV 0x17 duration (0x00 power-cycle default, 0x01 permanent).
+    pub fn to_message(&self, permanent: bool) -> Message {
+        let dur = if permanent { CHANGE_PERMANENT } else { CHANGE_POWER_CYCLE };
+        let mut msg = Message::request(SET_SYSTEM_SELECTION_PREFERENCE).with(0x17, [dur]);
+        match self {
+            Self::Auto => {
+                msg = msg.with(0x16, [0u8, 0, 0, 0, 0]);
+            }
+            Self::Manual { mcc, mnc, mnc_len } => {
+                let mcc_b = mcc.to_le_bytes();
+                let mnc_b = mnc.to_le_bytes();
+                msg = msg
+                    .with(0x16, [0x01, mcc_b[0], mcc_b[1], mnc_b[0], mnc_b[1]])
+                    .with(0x1a, [u8::from(*mnc_len == 3)]);
+            }
+        }
+        msg
+    }
+}
+
+pub fn set_network_selection(
+    nas: &Client,
+    selection: &NetworkSelection,
+    permanent: bool,
+) -> Result<(), Error> {
+    let msg = selection.to_message(permanent);
+    let summary = summarize_tlvs(&msg);
+    match nas.call(msg, TIMEOUT) {
+        Ok(_) => Ok(()),
+        Err(e) if e.is_no_effect() => Ok(()),
+        Err(e) => Err(e.with_context(format!("step=network-selection {summary}"))),
+    }
+}
+
+/// Return human-readable field mismatches between an update and read-back prefs.
+pub fn selection_update_mismatches(update: &SelectionUpdate, actual: &SelectionPreferences) -> Vec<String> {
+    let mut mismatches = Vec::new();
+    if let Some(want_mode) = update.mode_pref {
+        if actual.mode_pref != Some(want_mode) {
+            mismatches.push(format!("mode={:?} (want {want_mode:#06x})", actual.mode_pref));
+        }
+    }
+    if let Some(want_lte) = update.ext_lte_band_pref {
+        if actual.effective_lte_mask() != want_lte {
+            mismatches.push("LTE bands mismatch".to_owned());
+        }
+    }
+    if let Some(want_sa) = update.nr5g_sa_band_pref {
+        if actual.nr5g_sa_band_pref.unwrap_or([0; 8]) != want_sa {
+            mismatches.push("NR-SA bands mismatch".to_owned());
+        }
+    }
+    if let Some(want_nsa) = update.nr5g_nsa_band_pref {
+        if actual.nr5g_nsa_band_pref.unwrap_or([0; 8]) != want_nsa {
+            mismatches.push("NR-NSA bands mismatch".to_owned());
+        }
+    }
+    mismatches
+}
+
+pub fn escape_json_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+pub fn format_network_scan_json(items: &[ScannedPlmn]) -> String {
+    let mut out = format!("{{\"ok\":true,\"count\":{},\"items\":[", items.len());
+    for (i, it) in items.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&format!(
+            "{{\"mcc\":\"{}\",\"mnc\":\"{}\",\"plmn\":\"{}\",\"name\":\"{}\",\"rat\":\"{}\",\"current\":{},\"home\":{},\"roaming\":{},\"forbidden\":{},\"preferred\":{}}}",
+            it.mcc_str(),
+            it.mnc_str(),
+            it.plmn_str(),
+            escape_json_string(&it.display_name()),
+            it.rat_label(),
+            it.current,
+            it.home,
+            it.roaming,
+            it.forbidden,
+            it.preferred
+        ));
+    }
+    out.push_str("]}\n");
+    out
+}
+
+pub fn format_network_scan_text(items: &[ScannedPlmn]) -> String {
+    let mut out = format!("PLMN Scan    : {} network(s)\n", items.len());
+    for it in items {
+        out.push_str(&format!(
+            "  {:<9}  {:<6}  {:<20}  {}\n",
+            it.plmn_str(),
+            it.rat_label(),
+            it.display_name(),
+            it.status_flags_label()
+        ));
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
 // LTE Cell Lock (0x00D7 / 0x00D8) and NR5G Cell Lock (0x010E / 0x010F)
 // Wire layouts verified against Fronsipswu/qcom-band-menu qcom-bandlockd.
 // ---------------------------------------------------------------------------
@@ -2241,6 +2702,159 @@ pub fn clear_nr_cell_lock(nas: &Client) -> Result<bool, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn network_scan_constants_and_masks_match_spec() {
+        assert_eq!(NETWORK_SCAN, 0x0021);
+        assert_eq!(TIMEOUT, Duration::from_secs(8));
+        assert_eq!(NETWORK_SCAN_TIMEOUT, Duration::from_secs(60));
+        assert_eq!(PlmnScanRat::parse("auto"), Some(PlmnScanRat::Auto));
+        assert_eq!(PlmnScanRat::parse("nr"), Some(PlmnScanRat::Nr));
+        assert_eq!(PlmnScanRat::parse("lte"), Some(PlmnScanRat::Lte));
+        assert_eq!(PlmnScanRat::parse("gsm"), None);
+        assert_eq!(PlmnScanRat::Auto.network_type(), 0x04);
+        assert_eq!(PlmnScanRat::Auto.retry_network_type(), Some(0x44));
+        assert_eq!(PlmnScanRat::Nr.network_type(), 0x40);
+        assert_eq!(PlmnScanRat::Nr.retry_network_type(), None);
+        assert_eq!(PlmnScanRat::Lte.network_type(), 0x04);
+        assert_eq!(PlmnScanRat::Lte.retry_network_type(), None);
+    }
+
+    fn push_net_info(buf: &mut Vec<u8>, mcc: u16, mnc: u16, status: u8, desc: &[u8]) {
+        buf.extend_from_slice(&mcc.to_le_bytes());
+        buf.extend_from_slice(&mnc.to_le_bytes());
+        buf.push(status);
+        buf.push(desc.len() as u8);
+        buf.extend_from_slice(desc);
+    }
+
+    #[test]
+    fn parses_and_sorts_network_scan_tlvs() {
+        let mut net = Vec::new();
+        net.extend_from_slice(&6u16.to_le_bytes());
+        push_net_info(&mut net, 310, 26, NETWORK_STATUS_AVAILABLE, b"T-Mobile");
+        push_net_info(&mut net, 310, 410, NETWORK_STATUS_FORBIDDEN, b"AT&T Forbidden");
+        push_net_info(&mut net, 310, 410, NETWORK_STATUS_FORBIDDEN | NETWORK_STATUS_HOME, b"");
+        push_net_info(&mut net, 310, 120, NETWORK_STATUS_HOME | NETWORK_STATUS_PREFERRED, b"Preferred");
+        push_net_info(&mut net, 310, 260, NETWORK_STATUS_CURRENT_SERVING | NETWORK_STATUS_ROAMING, b"Current\"Op");
+        push_net_info(&mut net, 0, 1, NETWORK_STATUS_AVAILABLE, b"Invalid MCC zero");
+
+        let mut rat = Vec::new();
+        rat.extend_from_slice(&4u16.to_le_bytes());
+        for (mcc, mnc, radio) in [
+            (310u16, 26u16, RADIO_LTE),
+            (310, 410, RADIO_5GNR),
+            (310, 120, RADIO_LTE),
+            (310, 120, RADIO_5GNR),
+        ] {
+            rat.extend_from_slice(&mcc.to_le_bytes());
+            rat.extend_from_slice(&mnc.to_le_bytes());
+            rat.push(radio);
+        }
+
+        let mut pcs = Vec::new();
+        pcs.extend_from_slice(&2u16.to_le_bytes());
+        for (mcc, mnc, flag) in [(310u16, 410u16, 0u8), (310, 26, 1u8)] {
+            pcs.extend_from_slice(&mcc.to_le_bytes());
+            pcs.extend_from_slice(&mnc.to_le_bytes());
+            pcs.push(flag);
+        }
+
+        let msg = Message::response(1, NETWORK_SCAN)
+            .with_ok_result()
+            .with(0x10, net)
+            .with(0x11, rat)
+            .with(0x12, pcs);
+        let items = parse_network_scan(&msg);
+        assert_eq!(items.len(), 4, "MCC 0 skipped and duplicates merged");
+
+        assert_eq!(items[0].plmn_str(), "310-260");
+        assert!(items[0].current && items[0].roaming);
+        assert_eq!(items[1].mnc, 120);
+        assert!(items[1].preferred && items[1].home && items[1].has_5g && items[1].has_4g);
+        assert_eq!(items[1].rat_label(), "5G/4G");
+        assert_eq!(items[2].mnc, 26);
+        assert!(items[2].pcs, "0x12 PCS flag sets 3-digit MNC format");
+        assert_eq!(items[2].mnc_str(), "026");
+        assert!(items[2].has_4g && !items[2].has_5g);
+        assert_eq!(items[2].rat_label(), "4G");
+        assert_eq!(items[3].mnc, 410);
+        assert!(items[3].forbidden, "forbidden flag merged from duplicate entry");
+        assert!(items[3].pcs, "mnc>=100 always uses 3-digit MNC format (matches C reference)");
+
+        let json = format_network_scan_json(&items);
+        assert!(json.starts_with("{\"ok\":true,\"count\":4,\"items\":[{\"mcc\":\"310\""));
+        assert_eq!(json.lines().count(), 1);
+        assert!(json.contains("Current\\\"Op"), "quotes escaped in JSON name");
+        let ctrl = char::from(1u8);
+        assert_eq!(escape_json_string(&format!("a\\b\n\t{ctrl}")), "a\\\\b\\n\\t\\u0001");
+
+        let text = format_network_scan_text(&items);
+        assert!(text.contains("PLMN Scan    : 4 network(s)"));
+
+        let bad = Message::response(1, NETWORK_SCAN).with(0x10, [0x04, 0x00, 0x34, 0x01]);
+        assert!(parse_network_scan(&bad).is_empty());
+        let bad2 = Message::response(1, NETWORK_SCAN).with(0x10, [0x01, 0x00, 0x34, 0x01, 0x02, 0x01]);
+        assert!(parse_network_scan(&bad2).is_empty());
+    }
+
+    #[test]
+    fn encodes_network_selection_0033_requests() {
+        let auto = NetworkSelection::parse("auto", None, None).unwrap();
+        let m = auto.to_message(false);
+        assert_eq!(m.id, SET_SYSTEM_SELECTION_PREFERENCE);
+        assert_eq!(m.id, 0x0033);
+        assert_eq!(m.tlv(0x17), Some(&[0x00][..]));
+        assert_eq!(m.tlv(0x16), Some(&[0, 0, 0, 0, 0][..]));
+        assert_eq!(m.tlv(0x1a), None);
+
+        let mp = auto.to_message(true);
+        assert_eq!(mp.tlv(0x17), Some(&[0x01][..]));
+
+        let man2 = NetworkSelection::parse("manual", Some("460"), Some("00")).unwrap();
+        let m2 = man2.to_message(false);
+        assert_eq!(m2.tlv(0x17), Some(&[0x00][..]));
+        assert_eq!(m2.tlv(0x16), Some(&[0x01, 0xcc, 0x01, 0x00, 0x00][..]));
+        assert_eq!(m2.tlv(0x1a), Some(&[0][..]));
+
+        let man3 = NetworkSelection::parse("manual", Some("310"), Some("410")).unwrap();
+        let m3 = man3.to_message(true);
+        assert_eq!(m3.tlv(0x17), Some(&[0x01][..]));
+        assert_eq!(m3.tlv(0x16), Some(&[0x01, 0x36, 0x01, 0x9a, 0x01][..]));
+        assert_eq!(m3.tlv(0x1a), Some(&[1][..]));
+
+        assert!(NetworkSelection::parse("auto", Some("460"), Some("00")).is_err());
+        assert!(NetworkSelection::parse("manual", Some("46"), Some("00")).is_err());
+        assert!(NetworkSelection::parse("manual", Some("460"), None).is_err());
+        assert!(NetworkSelection::parse("manual", Some("460"), Some("1234")).is_err());
+        assert!(NetworkSelection::parse("manual", Some("abc"), Some("00")).is_err());
+        assert!(NetworkSelection::parse("bogus", None, None).is_err());
+    }
+
+    #[test]
+    fn checks_selection_update_readback_mismatches() {
+        let lte = bands_to_mask_words::<4>(&[1, 3, 66]);
+        let sa = bands_to_mask_words::<8>(&[1, 78]);
+        let nsa = bands_to_mask_words::<8>(&[41, 78]);
+        let update = SelectionUpdate {
+            ext_lte_band_pref: Some(lte),
+            nr5g_sa_band_pref: Some(sa),
+            nr5g_nsa_band_pref: Some(nsa),
+            ..SelectionUpdate::default()
+        };
+        let ok_prefs = SelectionPreferences {
+            ext_lte_band_pref: Some(lte),
+            nr5g_sa_band_pref: Some(sa),
+            nr5g_nsa_band_pref: Some(nsa),
+            ..SelectionPreferences::default()
+        };
+        assert!(selection_update_mismatches(&update, &ok_prefs).is_empty());
+        let mut bad_prefs = ok_prefs;
+        bad_prefs.nr5g_sa_band_pref = Some([0; 8]);
+        assert_eq!(selection_update_mismatches(&update, &bad_prefs).len(), 1);
+        bad_prefs.ext_lte_band_pref = Some([1, 0, 0, 0]);
+        assert_eq!(selection_update_mismatches(&update, &bad_prefs).len(), 2);
+    }
+
 
     #[test]
     fn parses_serving_system_and_plmn_names() {
