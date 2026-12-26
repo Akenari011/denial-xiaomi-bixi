@@ -1,0 +1,108 @@
+name: Build bixi calls & messages (denial-apps)
+
+on:
+  workflow_dispatch:
+    inputs:
+      apps_branch:
+        description: "Branch in Akenari011/denial-apps to build"
+        required: true
+        default: "bixi-dualsim-apps"
+      release_tag:
+        description: "GitHub Release tag to publish (leave empty to skip release)"
+        required: false
+        default: "bixi-dualsim-apps-r1"
+
+permissions:
+  contents: write
+
+jobs:
+  build-calls-messages:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 40
+    steps:
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config clang libclang-dev cmake libfontconfig1-dev libfreetype-dev \
+            libxkbcommon-dev libwayland-dev libvulkan-dev libasound2-dev libudev-dev \
+            libssl-dev libdbus-1-dev libsqlite3-dev
+
+      - name: Checkout Akenari011/denial-apps
+        uses: actions/checkout@v4
+        with:
+          repository: Akenari011/denial-apps
+          ref: ${{ inputs.apps_branch }}
+          fetch-depth: 1
+          path: denial-apps
+
+      - name: Checkout denialwm/gpui (locked f16ae6b5)
+        uses: actions/checkout@v4
+        with:
+          repository: denialwm/gpui
+          ref: f16ae6b54b9c06aca3525638fd655cce9a7a957f
+          fetch-depth: 1
+          path: gpui
+
+      - name: Install Rust 1.98.0
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.98.0
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: denial-apps -> target
+
+      - name: Test and build calls & messages
+        working-directory: denial-apps
+        run: |
+          set -euo pipefail
+          cargo test --locked -p calls -p messages
+          cargo build --release --locked -p calls -p messages
+          mkdir -p /tmp/bixi-out
+          install -m 0755 target/release/calls /tmp/bixi-out/calls
+          install -m 0755 target/release/messages /tmp/bixi-out/messages
+          install -m 0755 target/release/messages-notifier /tmp/bixi-out/messages-notifier
+          cd /tmp/bixi-out
+          sha256sum calls messages messages-notifier > SHA256SUMS
+          ls -lh calls messages messages-notifier SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Upload calls & messages artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bixi-calls-messages
+          path: |
+            /tmp/bixi-out/calls
+            /tmp/bixi-out/messages
+            /tmp/bixi-out/messages-notifier
+            /tmp/bixi-out/SHA256SUMS
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: ${{ inputs.release_tag != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release_tag }}
+          APPS_BRANCH: ${{ inputs.apps_branch }}
+        run: |
+          set -euo pipefail
+          APPS_SHA=$(git -C denial-apps rev-parse --short HEAD)
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              /tmp/bixi-out/calls \
+              /tmp/bixi-out/messages \
+              /tmp/bixi-out/messages-notifier \
+              /tmp/bixi-out/SHA256SUMS \
+              --clobber
+          else
+            gh release create "$TAG" \
+              /tmp/bixi-out/calls \
+              /tmp/bixi-out/messages \
+              /tmp/bixi-out/messages-notifier \
+              /tmp/bixi-out/SHA256SUMS \
+              --prerelease \
+              --title "$TAG (explicit dual-SIM Calls & Messages)" \
+              --notes "Built from Akenari011/denial-apps@${APPS_BRANCH} (${APPS_SHA}) + denialwm/gpui@f16ae6b54b9c06aca3525638fd655cce9a7a957f on ubuntu-24.04-arm. Contains calls, messages, messages-notifier and SHA256SUMS."
+          fi

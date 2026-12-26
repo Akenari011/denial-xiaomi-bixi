@@ -1,0 +1,84 @@
+name: Build bixi calls-manager (phonewave)
+
+on:
+  workflow_dispatch:
+    inputs:
+      phonewave_branch:
+        description: "Branch in Akenari011/phonewave to build"
+        required: true
+        default: "bixi-dmail-fix"
+      release_tag:
+        description: "GitHub Release tag to publish (leave empty to skip release)"
+        required: false
+        default: "bixi-calls-manager-r1"
+
+permissions:
+  contents: write
+
+jobs:
+  build-calls-manager:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - name: Checkout Akenari011/phonewave
+        uses: actions/checkout@v4
+        with:
+          repository: Akenari011/phonewave
+          ref: ${{ inputs.phonewave_branch }}
+          fetch-depth: 1
+          path: phonewave
+
+      - name: Install Rust 1.88.0
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.88.0
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: phonewave/services/modem/calls-manager -> target
+
+      - name: Test and build calls-manager
+        working-directory: phonewave/services/modem/calls-manager
+        run: |
+          set -euo pipefail
+          cargo test --locked
+          cargo build --release --locked
+          mkdir -p /tmp/bixi-out
+          install -m 0755 target/release/calls-manager /tmp/bixi-out/calls-manager
+          cd /tmp/bixi-out
+          sha256sum calls-manager > SHA256SUMS
+          ls -lh calls-manager SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Upload calls-manager artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bixi-calls-manager
+          path: |
+            /tmp/bixi-out/calls-manager
+            /tmp/bixi-out/SHA256SUMS
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: ${{ inputs.release_tag != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release_tag }}
+          PW_BRANCH: ${{ inputs.phonewave_branch }}
+        run: |
+          set -euo pipefail
+          PW_SHA=$(git -C phonewave rev-parse --short HEAD)
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              /tmp/bixi-out/calls-manager \
+              /tmp/bixi-out/SHA256SUMS \
+              --clobber
+          else
+            gh release create "$TAG" \
+              /tmp/bixi-out/calls-manager \
+              /tmp/bixi-out/SHA256SUMS \
+              --prerelease \
+              --title "$TAG (dual-SIM call notification labels)" \
+              --notes "Built from Akenari011/phonewave@${PW_BRANCH} (${PW_SHA}) on ubuntu-24.04-arm. Contains calls-manager and SHA256SUMS."
+          fi
