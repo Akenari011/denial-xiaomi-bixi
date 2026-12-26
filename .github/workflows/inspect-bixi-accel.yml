@@ -1,0 +1,37 @@
+name: Inspect bixi acceleration modules
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        required: true
+        type: string
+permissions:
+  actions: read
+  contents: read
+jobs:
+  extract:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.run_id }}
+          name: bixi-kernel-devices-18
+          path: kernel
+      - run: |
+          set -euo pipefail
+          mkdir out
+          cp kernel/artifacts/kernel.config kernel/manifest.json out/
+          for m in tcp_bbr sch_fq sch_fq_codel nf_flow_table nf_flow_table_inet nft_flow_offload nft_ct; do
+            file=$(find kernel/modules-root -type f \( -name "$m.ko" -o -name "$m.ko.zst" \) -print -quit)
+            if [[ -z "$file" ]]; then echo "Missing module $m"; continue; fi
+            if [[ $file == *.zst ]]; then zstd -dc "$file" > "out/$m.ko"; else cp "$file" out/; fi
+            modinfo -F vermagic "out/$m.ko"
+            modinfo -F depends "out/$m.ko"
+          done
+          cd out
+          sha256sum *.ko kernel.config manifest.json > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bixi-accel
+          path: out/
