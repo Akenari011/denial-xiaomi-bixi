@@ -7,6 +7,10 @@ on:
         description: "Branch in Akenari011/denial-apps to build"
         required: true
         default: "bixi-dualsim-apps"
+      phonewave_branch:
+        description: "Branch in Akenari011/phonewave (for workspace manifest apps/camera -> braun)"
+        required: true
+        default: "bixi-dmail-fix"
       release_tag:
         description: "GitHub Release tag to publish (leave empty to skip release)"
         required: false
@@ -43,6 +47,14 @@ jobs:
           ref: f16ae6b54b9c06aca3525638fd655cce9a7a957f
           fetch-depth: 1
           path: gpui
+
+      - name: Checkout Akenari011/phonewave (for apps/camera braun manifest)
+        uses: actions/checkout@v4
+        with:
+          repository: Akenari011/phonewave
+          ref: ${{ inputs.phonewave_branch }}
+          fetch-depth: 1
+          path: phonewave
 
       - name: Install Rust 1.98.0
         uses: dtolnay/rust-toolchain@stable
@@ -89,8 +101,9 @@ jobs:
         run: |
           set -euo pipefail
           APPS_SHA=$(git -C denial-apps rev-parse --short HEAD)
-          if gh release view "$TAG" >/dev/null 2>&1; then
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" \
+              -R "$GITHUB_REPOSITORY" \
               /tmp/bixi-out/calls \
               /tmp/bixi-out/messages \
               /tmp/bixi-out/messages-notifier \
@@ -98,6 +111,8 @@ jobs:
               --clobber
           else
             gh release create "$TAG" \
+              -R "$GITHUB_REPOSITORY" \
+              --target main \
               /tmp/bixi-out/calls \
               /tmp/bixi-out/messages \
               /tmp/bixi-out/messages-notifier \

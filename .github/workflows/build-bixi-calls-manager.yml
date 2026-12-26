@@ -69,13 +69,16 @@ jobs:
         run: |
           set -euo pipefail
           PW_SHA=$(git -C phonewave rev-parse --short HEAD)
-          if gh release view "$TAG" >/dev/null 2>&1; then
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" \
+              -R "$GITHUB_REPOSITORY" \
               /tmp/bixi-out/calls-manager \
               /tmp/bixi-out/SHA256SUMS \
               --clobber
           else
             gh release create "$TAG" \
+              -R "$GITHUB_REPOSITORY" \
+              --target main \
               /tmp/bixi-out/calls-manager \
               /tmp/bixi-out/SHA256SUMS \
               --prerelease \
