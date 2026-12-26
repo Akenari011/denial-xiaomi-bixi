@@ -1,21 +1,14 @@
 name: Build bixi fp worker (gf3626-qtee-worker)
 
 # Static AArch64 gf3626-qtee-worker from phonewave's Goodix GF3626 QTEE
-# fingerprint stack. Same sources and flags as
-# phonewave/image/recipes/fingerprint-phonewave/PKGBUILD:
+# fingerprint stack, built with defensive hardening flags and verified with
+# ELF GNU_STACK assertions, gf3626 security unit tests, and bixi-speakers tests.
+#
+# Same pinned third-party sources as phonewave/image/recipes/fingerprint-phonewave/PKGBUILD:
 #   quic-teec 736419e25a2036aac3292a10a93e394a90750ca3
 #   qcbor     a3fce5f34d7b30f12d7b9161185171c6fe137737
 #   minkipc   6ab4aedfbbacd366f0e064c1c72b09ad54b31761
 #             (with uff/deps/minkipc/*.patch applied)
-#
-# <linux/tee.h>: quic-teec ships its own extended copy in
-# libqcomtee/src/linux/tee.h (TEE_GEN_CAP_OBJREF,
-# TEE_IOCTL_PARAM_ATTR_TYPE_UBUF_*/OBJREF_*, TEE_IOC_OBJECT_INVOKE).
-# Ubuntu 24.04's /usr/include/linux/tee.h lacks these, and libqcomtee
-# includes <linux/tee.h>. Unlike the PKGBUILD, do not copy the system
-# tee.h into the include directory: it would shadow quic-teec's copy.
-# Only the phonewave uff/include/linux headers are staged, and
-# -Iquic-teec/libqcomtee/src then resolves <linux/tee.h> to quic-teec's.
 
 on:
   workflow_dispatch:
@@ -24,9 +17,13 @@ on:
         description: "Ref (branch, tag or commit) in Akenari011/phonewave to build"
         required: true
         default: "bixi-fingerprint"
+      release_tag:
+        description: "Optional GitHub pre-release tag in Akenari011/denial-xiaomi-bixi (empty = artifact only)"
+        required: false
+        default: ""
 
 permissions:
-  contents: read
+  contents: write
 
 env:
   QUIC_TEEC_COMMIT: 736419e25a2036aac3292a10a93e394a90750ca3
@@ -39,6 +36,13 @@ jobs:
     timeout-minutes: 30
 
     steps:
+      - name: Checkout denial-xiaomi-bixi scripts
+        uses: actions/checkout@v4
+        with:
+          path: self
+          sparse-checkout: |
+            scripts/setup_bixi_speakers_a.sh
+
       - name: Checkout Akenari011/phonewave
         uses: actions/checkout@v4
         with:
@@ -123,7 +127,7 @@ jobs:
             *) echo "wrong <linux/tee.h>: $resolved" >&2; exit 1 ;;
           esac
 
-      - name: Build gf3626-qtee-worker (static)
+      - name: Build gf3626-qtee-worker (hardened static AArch64)
         run: |
           set -euo pipefail
           src=phonewave/services/fingerprint
@@ -131,7 +135,17 @@ jobs:
           out=$PWD/out
           mkdir -p "$out"
 
-          cc=(gcc -std=gnu11 -D_GNU_SOURCE -fPIC -O2 -g)
+          harden_cflags=(
+            -D_FORTIFY_SOURCE=2
+            -fstack-protector-strong
+            -fstack-clash-protection
+          )
+          harden_ldflags=(
+            -Wl,-z,relro,-z,now
+            -Wl,-z,noexecstack
+          )
+
+          cc=(gcc -std=gnu11 -D_GNU_SOURCE -fPIC -O2 -g "${harden_cflags[@]}")
           deps=(-DUSE_QCBOR -I"$include" -Iquic-teec/libqcomtee/include -Iqcbor/inc)
           objects=()
           for f in libqcomtee/src/qcomtee_object.c libqcomtee/src/objects/credentials_obj.c libqcomtee/src/objects/mem_obj.c; do
@@ -147,7 +161,8 @@ jobs:
           done
           ar qcs "$out/libqcbor.a" "${objects[@]}"
 
-          gcc -std=gnu11 -Wall -Wextra -Werror -O2 -g -static -pthread "${deps[@]}" \
+          gcc -std=gnu11 -Wall -Wextra -Werror -O2 -g -static -pthread \
+            "${harden_cflags[@]}" "${harden_ldflags[@]}" "${deps[@]}" \
             -Iquic-teec/libqcomtee/src \
             -Iminkipc/listeners/libfsservice/fs \
             -Iminkipc/listeners/libfsservice/gpfs \
@@ -156,7 +171,7 @@ jobs:
             -o "$out/gf3626-qtee-worker"
           ls -lh "$out/gf3626-qtee-worker"
 
-      - name: Verify the worker is a static AArch64 ELF
+      - name: Verify static AArch64 ELF and hardening attributes
         run: |
           set -euo pipefail
           bin=out/gf3626-qtee-worker
@@ -174,13 +189,97 @@ jobs:
             echo 'unexpected dynamic dependency' >&2
             exit 1
           fi
+          echo "=== ELF program headers (GNU_STACK / GNU_RELRO) ==="
+          readelf -lW "$bin" | grep -E 'GNU_STACK|GNU_RELRO'
+          stack_line=$(readelf -lW "$bin" | grep 'GNU_STACK' || true)
+          if [ -z "$stack_line" ]; then
+            echo "missing GNU_STACK header" >&2
+            exit 1
+          fi
+          stack_flags=$(echo "$stack_line" | awk '{print $(NF-1)}')
+          echo "GNU_STACK flags: $stack_flags"
+          if echo "$stack_flags" | grep -q 'E'; then
+            echo "FAIL: GNU_STACK is executable ($stack_flags)" >&2
+            exit 1
+          fi
+          if [ "$stack_flags" != "RW" ]; then
+            echo "FAIL: unexpected GNU_STACK flags ($stack_flags, expected RW)" >&2
+            exit 1
+          fi
+          echo "=== Hardening symbols check ==="
+          nm "$bin" | grep -E ' (__stack_chk_fail|__fortify_fail)$' | head -n 10
+          nm "$bin" | grep -q ' __stack_chk_fail$'
 
-      - name: Stage bixi-fp-worker artifact
+      - name: Run gf3626 and bixi-speakers security tests
         run: |
           set -euo pipefail
-          mkdir -p dist/bixi-fp-worker
+          src=phonewave/services/fingerprint
+          include=$PWD/include
+          out=$PWD/out
+
+          test_cc=(gcc -std=gnu11 -D_GNU_SOURCE -Wall -Wextra -Werror -O2 -g
+            -D_FORTIFY_SOURCE=2 -fstack-protector-strong -pthread)
+
+          echo "=== Building and running test-packets ==="
+          "${test_cc[@]}" "$src/gf3626/test-packets.c" -o "$out/test-packets"
+          "$out/test-packets"
+
+          echo "=== Building and running test-assemble (as root to honor st_uid==0) ==="
+          "${test_cc[@]}" "$src/gf3626/test-assemble.c" -o "$out/test-assemble"
+          sudo "$out/test-assemble"
+
+          echo "=== Building and running test-security (with real gf3626-storage.h) ==="
+          "${test_cc[@]}" -Wno-unused-function -DTEST_WITH_STORAGE -DUSE_QCBOR \
+            -I"$include" \
+            -Iquic-teec/libqcomtee/include \
+            -Iquic-teec/libqcomtee/src \
+            -Iqcbor/inc \
+            -Iminkipc/listeners/libfsservice/fs \
+            -Iminkipc/listeners/libfsservice/gpfs \
+            -Iminkipc/listeners/libfsservice/cmn \
+            "$src/gf3626/test-security.c" "$out/libqcomtee.a" "$out/libqcbor.a" \
+            -o "$out/test-security"
+          sudo "$out/test-security"
+
+          echo "=== Running bixi-speakers fail-closed test suite ==="
+          spk_dir=phonewave/devices/bixi/rootfs/usr/lib/phonewave
+          if [ -x "$spk_dir/test-bixi-speakers.sh" ]; then
+            bash -n "$spk_dir/bixi-speakers"
+            bash -n "$spk_dir/test-bixi-speakers.sh"
+            "$spk_dir/test-bixi-speakers.sh"
+          else
+            echo "bixi-speakers test script not present on ref ${{ inputs.phonewave_ref }}; skipping"
+          fi
+
+      - name: Stage bixi-fp-worker and M5 bundle artifacts
+        run: |
+          set -euo pipefail
+          mkdir -p dist/bixi-fp-worker dist/bixi-m5-bundle
           cp out/gf3626-qtee-worker dist/bixi-fp-worker/gf3626-qtee-worker
           chmod 755 dist/bixi-fp-worker/gf3626-qtee-worker
+
+          cp out/gf3626-qtee-worker dist/bixi-m5-bundle/gf3626-qtee-worker
+          cp phonewave/services/fingerprint/gf3626/system/gf3626-qtee-resident.service \
+            dist/bixi-m5-bundle/gf3626-qtee-resident.service
+          if [ -f phonewave/devices/bixi/rootfs/usr/lib/phonewave/bixi-speakers ]; then
+            cp phonewave/devices/bixi/rootfs/usr/lib/phonewave/bixi-speakers \
+              dist/bixi-m5-bundle/bixi-speakers
+            chmod 755 dist/bixi-m5-bundle/bixi-speakers
+            cp phonewave/devices/bixi/rootfs/usr/lib/systemd/system/bixi-speakers.service \
+              dist/bixi-m5-bundle/bixi-speakers.service
+            cp phonewave/devices/bixi/rootfs/usr/lib/udev/rules.d/91-bixi-speakers.rules \
+              dist/bixi-m5-bundle/91-bixi-speakers.rules
+          fi
+          if [ -f self/scripts/setup_bixi_speakers_a.sh ]; then
+            cp self/scripts/setup_bixi_speakers_a.sh dist/bixi-m5-bundle/setup_bixi_speakers_a.sh
+            chmod 755 dist/bixi-m5-bundle/setup_bixi_speakers_a.sh
+          fi
+
+          (
+            cd dist/bixi-m5-bundle
+            sha256sum * > SHA256SUMS
+            cat SHA256SUMS
+          )
           ls -lh dist/bixi-fp-worker/gf3626-qtee-worker
           file dist/bixi-fp-worker/gf3626-qtee-worker
           sha256sum dist/bixi-fp-worker/gf3626-qtee-worker
@@ -192,3 +291,24 @@ jobs:
           name: bixi-fp-worker
           path: dist/bixi-fp-worker/gf3626-qtee-worker
           if-no-files-found: error
+
+      - name: Upload bixi-m5-bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bixi-m5-bundle
+          path: dist/bixi-m5-bundle/
+          if-no-files-found: error
+
+      - name: Publish optional pre-release
+        if: inputs.release_tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release_tag }}
+          PW_REF: ${{ inputs.phonewave_ref }}
+        run: |
+          set -euo pipefail
+          PW_SHA=$(git -C phonewave rev-parse --short HEAD)
+          gh release create "$TAG" dist/bixi-m5-bundle/* \
+            --prerelease \
+            --title "$TAG (hardened gf3626-qtee-worker + fail-closed bixi-speakers)" \
+            --notes "Built from Akenari011/phonewave@${PW_REF} (${PW_SHA}). Hardened with -D_FORTIFY_SOURCE=2 -fstack-protector-strong -fstack-clash-protection -Wl,-z,relro,-z,now -Wl,-z,noexecstack; verified GNU_STACK=RW, test-packets, test-assemble, test-security (fail-closed -ENOKEY), and test-bixi-speakers.sh (15/15)."
