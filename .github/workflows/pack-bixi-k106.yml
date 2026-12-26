@@ -61,5 +61,6 @@ jobs:
           (cd out && sha256sum Image bixi-k106-tail-tree.tar.gz tee-fp.ko manifest.json > SHA256SUMS)
           cat out/SHA256SUMS
           ls -lh out/
-          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "$TAG" --notes "Matched K106 full kernel Image + tail-tree (BBR/FQ/nftables flowtable + 5V main-buck + instant charging + NFC + tee-fp)"
-          gh release upload "$TAG" out/Image out/bixi-k106-tail-tree.tar.gz out/tee-fp.ko out/manifest.json out/SHA256SUMS --clobber
+          REPO="${{ github.repository }}"
+          gh release view "$TAG" -R "$REPO" >/dev/null 2>&1 || gh release create "$TAG" -R "$REPO" --title "$TAG" --notes "Matched K106 full kernel Image + tail-tree (BBR/FQ/nftables flowtable + 5V main-buck + instant charging + NFC + tee-fp)"
+          gh release upload "$TAG" -R "$REPO" out/Image out/bixi-k106-tail-tree.tar.gz out/tee-fp.ko out/manifest.json out/SHA256SUMS --clobber
