@@ -309,6 +309,7 @@ jobs:
           set -euo pipefail
           PW_SHA=$(git -C phonewave rev-parse --short HEAD)
           gh release create "$TAG" dist/bixi-m5-bundle/* \
+            -R "$GITHUB_REPOSITORY" \
             --prerelease \
             --title "$TAG (hardened gf3626-qtee-worker + fail-closed bixi-speakers)" \
             --notes "Built from Akenari011/phonewave@${PW_REF} (${PW_SHA}). Hardened with -D_FORTIFY_SOURCE=2 -fstack-protector-strong -fstack-clash-protection -Wl,-z,relro,-z,now -Wl,-z,noexecstack; verified GNU_STACK=RW, test-packets, test-assemble, test-security (fail-closed -ENOKEY), and test-bixi-speakers.sh (15/15)."
