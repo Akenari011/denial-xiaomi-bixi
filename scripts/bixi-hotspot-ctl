@@ -19,7 +19,7 @@ set -euo pipefail
 umask 077
 LC_ALL=C
 export LC_ALL
-if [ "$(id -u)" -eq 0 ] && [ -z "${BIXI_HOTSPOT_TEST_PATH:-}" ]; then
+if [ "${EUID:-$(id -u)}" -eq 0 ]; then
     PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 fi
 export PATH
@@ -33,7 +33,10 @@ DNSMASQ_CONF=$RUN_DIR/dnsmasq.conf
 DNSMASQ_PID=$RUN_DIR/dnsmasq.pid
 DNSMASQ_LEASES=$RUN_DIR/dnsmasq.leases
 STATUS=$RUN_DIR/status.json
-REGDOM_FILE=${BIXI_WIRELESS_REGDOM_PATH:-/etc/conf.d/wireless-regdom}
+REGDOM_FILE=/etc/conf.d/wireless-regdom
+if [ "${EUID:-$(id -u)}" -ne 0 ] && [ -n "${BIXI_WIRELESS_REGDOM_PATH:-}" ]; then
+    REGDOM_FILE=$BIXI_WIRELESS_REGDOM_PATH
+fi
 DEFAULT_IFACE=wlan0
 ADDR=10.42.0.1/24
 NET=10.42.0.0/24
@@ -141,7 +144,8 @@ read_country() {
 }
 
 check_6ghz_regdom() {
-    local country=$1 iw_out="" ch5_status=""
+    local country="" iw_out="" ch5_status=""
+    country=$(printf '%s' "${1:-}" | tr '[:lower:]' '[:upper:]')
     if [ -z "$country" ] || [ "$country" = "00" ] || [ "$country" = "CN" ]; then
         fail "6 GHz hotspot is disabled under regulatory domain '${country:-00}' (6 GHz 热点在当前国家码 '${country:-00}' 下被监管域禁用，请先切换为允许 6 GHz 的国家码如 JP 或 US)"
     fi
@@ -151,7 +155,7 @@ check_6ghz_regdom() {
         fail "iw phy returned empty output; cannot verify 6 GHz regulatory channels for '$country' (iw phy 无输出，无法确认国家码 '$country' 下 6 GHz 信道是否可用)"
     fi
     ch5_status=$(printf '%s\n' "$iw_out" | awk '
-        BEGIN { found5975 = 0; ok5975 = 0; usable_band = 0 }
+        BEGIN { found5975 = 0; ok5975 = 0; bad_block = 0; usable_band = 0 }
         /\*[[:space:]]+[0-9]+(\.[0-9]+)?[[:space:]]+MHz/ {
             line = tolower($0)
             freq = 0
@@ -166,18 +170,21 @@ check_6ghz_regdom() {
                 found5975 = 1
                 if (!is_bad) ok5975 = 1
             }
+            if ((freq == 5955 || freq == 5995 || freq == 6015) && is_bad) {
+                bad_block = 1
+            }
             if (freq >= 5955 && freq <= 6115 && !is_bad) {
                 usable_band++
             }
         }
         END {
-            if (found5975 && ok5975 && usable_band >= 1) print "ok"
+            if (found5975 && ok5975 && !bad_block && usable_band >= 1) print "ok"
             else if (!found5975) print "missing"
             else print "blocked"
         }
     ')
     if [ "$ch5_status" != "ok" ]; then
-        fail "6 GHz channel 5 (5975 MHz / 5955-6115 MHz) is ${ch5_status:-unavailable} (disabled or no IR) in regulatory domain '$country' (当前国家码 '$country' 下 6 GHz 5975 MHz / 信道 5 被监管域禁用或限制 no-IR，请切换允许 6 GHz 的国家码如 JP/US 或改用 5 GHz)"
+        fail "6 GHz channel 5 (5975 MHz / 80 MHz block 5955-6015 MHz) is ${ch5_status:-unavailable} (disabled or no IR) in regulatory domain '$country' (当前国家码 '$country' 下 6 GHz 5975 MHz / 80 MHz 信道块 5955-6015 MHz 被监管域禁用或限制 no-IR，请切换允许 6 GHz 的国家码如 JP/US 或改用 5 GHz)"
     fi
 }
 
