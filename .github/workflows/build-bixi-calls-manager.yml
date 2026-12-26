@@ -33,10 +33,16 @@ jobs:
         with:
           toolchain: 1.88.0
 
-      - name: Cache Cargo
+      - name: Cache Cargo (cross-run reuse)
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: phonewave/services/modem/calls-manager -> target
+          shared-key: bixi-calls-manager-arm64
+          cache-on-failure: true
+          cache-all-crates: true
+          cache-workspace-crates: true
+          cache-targets: true
+          save-if: true
 
       - name: Test and build calls-manager
         working-directory: phonewave/services/modem/calls-manager

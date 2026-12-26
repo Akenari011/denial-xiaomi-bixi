@@ -61,10 +61,16 @@ jobs:
         with:
           toolchain: 1.98.0
 
-      - name: Cache Cargo
+      - name: Cache Cargo (cross-run reuse)
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: denial-apps -> target
+          shared-key: bixi-calls-messages-arm64-gpui-f16ae6b5
+          cache-on-failure: true
+          cache-all-crates: true
+          cache-workspace-crates: true
+          cache-targets: true
+          save-if: true
 
       - name: Test and build calls & messages
         working-directory: denial-apps
