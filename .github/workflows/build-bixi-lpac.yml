@@ -1,0 +1,165 @@
+name: Build ARM64 bixi-lpac (qmi_qrtr eUICC)
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag to publish bixi-lpac under"
+        required: false
+        default: "bixi-lpac"
+        type: string
+      mu300_ref:
+        description: "Akenari011/mu300-linux branch or commit providing bixi-lpac-qmi-qrtr.c"
+        required: false
+        default: "bixi-openwrt"
+        type: string
+      lpac_tag:
+        description: "Upstream estkme-group/lpac git tag"
+        required: false
+        default: "v2.3.0"
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-bixi-lpac:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - name: Checkout Akenari011/mu300-linux (bixi-lpac-qmi-qrtr.c)
+        uses: actions/checkout@v4
+        with:
+          repository: Akenari011/mu300-linux
+          ref: ${{ inputs.mu300_ref || 'bixi-openwrt' }}
+          fetch-depth: 1
+          path: mu300-linux
+
+      - name: Install native ARM64 build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake pkg-config libcurl4-openssl-dev git file ca-certificates
+
+      - name: Fetch lpac source and integrate bixi-lpac-qmi-qrtr.c
+        env:
+          LPAC_TAG: ${{ inputs.lpac_tag || 'v2.3.0' }}
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "$LPAC_TAG" https://github.com/estkme-group/lpac.git lpac
+          test -s mu300-linux/bixi/euicc/bixi-lpac-qmi-qrtr.c
+          cp mu300-linux/bixi/euicc/bixi-lpac-qmi-qrtr.c lpac/driver/apdu/qmi_qrtr.c
+          if [ -f mu300-linux/openwrt/patch-lpac.py ]; then
+            python3 mu300-linux/openwrt/patch-lpac.py lpac
+            python3 mu300-linux/openwrt/patch-lpac.py --verify lpac
+          fi
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          cmake = Path("lpac/driver/CMakeLists.txt")
+          text = cmake.read_text(encoding="utf-8")
+          pattern = re.compile(
+              r"if\(LPAC_WITH_APDU_QMI_QRTR\)\n.*?\nendif\(\)",
+              re.DOTALL,
+          )
+          replacement = (
+              "if(LPAC_WITH_APDU_QMI_QRTR)\n"
+              "    set(CMAKE_C_FLAGS \"${CMAKE_C_FLAGS} -DLPAC_WITH_APDU_QMI_QRTR\")\n"
+              "    target_sources(euicc-drivers PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/apdu/qmi_qrtr.c)\n"
+              "endif()"
+          )
+          new_text, count = pattern.subn(replacement, text)
+          assert count == 1, f"Expected exactly 1 LPAC_WITH_APDU_QMI_QRTR block, got {count}"
+          cmake.write_text(new_text, encoding="utf-8")
+          PY
+
+      - name: Build native ARM64 bixi-lpac
+        run: |
+          set -euo pipefail
+          cmake -S lpac -B lpac/build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DLPAC_DYNAMIC_LIBEUICC=OFF \
+            -DLPAC_DYNAMIC_DRIVERS=OFF \
+            -DLPAC_WITH_APDU_PCSC=OFF \
+            -DLPAC_WITH_APDU_AT=OFF \
+            -DLPAC_WITH_APDU_GBINDER=OFF \
+            -DLPAC_WITH_APDU_QMI=OFF \
+            -DLPAC_WITH_APDU_QMI_QRTR=ON \
+            -DLPAC_WITH_APDU_MBIM=OFF \
+            -DLPAC_WITH_HTTP_CURL=ON
+          cmake --build lpac/build -j"$(nproc)"
+          mkdir -p out
+          install -Dm755 lpac/build/output/lpac out/bixi-lpac
+          strip out/bixi-lpac
+
+      - name: Verify architecture, shared deps, and CLI smoke tests
+        run: |
+          set -euo pipefail
+          ls -lh out/bixi-lpac
+          FILE_OUT=$(file out/bixi-lpac)
+          echo "$FILE_OUT"
+          echo "$FILE_OUT" | grep -Eq "ELF 64-bit LSB.*ARM aarch64"
+
+          LDD_OUT=$(ldd out/bixi-lpac)
+          echo "$LDD_OUT"
+          if echo "$LDD_OUT" | grep -Eq "libqmi|libqrtr|libglib|libpcsclite|libeuicc"; then
+            echo "ERROR: unexpected heavy shared library dependency detected" >&2
+            exit 1
+          fi
+
+          VER_OUT=$(./out/bixi-lpac version)
+          echo "version: $VER_OUT"
+          DRV_OUT=$(./out/bixi-lpac driver list)
+          echo "drivers: $DRV_OUT"
+          python3 - "$DRV_OUT" <<'PY'
+          import json, sys
+          data = json.loads(sys.argv[1])
+          payload = data.get("payload", {})
+          apdu = payload.get("LPAC_APDU", [])
+          http = payload.get("LPAC_HTTP", [])
+          assert "qmi_qrtr" in apdu, f"qmi_qrtr missing from LPAC_APDU: {apdu}"
+          assert "curl" in http, f"curl missing from LPAC_HTTP: {http}"
+          print("Verified LPAC_APDU:", apdu, "LPAC_HTTP:", http)
+          PY
+
+          (cd out && sha256sum bixi-lpac > SHA256SUMS)
+          cat out/SHA256SUMS
+
+      - name: Upload bixi-lpac artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bixi-lpac
+          path: |
+            out/bixi-lpac
+            out/SHA256SUMS
+          if-no-files-found: error
+
+      - name: Publish bixi-lpac GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.release_tag || 'bixi-lpac' }}
+          LPAC_TAG: ${{ inputs.lpac_tag || 'v2.3.0' }}
+        run: |
+          set -euo pipefail
+          MU300_SHA=$(git -C mu300-linux rev-parse --short HEAD)
+          SHA=$(awk '{print $1}' out/SHA256SUMS)
+          NOTES=$(cat <<EON
+          Native ARM64 \`bixi-lpac\` built from upstream \`estkme-group/lpac\` \`${LPAC_TAG}\` with zero-dependency Linux \`AF_QIPCRTR\` QMI UIM APDU backend (\`Akenari011/mu300-linux@${MU300_SHA}\`, \`bixi/euicc/bixi-lpac-qmi-qrtr.c\`).
+
+          - APDU drivers: \`qmi_qrtr\`, \`stdio\`
+          - HTTP drivers: \`curl\`, \`stdio\`
+          - \`bixi-lpac\` SHA-256: \`${SHA}\`
+          EON
+          )
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" out/bixi-lpac out/SHA256SUMS -R "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$TAG" -R "$GITHUB_REPOSITORY" \
+              --title "bixi-lpac (${LPAC_TAG} + zero-dep AF_QIPCRTR qmi_qrtr)" \
+              --notes "$NOTES"
+          else
+            gh release create "$TAG" out/bixi-lpac out/SHA256SUMS -R "$GITHUB_REPOSITORY" \
+              --title "bixi-lpac (${LPAC_TAG} + zero-dep AF_QIPCRTR qmi_qrtr)" \
+              --notes "$NOTES"
+          fi
