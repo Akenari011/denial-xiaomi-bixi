@@ -1,0 +1,66 @@
+name: Pack bixi K107 full kernel & tail tree
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        required: true
+        type: string
+        default: '51963347784'
+      release_tag:
+        required: true
+        type: string
+        default: 'bixi-k107-full'
+permissions:
+  actions: read
+  contents: write
+jobs:
+  pack:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download K107 kernel artifact
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.run_id }}
+          name: bixi-kernel-devices-18
+          path: kernel
+      - name: Assemble matched tail tree and publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p work/base out
+          TREE_SHA=67c0b2a45ab952832c39b5aec2972034cc06296bef64e46412c5d84201f1c8ad
+          curl -fsSL https://github.com/Akenari011/denial-xiaomi-bixi/releases/download/bixi-tail-base/bixi-tail-tree.tar.gz -o work/base.tar.gz
+          echo "${TREE_SHA}  work/base.tar.gz" | sha256sum -c -
+          tar -xzf work/base.tar.gz -C work/base
+          T=work/base/7.3.7-devices18-bixi
+          M=kernel/modules-root/lib/modules/7.3.7-devices18-bixi
+          test -d "$T/firmware" && test -f "$T/dmail/device.toml" && test -f "$T/fingerprint/sensor.conf"
+          test -d "$M/kernel" && test -f kernel/artifacts/Image
+          # Replace ONLY kernel modules, dep indices, config, System.map from the exact K107 build
+          rm -rf "$T/kernel" "$T"/modules.* "$T/config" "$T/System.map"
+          cp -a "$M/kernel" "$T/kernel"
+          cp -a "$M"/modules.* "$T/"
+          cp -f kernel/artifacts/kernel.config "$T/config"
+          cp -f kernel/artifacts/System.map "$T/System.map"
+          rm -f "$T/build" "$T/source"
+          # Verify critical modules exist in new matched tree
+          for mod in xiaomi_mca_chg bq27xxx_battery sc8541_charger_rs sc96281_wls_rs tee-fp tcp_bbr sch_fq sch_fq_codel nf_flow_table nf_flow_table_inet nft_flow_offload nft_ct ath12k nxp-nci_i2c; do
+            f=$(find "$T/kernel" -type f \( -name "${mod}.ko" -o -name "${mod}.ko.zst" \) -print -quit)
+            test -n "$f" || { echo "MISSING MODULE: $mod"; exit 1; }
+            echo "OK module: $mod -> $f"
+          done
+          # Extract standalone uncompressed tee-fp.ko for /usr/lib/bixi/tee-fp.ko sync
+          TEEFP=$(find "$T/kernel" -type f \( -name 'tee-fp.ko' -o -name 'tee-fp.ko.zst' \) -print -quit)
+          if [[ "$TEEFP" == *.zst ]]; then zstd -dc "$TEEFP" > out/tee-fp.ko; else cp -f "$TEEFP" out/tee-fp.ko; fi
+          cp -f kernel/artifacts/Image out/Image
+          cp -f kernel/manifest.json out/manifest.json
+          tar -czf out/bixi-k107-tail-tree.tar.gz -C work/base .
+          (cd out && sha256sum Image bixi-k107-tail-tree.tar.gz tee-fp.ko manifest.json > SHA256SUMS)
+          cat out/SHA256SUMS
+          ls -lh out/
+          REPO="${{ github.repository }}"
+          gh release view "$TAG" -R "$REPO" >/dev/null 2>&1 || gh release create "$TAG" -R "$REPO" --title "$TAG" --notes "Matched K107 full kernel Image + tail-tree (boot display MDSS GDSC power-cycle + unconditional DSI PHY vdds cold-cycle + DSI link reset diagnostics + BBR/FQ/nftables flowtable + 5V main-buck + instant charging + NFC + tee-fp)"
+          gh release upload "$TAG" -R "$REPO" out/Image out/bixi-k107-tail-tree.tar.gz out/tee-fp.ko out/manifest.json out/SHA256SUMS --clobber
