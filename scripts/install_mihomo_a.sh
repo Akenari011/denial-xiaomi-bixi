@@ -115,8 +115,7 @@ write_unit() {
   cat > "$1" <<'UNIT'
 [Unit]
 Description=mihomo (Clash.Meta) proxy daemon
-After=network-online.target
-Wants=network-online.target
+After=network.target
 
 [Service]
 Type=simple
