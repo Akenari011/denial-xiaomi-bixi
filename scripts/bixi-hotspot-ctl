@@ -19,7 +19,23 @@ set -euo pipefail
 umask 077
 LC_ALL=C
 export LC_ALL
-if [ "${EUID:-$(id -u)}" -eq 0 ]; then
+_real_euid() {
+    local _k _ruid _euid _rest
+    if [ -r /proc/self/status ]; then
+        while IFS=$' \t' read -r _k _ruid _euid _rest; do
+            if [ "$_k" = "Uid:" ] && [[ "$_euid" =~ ^[0-9]+$ ]]; then
+                printf '%s\n' "$_euid"
+                return 0
+            fi
+        done < /proc/self/status
+    fi
+    /usr/bin/id -u 2>/dev/null || /bin/id -u 2>/dev/null || printf '0\n'
+}
+REAL_EUID=$(_real_euid)
+if ! [[ "$REAL_EUID" =~ ^[0-9]+$ ]]; then
+    REAL_EUID=0
+fi
+if [ "$REAL_EUID" -eq 0 ]; then
     PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 fi
 export PATH
@@ -34,7 +50,7 @@ DNSMASQ_PID=$RUN_DIR/dnsmasq.pid
 DNSMASQ_LEASES=$RUN_DIR/dnsmasq.leases
 STATUS=$RUN_DIR/status.json
 REGDOM_FILE=/etc/conf.d/wireless-regdom
-if [ "${EUID:-$(id -u)}" -ne 0 ] && [ -n "${BIXI_WIRELESS_REGDOM_PATH:-}" ]; then
+if [ "$REAL_EUID" -ne 0 ] && [ -n "${BIXI_WIRELESS_REGDOM_PATH:-}" ]; then
     REGDOM_FILE=$BIXI_WIRELESS_REGDOM_PATH
 fi
 DEFAULT_IFACE=wlan0
