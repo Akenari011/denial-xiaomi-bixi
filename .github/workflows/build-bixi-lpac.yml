@@ -6,8 +6,13 @@ on:
       release_tag:
         description: "Release tag to publish bixi-lpac under"
         required: false
-        default: "bixi-lpac"
+        default: "bixi-lpac-r2"
         type: string
+      allow_overwrite:
+        description: "Allow overwriting an existing release tag (default false to protect immutable releases)"
+        required: false
+        default: false
+        type: boolean
       mu300_ref:
         description: "Akenari011/mu300-linux branch or commit providing bixi-lpac-qmi-qrtr.c"
         required: false
@@ -35,19 +40,72 @@ jobs:
           fetch-depth: 1
           path: mu300-linux
 
+      - name: Guard immutable release tag before building
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.release_tag || 'bixi-lpac-r2' }}
+          ALLOW_OVERWRITE: ${{ inputs.allow_overwrite }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            if [ "$ALLOW_OVERWRITE" != "true" ]; then
+              echo "ERROR: Release '${TAG}' already exists and allow_overwrite is false. Pick a new tag." >&2
+              exit 1
+            fi
+            echo "WARNING: Release '${TAG}' exists; proceeding because allow_overwrite=true."
+          fi
+
       - name: Install native ARM64 build dependencies
         run: |
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential cmake pkg-config libcurl4-openssl-dev git file ca-certificates
+            build-essential cmake ninja-build ccache pkg-config libcurl4-openssl-dev git file ca-certificates
+
+      - name: Run native ARM64 zero-warning & C/mock QRTR protocol unit tests
+        run: |
+          set -euo pipefail
+          gcc -O2 -g -Wall -Wextra -Werror -Wshadow \
+            -I mu300-linux/bixi/tests/stub_inc \
+            mu300-linux/bixi/euicc/bixi-lpac-qmi-qrtr.c \
+            mu300-linux/bixi/tests/test_qmi_qrtr.c \
+            -Wl,--wrap=socket \
+            -Wl,--wrap=getsockname \
+            -Wl,--wrap=setsockopt \
+            -Wl,--wrap=sendto \
+            -Wl,--wrap=recvfrom \
+            -Wl,--wrap=poll \
+            -Wl,--wrap=close \
+            -o /tmp/test_qmi_qrtr
+          /tmp/test_qmi_qrtr
+          rm -f /tmp/test_qmi_qrtr
+
+      - name: Cache upstream lpac source (read-only mirror)
+        uses: actions/cache@v4
+        with:
+          path: lpac-src
+          key: bixi-lpac-src-${{ inputs.lpac_tag || 'v2.3.0' }}
+
+      - name: Cache ccache objects
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: bixi-lpac-ccache-${{ runner.os }}-${{ runner.arch }}-${{ inputs.lpac_tag || 'v2.3.0' }}-${{ hashFiles('mu300-linux/bixi/euicc/bixi-lpac-qmi-qrtr.c') }}
+          restore-keys: |
+            bixi-lpac-ccache-${{ runner.os }}-${{ runner.arch }}-${{ inputs.lpac_tag || 'v2.3.0' }}-
+            bixi-lpac-ccache-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Fetch lpac source and integrate bixi-lpac-qmi-qrtr.c
         env:
           LPAC_TAG: ${{ inputs.lpac_tag || 'v2.3.0' }}
         run: |
           set -euo pipefail
-          git clone --depth 1 --branch "$LPAC_TAG" https://github.com/estkme-group/lpac.git lpac
+          if [ ! -d lpac-src/.git ]; then
+            rm -rf lpac-src
+            git clone --depth 1 --branch "$LPAC_TAG" https://github.com/estkme-group/lpac.git lpac-src
+          fi
+          rm -rf lpac
+          cp -a lpac-src lpac
           test -s mu300-linux/bixi/euicc/bixi-lpac-qmi-qrtr.c
           cp mu300-linux/bixi/euicc/bixi-lpac-qmi-qrtr.c lpac/driver/apdu/qmi_qrtr.c
           if [ -f mu300-linux/openwrt/patch-lpac.py ]; then
@@ -75,11 +133,16 @@ jobs:
           cmake.write_text(new_text, encoding="utf-8")
           PY
 
-      - name: Build native ARM64 bixi-lpac
+      - name: Build native ARM64 bixi-lpac (Ninja + ccache)
         run: |
           set -euo pipefail
-          cmake -S lpac -B lpac/build \
+          export CCACHE_DIR="$HOME/.cache/ccache"
+          mkdir -p "$CCACHE_DIR"
+          ccache --max-size=256M
+          ccache --zero-stats
+          cmake -G Ninja -S lpac -B lpac/build \
             -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DLPAC_DYNAMIC_LIBEUICC=OFF \
             -DLPAC_DYNAMIC_DRIVERS=OFF \
             -DLPAC_WITH_APDU_PCSC=OFF \
@@ -90,6 +153,7 @@ jobs:
             -DLPAC_WITH_APDU_MBIM=OFF \
             -DLPAC_WITH_HTTP_CURL=ON
           cmake --build lpac/build -j"$(nproc)"
+          ccache --show-stats
           mkdir -p out
           install -Dm755 lpac/build/output/lpac out/bixi-lpac
           strip out/bixi-lpac
@@ -130,7 +194,7 @@ jobs:
       - name: Upload bixi-lpac artifact
         uses: actions/upload-artifact@v4
         with:
-          name: bixi-lpac
+          name: ${{ inputs.release_tag || 'bixi-lpac-r2' }}
           path: |
             out/bixi-lpac
             out/SHA256SUMS
@@ -139,7 +203,8 @@ jobs:
       - name: Publish bixi-lpac GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ inputs.release_tag || 'bixi-lpac' }}
+          TAG: ${{ inputs.release_tag || 'bixi-lpac-r2' }}
+          ALLOW_OVERWRITE: ${{ inputs.allow_overwrite }}
           LPAC_TAG: ${{ inputs.lpac_tag || 'v2.3.0' }}
         run: |
           set -euo pipefail
@@ -150,16 +215,21 @@ jobs:
 
           - APDU drivers: \`qmi_qrtr\`, \`stdio\`
           - HTTP drivers: \`curl\`, \`stdio\`
+          - CI gate: native ARM64 \`gcc -O2 -Wall -Wextra -Werror -Wshadow\` + C/mock QRTR protocol tests (T1-T6)
           - \`bixi-lpac\` SHA-256: \`${SHA}\`
           EON
           )
           if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            if [ "$ALLOW_OVERWRITE" != "true" ]; then
+              echo "ERROR: Refusing to overwrite existing immutable release '${TAG}'" >&2
+              exit 1
+            fi
             gh release upload "$TAG" out/bixi-lpac out/SHA256SUMS -R "$GITHUB_REPOSITORY" --clobber
             gh release edit "$TAG" -R "$GITHUB_REPOSITORY" \
-              --title "bixi-lpac (${LPAC_TAG} + zero-dep AF_QIPCRTR qmi_qrtr)" \
+              --title "bixi-lpac (${TAG}, ${LPAC_TAG} + zero-dep AF_QIPCRTR qmi_qrtr)" \
               --notes "$NOTES"
           else
             gh release create "$TAG" out/bixi-lpac out/SHA256SUMS -R "$GITHUB_REPOSITORY" \
-              --title "bixi-lpac (${LPAC_TAG} + zero-dep AF_QIPCRTR qmi_qrtr)" \
+              --title "bixi-lpac (${TAG}, ${LPAC_TAG} + zero-dep AF_QIPCRTR qmi_qrtr)" \
               --notes "$NOTES"
           fi
