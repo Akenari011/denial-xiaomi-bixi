@@ -107,7 +107,7 @@ log-level: info
 external-controller: 127.0.0.1:9090
 external-ui: /etc/mihomo/ui
 dns: { enable: true, enhanced-mode: fake-ip, nameserver: [223.5.5.5, 119.29.29.29] }
-tun: { enable: true, stack: mixed, auto-route: true, auto-detect-interface: true }
+tun: { enable: true, stack: mixed, auto-route: true, auto-detect-interface: true, dns-hijack: ['any:53'] }
 YAML
 }
 

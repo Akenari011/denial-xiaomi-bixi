@@ -19,7 +19,9 @@ set -euo pipefail
 umask 077
 LC_ALL=C
 export LC_ALL
-PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+if [ "$(id -u)" -eq 0 ] && [ -z "${BIXI_HOTSPOT_TEST_PATH:-}" ]; then
+    PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+fi
 export PATH
 
 RUN_DIR=/run/bixi-hotspot
@@ -31,7 +33,7 @@ DNSMASQ_CONF=$RUN_DIR/dnsmasq.conf
 DNSMASQ_PID=$RUN_DIR/dnsmasq.pid
 DNSMASQ_LEASES=$RUN_DIR/dnsmasq.leases
 STATUS=$RUN_DIR/status.json
-REGDOM_FILE=/etc/conf.d/wireless-regdom
+REGDOM_FILE=${BIXI_WIRELESS_REGDOM_PATH:-/etc/conf.d/wireless-regdom}
 DEFAULT_IFACE=wlan0
 ADDR=10.42.0.1/24
 NET=10.42.0.0/24
@@ -136,6 +138,47 @@ read_country() {
         [A-Z][A-Z]) printf '%s' "$code" ;;
         *) printf '%s' "00" ;;
     esac
+}
+
+check_6ghz_regdom() {
+    local country=$1 iw_out="" ch5_status=""
+    if [ -z "$country" ] || [ "$country" = "00" ] || [ "$country" = "CN" ]; then
+        fail "6 GHz hotspot is disabled under regulatory domain '${country:-00}' (6 GHz 热点在当前国家码 '${country:-00}' 下被监管域禁用，请先切换为允许 6 GHz 的国家码如 JP 或 US)"
+    fi
+    command -v iw >/dev/null 2>&1 || fail "missing required command 'iw' for 6 GHz regulatory preflight (缺少 iw 命令，无法预检 6 GHz 监管域信道)"
+    iw_out=$(iw phy 2>/dev/null || iw list 2>/dev/null || true)
+    if [ -z "$iw_out" ]; then
+        fail "iw phy returned empty output; cannot verify 6 GHz regulatory channels for '$country' (iw phy 无输出，无法确认国家码 '$country' 下 6 GHz 信道是否可用)"
+    fi
+    ch5_status=$(printf '%s\n' "$iw_out" | awk '
+        BEGIN { found5975 = 0; ok5975 = 0; usable_band = 0 }
+        /\*[[:space:]]+[0-9]+(\.[0-9]+)?[[:space:]]+MHz/ {
+            line = tolower($0)
+            freq = 0
+            for (i = 1; i <= NF; i++) {
+                if ($i ~ /^[0-9]+(\.[0-9]+)?$/) {
+                    freq = int($i + 0)
+                    break
+                }
+            }
+            is_bad = (line ~ /disabled/ || line ~ /no ir/ || line ~ /no-ir/ || line ~ /passive scanning/)
+            if (freq == 5975) {
+                found5975 = 1
+                if (!is_bad) ok5975 = 1
+            }
+            if (freq >= 5955 && freq <= 6115 && !is_bad) {
+                usable_band++
+            }
+        }
+        END {
+            if (found5975 && ok5975 && usable_band >= 1) print "ok"
+            else if (!found5975) print "missing"
+            else print "blocked"
+        }
+    ')
+    if [ "$ch5_status" != "ok" ]; then
+        fail "6 GHz channel 5 (5975 MHz / 5955-6115 MHz) is ${ch5_status:-unavailable} (disabled or no IR) in regulatory domain '$country' (当前国家码 '$country' 下 6 GHz 5975 MHz / 信道 5 被监管域禁用或限制 no-IR，请切换允许 6 GHz 的国家码如 JP/US 或改用 5 GHz)"
+    fi
 }
 
 pid_of() {
@@ -470,6 +513,13 @@ cmd_start() {
         validate_password "$password" || fail "invalid password (8-63 printable ASCII characters, no |)"
     fi
 
+    COUNTRY=$(read_country)
+    if [ "$band" = 6ghz ]; then
+        check_6ghz_regdom "$COUNTRY"
+    elif [ "$COUNTRY" = "00" ]; then
+        note "no Wi-Fi country is set; starting without country_code"
+    fi
+
     need_cmd hostapd
     need_cmd dnsmasq
     need_cmd nft
@@ -481,10 +531,6 @@ cmd_start() {
     valid_iface "$IFACE" || fail "invalid wireless interface name"
     UPLINK=$(detect_uplink "$IFACE") || fail "no uplink default route found"
     valid_iface "$UPLINK" || fail "invalid uplink interface name"
-    COUNTRY=$(read_country)
-    if [ "$COUNTRY" = "00" ]; then
-        note "no Wi-Fi country is set; starting without country_code"
-    fi
 
     trap 'abort_start "start failed (line $LINENO)"' ERR
     mkdir -p "$RUN_DIR" "$RUN_DIR/hostapd"
