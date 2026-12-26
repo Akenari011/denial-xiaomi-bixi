@@ -241,14 +241,18 @@ jobs:
             -o "$out/test-security"
           sudo "$out/test-security"
 
-          echo "=== Running bixi-speakers fail-closed test suite ==="
+          echo "=== Running bixi-speakers fail-closed test suite (unprivileged + root) ==="
           spk_dir=phonewave/devices/bixi/rootfs/usr/lib/phonewave
           if [ -x "$spk_dir/test-bixi-speakers.sh" ]; then
             bash -n "$spk_dir/bixi-speakers"
             bash -n "$spk_dir/test-bixi-speakers.sh"
             "$spk_dir/test-bixi-speakers.sh"
+            sudo "$spk_dir/test-bixi-speakers.sh"
           else
             echo "bixi-speakers test script not present on ref ${{ inputs.phonewave_ref }}; skipping"
+          fi
+          if [ -f self/scripts/setup_bixi_speakers_a.sh ]; then
+            bash -n self/scripts/setup_bixi_speakers_a.sh
           fi
 
       - name: Stage bixi-fp-worker and M5 bundle artifacts
@@ -312,4 +316,4 @@ jobs:
             -R "$GITHUB_REPOSITORY" \
             --prerelease \
             --title "$TAG (hardened gf3626-qtee-worker + fail-closed bixi-speakers)" \
-            --notes "Built from Akenari011/phonewave@${PW_REF} (${PW_SHA}). Hardened with -D_FORTIFY_SOURCE=2 -fstack-protector-strong -fstack-clash-protection -Wl,-z,relro,-z,now -Wl,-z,noexecstack; verified GNU_STACK=RW, test-packets, test-assemble, test-security (fail-closed -ENOKEY), and test-bixi-speakers.sh (15/15)."
+            --notes "Built from Akenari011/phonewave@${PW_REF} (${PW_SHA}). Static AArch64 EXEC hardened with -D_FORTIFY_SOURCE=2 -fstack-protector-strong -fstack-clash-protection -Wl,-z,relro,-z,now -Wl,-z,noexecstack (verified GNU_STACK=RW, GNU_RELRO=R, __stack_chk_fail, __fortify_fail; no dynamic segment); verified test-packets, test-assemble, test-security (fail-closed -ENOKEY, non-blocking FIFO reject, cross-process CapEff=0 peer-exe handshake, foo.bak reject), and test-bixi-speakers.sh (23/23 hex+octal+remute)."

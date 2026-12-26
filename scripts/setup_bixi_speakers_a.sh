@@ -5,7 +5,10 @@
 # Safety invariants:
 # - NEVER writes a single byte to /mnt/vendor/persist, /run/persist, or /run/stock-firmware.
 # - NEVER modifies UCM HiFi.conf (operator reviews probe output before removing ASPRX1 bypass).
-# - Automatically backs up any replaced target files and supports full --rollback.
+# - All read-only source and bundle SHA256SUMS checks execute BEFORE creating any target
+#   directory, symlink, backup, or file (zero dirty state on validation failure).
+# - Automatically backs up every replaced path under a unique mktemp backup directory,
+#   rolls back automatically on mid-write failure, and supports explicit --rollback.
 set -euo pipefail
 
 MODE="install"
@@ -23,10 +26,11 @@ Usage: setup_bixi_speakers_a.sh [OPTIONS]
 Options:
   --install              Install cirrus firmware symlinks, copy crus_calr.bin read-only,
                          and optionally install bixi-speakers units (default)
-  --verify-only          Only verify stock firmware, calibration file, and symlinks
+  --verify-only          Only verify stock firmware, calibration file (0600, 12B non-zero),
+                         and firmware symlink targets
   --rollback [BACKUP]    Restore previous backup (defaults to latest backup)
   --bundle-dir DIR       Install bixi-speakers, bixi-speakers.service, 91-bixi-speakers.rules
-                         from DIR (verifies SHA256SUMS if present)
+                         from DIR (strictly requires SHA256SUMS matching all 3 files)
   --odm-fw-dir DIR       Override read-only stock ODM firmware directory
                          (default: /run/stock-firmware/odm/firmware)
   --cal-src PATH         Override read-only source path for crus_calr.bin
@@ -71,6 +75,19 @@ declare -A FW_MAP=(
     ["cs35l43-dsp1-spk-prot-xiaomi-bixi-tb.bin"]="TB-cs35l43-dsp1-spk-prot.bin"
 )
 
+readonly FW_ORDER=(
+    "cs35l43-dsp1-spk-prot-xiaomi-bixi.wmfw"
+    "cs35l43-dsp1-spk-prot-xiaomi-bixi-b.bin"
+    "cs35l43-dsp1-spk-prot-xiaomi-bixi-tf.bin"
+    "cs35l43-dsp1-spk-prot-xiaomi-bixi-tb.bin"
+)
+
+readonly BUNDLE_FILES=(
+    "bixi-speakers"
+    "bixi-speakers.service"
+    "91-bixi-speakers.rules"
+)
+
 detect_persist_cal() {
     if [[ -n "$PERSIST_CAL_SRC" ]]; then
         echo "$PERSIST_CAL_SRC"
@@ -86,6 +103,27 @@ detect_persist_cal() {
         fi
     done
     return 1
+}
+
+verify_cal_file() {
+    local cal_path="$1"
+    local label="$2"
+    if [[ -z "$cal_path" || -L "$cal_path" || ! -f "$cal_path" || ! -r "$cal_path" ]]; then
+        echo "setup_bixi_speakers_a: invalid or missing $label at '$cal_path' (must be regular non-symlink)" >&2
+        return 1
+    fi
+    local sz hex
+    sz=$(stat -c '%s' "$cal_path")
+    if [[ "$sz" != "12" ]]; then
+        echo "setup_bixi_speakers_a: $label '$cal_path' size is $sz bytes (expected exact 12 bytes for 3 amps)" >&2
+        return 1
+    fi
+    hex=$(od -An -tx1 "$cal_path" | tr -d '[:space:]')
+    if [[ "$hex" == "000000000000000000000000" ]]; then
+        echo "setup_bixi_speakers_a: $label '$cal_path' is all-zero (refusing uncalibrated data)" >&2
+        return 1
+    fi
+    return 0
 }
 
 backup_path() {
@@ -106,7 +144,7 @@ backup_path() {
 }
 
 do_rollback() {
-    local bdir="$ROLLBACK_ARG"
+    local bdir="${1:-$ROLLBACK_ARG}"
     if [[ -z "$bdir" ]]; then
         if [[ ! -L "$BACKUP_ROOT/latest" ]]; then
             echo "setup_bixi_speakers_a: no backup found under $BACKUP_ROOT" >&2
@@ -119,35 +157,44 @@ do_rollback() {
         exit 1
     fi
     echo "Rolling back from $bdir ..."
-    # Restore in reverse order of recording.
-    tac "$bdir/manifest.tsv" | while IFS=$'\t' read -r kind abs extra; do
-        case "$kind" in
-            ABSENT)
-                rm -f "$abs"
-                echo "  removed added path: $abs"
-                ;;
-            SYMLINK)
-                mkdir -p "$(dirname "$abs")"
-                ln -sfn "$extra" "$abs"
-                echo "  restored symlink: $abs -> $extra"
-                ;;
-            FILE)
-                mkdir -p "$(dirname "$abs")"
-                cp -a "$bdir/files/$extra" "$abs"
-                echo "  restored file: $abs"
-                ;;
-            *)
-                echo "setup_bixi_speakers_a: unknown manifest entry '$kind'" >&2
-                exit 1
-                ;;
-        esac
-    done
+    if [[ -s "$bdir/manifest.tsv" ]]; then
+        tac "$bdir/manifest.tsv" | while IFS=$'\t' read -r kind abs extra; do
+            case "$kind" in
+                ABSENT)
+                    rm -f "$abs"
+                    echo "  removed added path: $abs"
+                    ;;
+                SYMLINK)
+                    mkdir -p "$(dirname "$abs")"
+                    ln -sfn "$extra" "$abs"
+                    echo "  restored symlink: $abs -> $extra"
+                    ;;
+                FILE)
+                    mkdir -p "$(dirname "$abs")"
+                    cp -a "$bdir/files/$extra" "$abs"
+                    echo "  restored file: $abs"
+                    ;;
+                *)
+                    echo "setup_bixi_speakers_a: unknown manifest entry '$kind'" >&2
+                    exit 1
+                    ;;
+            esac
+        done
+    fi
     echo "Rollback complete."
+}
+
+normalize_odm_dir() {
+    if [[ ! -d "$ODM_FW_DIR" ]]; then
+        echo "setup_bixi_speakers_a: stock ODM firmware directory not found: $ODM_FW_DIR" >&2
+        exit 1
+    fi
+    ODM_FW_DIR="$(readlink -f "$ODM_FW_DIR")"
 }
 
 verify_stock_fw() {
     local dst src_name src_path
-    for dst in "${!FW_MAP[@]}"; do
+    for dst in "${FW_ORDER[@]}"; do
         src_name="${FW_MAP[$dst]}"
         src_path="${ODM_FW_DIR}/${src_name}"
         if [[ ! -f "$src_path" || ! -r "$src_path" || ! -s "$src_path" ]]; then
@@ -157,29 +204,68 @@ verify_stock_fw() {
     done
 }
 
+verify_bundle_strict() {
+    local f sums_file matched line_count uniq_count
+    if [[ ! -d "$BUNDLE_DIR" ]]; then
+        echo "setup_bixi_speakers_a: bundle directory not found: $BUNDLE_DIR" >&2
+        exit 1
+    fi
+    sums_file="$BUNDLE_DIR/SHA256SUMS"
+    if [[ -L "$sums_file" || ! -f "$sums_file" || ! -r "$sums_file" ]]; then
+        echo "setup_bixi_speakers_a: required regular file $sums_file missing or unreadable" >&2
+        exit 1
+    fi
+    for f in "${BUNDLE_FILES[@]}"; do
+        if [[ -L "$BUNDLE_DIR/$f" || ! -f "$BUNDLE_DIR/$f" || ! -r "$BUNDLE_DIR/$f" || ! -s "$BUNDLE_DIR/$f" ]]; then
+            echo "setup_bixi_speakers_a: missing or invalid bundle file $BUNDLE_DIR/$f" >&2
+            exit 1
+        fi
+    done
+    matched=$(grep -E '^[0-9a-fA-F]{64} [ *](bixi-speakers|bixi-speakers\.service|91-bixi-speakers\.rules)$' "$sums_file" || true)
+    if [[ -z "$matched" ]]; then
+        echo "setup_bixi_speakers_a: no valid bundle entries found in $sums_file" >&2
+        exit 1
+    fi
+    line_count=$(printf '%s\n' "$matched" | wc -l | tr -d '[:space:]')
+    uniq_count=$(printf '%s\n' "$matched" | awk '{f=$2; sub(/^\*/, "", f); print f}' | sort -u | wc -l | tr -d '[:space:]')
+    if [[ "$line_count" != "3" || "$uniq_count" != "3" ]]; then
+        echo "setup_bixi_speakers_a: $sums_file must contain exactly 3 distinct entries for bixi-speakers, bixi-speakers.service, 91-bixi-speakers.rules (got lines=$line_count unique=$uniq_count)" >&2
+        exit 1
+    fi
+    echo "[VERIFY] Checking strict SHA256SUMS (3/3 entries) in $BUNDLE_DIR ..."
+    (
+        cd "$BUNDLE_DIR"
+        printf '%s\n' "$matched" | sha256sum -c -
+    )
+}
+
 do_verify() {
+    normalize_odm_dir
     verify_stock_fw
     echo "[OK] Stock ODM CS35L43 firmware files verified in $ODM_FW_DIR"
-    local dst link_path
-    for dst in "${!FW_MAP[@]}"; do
+    local dst link_path expected_real actual_real
+    for dst in "${FW_ORDER[@]}"; do
         link_path="${TARGET_CIRRUS}/${dst}"
-        if [[ ! -f "$link_path" || ! -r "$link_path" ]]; then
-            echo "setup_bixi_speakers_a: missing target firmware link $link_path" >&2
+        expected_real="$(readlink -f "${ODM_FW_DIR}/${FW_MAP[$dst]}")"
+        if [[ ! -L "$link_path" ]]; then
+            echo "setup_bixi_speakers_a: expected firmware symlink at $link_path" >&2
+            exit 1
+        fi
+        actual_real="$(readlink -f "$link_path" || true)"
+        if [[ -z "$actual_real" || "$actual_real" != "$expected_real" || ! -f "$actual_real" || ! -r "$actual_real" || ! -s "$actual_real" ]]; then
+            echo "setup_bixi_speakers_a: firmware symlink $link_path resolves to '$actual_real' (expected '$expected_real')" >&2
             exit 1
         fi
         sha256sum "$link_path"
     done
-    if [[ -L "$TARGET_CAL" || ! -f "$TARGET_CAL" || ! -r "$TARGET_CAL" ]]; then
-        echo "setup_bixi_speakers_a: invalid or missing private calibration $TARGET_CAL" >&2
+    verify_cal_file "$TARGET_CAL" "private calibration"
+    local cal_mode
+    cal_mode=$(stat -c '%a' "$TARGET_CAL")
+    if [[ "$cal_mode" != "600" ]]; then
+        echo "setup_bixi_speakers_a: unexpected calibration mode $cal_mode on $TARGET_CAL (expected 600)" >&2
         exit 1
     fi
-    local sz
-    sz=$(stat -c '%s' "$TARGET_CAL")
-    if [[ "$sz" != "12" ]]; then
-        echo "setup_bixi_speakers_a: unexpected calibration size $sz (expected 12)" >&2
-        exit 1
-    fi
-    echo "[OK] Private calibration copy verified ($sz bytes):"
+    echo "[OK] Private calibration copy verified (12 bytes, non-zero, mode 0600):"
     sha256sum "$TARGET_CAL"
 }
 
@@ -193,32 +279,43 @@ if [[ "$MODE" == "verify" ]]; then
     exit 0
 fi
 
-# --- Install mode ---
+# --- Install mode: ALL read-only preflight checks run BEFORE touching target root ---
+normalize_odm_dir
 verify_stock_fw
 
 CAL_SRC="$(detect_persist_cal || true)"
-if [[ -z "$CAL_SRC" || -L "$CAL_SRC" || ! -f "$CAL_SRC" || ! -r "$CAL_SRC" ]]; then
-    echo "setup_bixi_speakers_a: read-only crus_calr.bin not found (checked /mnt/vendor/persist/audio/crus_calr.bin and /run/persist/audio/crus_calr.bin)" >&2
-    exit 1
+verify_cal_file "$CAL_SRC" "read-only crus_calr.bin"
+
+if [[ -n "$BUNDLE_DIR" ]]; then
+    verify_bundle_strict
 fi
-CAL_SIZE="$(stat -c '%s' "$CAL_SRC")"
-if [[ "$CAL_SIZE" != "12" ]]; then
-    echo "setup_bixi_speakers_a: source $CAL_SRC size is $CAL_SIZE bytes (expected exact 12 bytes for 3 amps)" >&2
-    exit 1
-fi
+
+# --- Write phase with automatic ERR rollback protection ---
+INSTALL_ACTIVE=0
+BDIR=""
+on_install_err() {
+    local rc=$?
+    local line="$1"
+    trap - ERR
+    echo "setup_bixi_speakers_a: write phase failed at line $line (rc=$rc)" >&2
+    if [[ "$INSTALL_ACTIVE" == "1" && -n "$BDIR" && -f "$BDIR/manifest.tsv" ]]; then
+        echo "setup_bixi_speakers_a: automatically rolling back partial changes from $BDIR ..." >&2
+        do_rollback "$BDIR" >&2 || echo "setup_bixi_speakers_a: WARNING: automatic rollback encountered an error; inspect $BDIR" >&2
+    fi
+    exit "$rc"
+}
 
 TS="$(date -u +%Y%m%dT%H%M%SZ)"
-BDIR="${BACKUP_ROOT}/${TS}"
-mkdir -p "$TARGET_STATE" "$BACKUP_ROOT" "$BDIR" "$TARGET_CIRRUS"
+mkdir -p "$TARGET_STATE" "$BACKUP_ROOT" "$TARGET_CIRRUS"
 chmod 0700 "$TARGET_STATE"
+BDIR="$(mktemp -d "${BACKUP_ROOT}/${TS}.XXXXXX")"
 : > "$BDIR/manifest.tsv"
 
+INSTALL_ACTIVE=1
+trap 'on_install_err $LINENO' ERR
+
 # 1. Create cirrus firmware naming symlinks (never copying proprietary binaries into Git).
-for dst in \
-    "cs35l43-dsp1-spk-prot-xiaomi-bixi.wmfw" \
-    "cs35l43-dsp1-spk-prot-xiaomi-bixi-b.bin" \
-    "cs35l43-dsp1-spk-prot-xiaomi-bixi-tf.bin" \
-    "cs35l43-dsp1-spk-prot-xiaomi-bixi-tb.bin"; do
+for dst in "${FW_ORDER[@]}"; do
     src_path="${ODM_FW_DIR}/${FW_MAP[$dst]}"
     link_path="${TARGET_CIRRUS}/${dst}"
     backup_path "$BDIR" "$link_path"
@@ -239,32 +336,17 @@ mv -f "$tmp_cal" "$TARGET_CAL"
 echo "[CAL] Read-only copied $CAL_SRC -> $TARGET_CAL (0600)"
 sha256sum "$TARGET_CAL"
 
-# 3. Optionally verify and install bixi-speakers service + udev rule from bundle directory.
+# 3. Optionally install verified bixi-speakers service + udev rule from bundle directory.
 if [[ -n "$BUNDLE_DIR" ]]; then
-    if [[ ! -d "$BUNDLE_DIR" ]]; then
-        echo "setup_bixi_speakers_a: bundle directory not found: $BUNDLE_DIR" >&2
-        exit 1
-    fi
-    if [[ -f "$BUNDLE_DIR/SHA256SUMS" ]]; then
-        echo "[VERIFY] Checking SHA256SUMS in $BUNDLE_DIR ..."
-        (
-            cd "$BUNDLE_DIR"
-            grep -E ' (bixi-speakers|bixi-speakers\.service|91-bixi-speakers\.rules)$' SHA256SUMS | sha256sum -c -
-        )
-    fi
     declare -A UNIT_MAP=(
         ["bixi-speakers"]="${ROOT_PREFIX}/usr/lib/phonewave/bixi-speakers:0755"
         ["bixi-speakers.service"]="${ROOT_PREFIX}/usr/lib/systemd/system/bixi-speakers.service:0644"
         ["91-bixi-speakers.rules"]="${ROOT_PREFIX}/usr/lib/udev/rules.d/91-bixi-speakers.rules:0644"
     )
-    for f in "bixi-speakers" "bixi-speakers.service" "91-bixi-speakers.rules"; do
+    for f in "${BUNDLE_FILES[@]}"; do
         spec="${UNIT_MAP[$f]}"
         dst="${spec%:*}"
         mode="${spec##*:}"
-        if [[ ! -f "$BUNDLE_DIR/$f" ]]; then
-            echo "setup_bixi_speakers_a: missing $BUNDLE_DIR/$f" >&2
-            exit 1
-        fi
         mkdir -p "$(dirname "$dst")"
         backup_path "$BDIR" "$dst"
         install -m "$mode" "$BUNDLE_DIR/$f" "$dst"
@@ -277,6 +359,9 @@ if [[ -n "$BUNDLE_DIR" ]]; then
 fi
 
 ln -sfn "$BDIR" "$BACKUP_ROOT/latest"
+INSTALL_ACTIVE=0
+trap - ERR
+
 echo "[DONE] Backup recorded at: $BDIR"
 echo "       Rollback command:   $0 --rollback $BDIR"
 echo "       Note: HiFi.conf was intentionally NOT modified; verify crus_calr.bin slot order"
