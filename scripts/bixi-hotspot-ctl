@@ -381,6 +381,16 @@ write_hostapd_conf() {
                 ;;
             a)
                 if read_5ghz_160_pref && can_5ghz_160; then
+                    local iw_vht="" vht_chwidth=1 vht_seg0=42 vht_extra=""
+                    iw_vht=$(iw phy 2>/dev/null || true)
+                    if printf '%s\n' "$iw_vht" | grep -q 'Supported Channel Width: 160 MHz'; then
+                        vht_chwidth=2
+                        vht_seg0=50
+                        vht_extra="[VHT160]"
+                        if printf '%s\n' "$iw_vht" | grep -q 'short GI (160 MHz)'; then
+                            vht_extra="${vht_extra}[SHORT-GI-160]"
+                        fi
+                    fi
                     printf '%s\n' \
                         "hw_mode=a" \
                         "channel=36" \
@@ -388,9 +398,9 @@ write_hostapd_conf() {
                         "ieee80211n=1" \
                         "ht_capab=[HT40+][SHORT-GI-20][SHORT-GI-40][MAX-AMSDU-7935]" \
                         "ieee80211ac=1" \
-                        "vht_oper_chwidth=2" \
-                        "vht_oper_centr_freq_seg0_idx=50" \
-                        "vht_capab=[MAX-MPDU-11454][VHT160][RXLDPC][SHORT-GI-80][SHORT-GI-160][TX-STBC-2BY1][RX-STBC-1][MAX-A-MPDU-LEN-EXP7]"
+                        "vht_oper_chwidth=$vht_chwidth" \
+                        "vht_oper_centr_freq_seg0_idx=$vht_seg0" \
+                        "vht_capab=[MAX-MPDU-11454]${vht_extra}[RXLDPC][SHORT-GI-80][TX-STBC-2BY1][RX-STBC-1][MAX-A-MPDU-LEN-EXP7]"
                     if [ "$std" -ge 6 ]; then
                         printf '%s\n' \
                             "ieee80211ax=1" \
