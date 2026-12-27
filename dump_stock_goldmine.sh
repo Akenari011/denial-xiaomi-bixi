@@ -68,8 +68,8 @@ echo "--- 原厂双卡语音/IMS 注册状态 (dumpsys telephony.registry / ims 
 dumpsys isub 2>/dev/null | grep -iE 'simSlot|mcc|mnc|carrier|displayName|subId|isEmbedded' | redact | head -n 40 || true
 dumpsys phone 2>/dev/null | grep -iE 'mImsRegistered|mVoiceRegState|mDataRegState|isVolte|isWifiCalling|mServiceState|imsFeature|RegTech' | redact | head -n 40 || true
 
-echo "--- 原厂 radio logcat 中 IMS / SIP / RTP / MBN 关键事件 (末 60 行，已脱敏) ---"
-logcat -b radio -d 2>/dev/null | grep -iE 'IMS|VoLTE|RTP|SDP|SIP|MBN|PDC|QMI_IMSA|QMI_VOICE|audio|codec|handover|call_state|originate|answer|480|403|408|180|183|200 OK' | tail -n 60 | redact || true
+echo "--- 原厂 radio logcat 中 IMS / VoLTE / 通话拨出关键事件 (末 250 行，已脱敏) ---"
+logcat -b radio -d 2>/dev/null | grep -iE 'ims|volte|sip|rtp|sdp|qmi|voice|dial|originate|call_state|codec|amr|evs|audio|sub|mbn|pdc|handover|480|403|408|180|183|200|invite|ring|alert|connect' | tail -n 250 | redact || true
 
 echo "--- 原厂 MBN / IMS / qcril / 语音音频配置路径 ---"
 find /vendor/etc/data /vendor/etc/ims /odm/etc /vendor/rfs /data/vendor/modem_config -maxdepth 4 \( -iname '*ims*' -o -iname '*volte*' -o -iname '*mbn*' -o -iname '*carrier*' -o -iname '*qcril*' -o -iname '*hk*' -o -iname '*unicom*' -o -iname '*cu*' \) 2>/dev/null | redact | head -n 60 || true
