@@ -71,8 +71,17 @@ dumpsys phone 2>/dev/null | grep -iE 'mImsRegistered|mVoiceRegState|mDataRegStat
 echo "--- 原厂 radio logcat 中 IMS / SIP / RTP / MBN 关键事件 (末 60 行，已脱敏) ---"
 logcat -b radio -d 2>/dev/null | grep -iE 'IMS|VoLTE|RTP|SDP|SIP|MBN|PDC|QMI_IMSA|QMI_VOICE|audio|codec|handover|call_state|originate|answer|480|403|408|180|183|200 OK' | tail -n 60 | redact || true
 
-echo "--- 原厂 MBN / IMS 配置路径 ---"
-find /vendor/etc/data /odm/etc /vendor/rfs -maxdepth 4 \( -iname '*ims*' -o -iname '*volte*' -o -iname '*mbn*' -o -iname '*carrier*' \) 2>/dev/null | head -n 40 || true
+echo "--- 原厂 MBN / IMS / qcril / 语音音频配置路径 ---"
+find /vendor/etc/data /vendor/etc/ims /odm/etc /vendor/rfs /data/vendor/modem_config -maxdepth 4 \( -iname '*ims*' -o -iname '*volte*' -o -iname '*mbn*' -o -iname '*carrier*' -o -iname '*qcril*' -o -iname '*hk*' -o -iname '*unicom*' -o -iname '*cu*' \) 2>/dev/null | redact | head -n 60 || true
+echo "--- 原厂 VoLTE 音频/RTP 服务二进制与配置文件清单 ---"
+ls -la /vendor/bin/*ims* /vendor/bin/*qcril* /vendor/bin/*cnd* /vendor/bin/*netmgr* /system_ext/bin/*ims* 2>/dev/null || true
+echo "--- 原厂 mem_sleep / cpuidle / rpmh_stats / wakeup_sources Top15 ---"
+cat /sys/power/mem_sleep 2>/dev/null || true
+head -n 1 /sys/devices/system/cpu/cpu0/cpuidle/state*/name 2>/dev/null || true
+cat /sys/kernel/debug/rpmh_stats/master_stats /sys/power/system_sleep/stats 2>/dev/null || true
+if [ -r /sys/kernel/debug/wakeup_sources ]; then
+  sort -k7 -nr /sys/kernel/debug/wakeup_sources 2>/dev/null | head -n 16 || true
+fi
 
 echo ""
 echo "================ 6. 打包原厂核心相机配置与充电模块 (纯只读复制) ================"
