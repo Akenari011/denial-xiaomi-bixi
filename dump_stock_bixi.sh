@@ -3,8 +3,7 @@
 # Never writes to any block device or system partition.
 
 OUT=/sdcard/Download/bixi_stock_dump.txt
-exec > >(tee "$OUT") 2>&1 || true
-
+run_dump() {
 echo "=== 1. 原厂 Power Supply 全量状态 (重点看 90-100% 充放电与 FV/FCC/ICL) ==="
 for d in /sys/class/power_supply/*; do
   [ -d "$d" ] || continue
@@ -47,7 +46,7 @@ if [ -d /sys/kernel/debug/votable ]; then
     [ -d "$vdir" ] || continue
     vn=$(basename "$vdir")
     case "$vn" in
-      *FV*|*FCC*|*ICL*|*ITERM*|*CHG*|*BATT*|*USB*|*CP*|*BUCK*|*XM*|*MCA*|*FV_*)
+      *FV*|*FCC*|*ICL*|*ITERM*|*CHG*|*BATT*|*USB*|*CP*|*BUCK*|*XM*|*MCA*)
         echo "  [votable $vn]"
         cat "$vdir/status" 2>/dev/null | head -n 20
         ;;
@@ -79,3 +78,5 @@ if [ -r /sys/kernel/debug/pm_genpd/pm_genpd_summary ]; then
 fi
 
 echo "=== 采集完成！结果已同步保存到 $OUT ==="
+}
+run_dump 2>&1 | tee "$OUT"
