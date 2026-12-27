@@ -248,11 +248,46 @@ stop_processes() {
     rm -f "$STATUS" "$STATUS.tmp" "$HOSTAPD_CONF" "$DNSMASQ_CONF"
 }
 
+can_5ghz_160() {
+    local iw_out=""
+    command -v iw >/dev/null 2>&1 || return 1
+    iw_out=$(iw phy 2>/dev/null || iw list 2>/dev/null || true)
+    [ -n "$iw_out" ] || return 1
+    printf '%s\n' "$iw_out" | awk '
+        BEGIN { ok = 0; bad = 0 }
+        /\*[[:space:]]+[0-9]+(\.[0-9]+)?[[:space:]]+MHz/ {
+            line = tolower($0)
+            freq = 0
+            for (i = 1; i <= NF; i++) {
+                if ($i ~ /^[0-9]+(\.[0-9]+)?$/) { freq = int($i + 0); break }
+            }
+            if (freq >= 5180 && freq <= 5320) {
+                if (line ~ /disabled/ || line ~ /no ir/ || line ~ /no-ir/) bad = 1
+                else ok++
+            }
+        }
+        END { exit((ok >= 8 && !bad) ? 0 : 1) }
+    '
+}
+
+read_5ghz_160_pref() {
+    if [ "${BIXI_5G_160MHZ:-}" = "1" ]; then
+        return 0
+    fi
+    if [ -r /etc/default/bixi-hotspot ] && grep -qE '^[[:space:]]*BIXI_5G_160MHZ=["'\'']?1["'\'']?[[:space:]]*$' /etc/default/bixi-hotspot 2>/dev/null; then
+        return 0
+    fi
+    return 1
+}
+
 setup_policy_rules() {
-    # Remove any legacy bypass rules so hotspot clients share mihomo TUN when active.
+    # Remove any legacy bypass rules so hotspot clients share mihomo TUN when active,
+    # while keeping return traffic to 10.42.0.0/24 routed cleanly via main table.
     if command -v ip >/dev/null 2>&1; then
         ip -4 rule del pref 8990 iif "$IFACE" lookup main 2>/dev/null || true
         ip -4 rule del pref 8991 to "$NET" lookup main 2>/dev/null || true
+        ip -4 rule del pref 100 to "$NET" lookup main 2>/dev/null || true
+        ip -4 rule add pref 100 to "$NET" lookup main 2>/dev/null || true
     fi
     sysctl -w net.ipv4.conf.all.rp_filter=0 "net.ipv4.conf.$IFACE.rp_filter=0" >/dev/null 2>&1 || true
 }
@@ -261,6 +296,7 @@ remove_policy_rules() {
     if command -v ip >/dev/null 2>&1; then
         ip -4 rule del pref 8990 iif "$IFACE" lookup main 2>/dev/null || true
         ip -4 rule del pref 8991 to "$NET" lookup main 2>/dev/null || true
+        ip -4 rule del pref 100 to "$NET" lookup main 2>/dev/null || true
     fi
 }
 
@@ -344,44 +380,73 @@ write_hostapd_conf() {
                 fi
                 ;;
             a)
-                printf '%s\n' \
-                    "hw_mode=a" \
-                    "channel=36" \
-                    "ieee80211n=1" \
-                    "ht_capab=[HT40+][SHORT-GI-20][SHORT-GI-40]" \
-                    "ieee80211ac=1" \
-                    "vht_oper_chwidth=1" \
-                    "vht_oper_centr_freq_seg0_idx=42"
-                if [ "$std" -ge 6 ]; then
+                if read_5ghz_160_pref && can_5ghz_160; then
                     printf '%s\n' \
-                        "ieee80211ax=1" \
-                        "he_bss_color=1" \
-                        "he_oper_chwidth=1" \
-                        "he_oper_centr_freq_seg0_idx=42"
-                fi
-                if [ "$std" -ge 7 ]; then
+                        "hw_mode=a" \
+                        "channel=36" \
+                        "ieee80211h=1" \
+                        "ieee80211n=1" \
+                        "ht_capab=[HT40+][SHORT-GI-20][SHORT-GI-40][MAX-AMSDU-7935]" \
+                        "ieee80211ac=1" \
+                        "vht_oper_chwidth=2" \
+                        "vht_oper_centr_freq_seg0_idx=50" \
+                        "vht_capab=[MAX-MPDU-11454][VHT160][RXLDPC][SHORT-GI-80][SHORT-GI-160][TX-STBC-2BY1][RX-STBC-1][MAX-A-MPDU-LEN-EXP7]"
+                    if [ "$std" -ge 6 ]; then
+                        printf '%s\n' \
+                            "ieee80211ax=1" \
+                            "he_bss_color=1" \
+                            "he_oper_chwidth=2" \
+                            "he_oper_centr_freq_seg0_idx=50" \
+                            "he_su_beamformer=1"
+                    fi
+                    if [ "$std" -ge 7 ]; then
+                        printf '%s\n' \
+                            "ieee80211be=1" \
+                            "eht_oper_chwidth=2" \
+                            "eht_oper_centr_freq_seg0_idx=50"
+                    fi
+                else
                     printf '%s\n' \
-                        "ieee80211be=1" \
-                        "eht_oper_chwidth=1" \
-                        "eht_oper_centr_freq_seg0_idx=42"
+                        "hw_mode=a" \
+                        "channel=149" \
+                        "ieee80211n=1" \
+                        "ht_capab=[HT40+][SHORT-GI-20][SHORT-GI-40][MAX-AMSDU-7935]" \
+                        "ieee80211ac=1" \
+                        "vht_oper_chwidth=1" \
+                        "vht_oper_centr_freq_seg0_idx=155" \
+                        "vht_capab=[MAX-MPDU-11454][RXLDPC][SHORT-GI-80][TX-STBC-2BY1][RX-STBC-1][MAX-A-MPDU-LEN-EXP7]"
+                    if [ "$std" -ge 6 ]; then
+                        printf '%s\n' \
+                            "ieee80211ax=1" \
+                            "he_bss_color=1" \
+                            "he_oper_chwidth=1" \
+                            "he_oper_centr_freq_seg0_idx=155" \
+                            "he_su_beamformer=1"
+                    fi
+                    if [ "$std" -ge 7 ]; then
+                        printf '%s\n' \
+                            "ieee80211be=1" \
+                            "eht_oper_chwidth=1" \
+                            "eht_oper_centr_freq_seg0_idx=155"
+                    fi
                 fi
                 ;;
             6ghz)
                 printf '%s\n' \
                     "hw_mode=a" \
-                    "op_class=133" \
+                    "op_class=134" \
                     "channel=5" \
                     "ieee80211ax=1" \
                     "he_bss_color=1" \
-                    "he_oper_chwidth=1" \
-                    "he_oper_centr_freq_seg0_idx=7" \
+                    "he_oper_chwidth=2" \
+                    "he_oper_centr_freq_seg0_idx=15" \
                     "he_6ghz_reg_pwr_type=0" \
                     "fils_discovery_max_interval=20"
                 if [ "$std" -ge 7 ]; then
                     printf '%s\n' \
                         "ieee80211be=1" \
-                        "eht_oper_chwidth=1" \
-                        "eht_oper_centr_freq_seg0_idx=7"
+                        "eht_oper_chwidth=2" \
+                        "eht_oper_centr_freq_seg0_idx=15"
                 fi
                 ;;
         esac
@@ -540,7 +605,8 @@ cmd_start() {
     if [ "$band" = 6ghz ]; then
         check_6ghz_regdom "$COUNTRY"
     elif [ "$COUNTRY" = "00" ]; then
-        note "no Wi-Fi country is set; starting without country_code"
+        iw reg set CN 2>/dev/null || true
+        COUNTRY="CN"
     fi
 
     need_cmd hostapd
@@ -576,14 +642,37 @@ cmd_start() {
     setup_policy_rules
     effective_std=$std
     if ! start_hostapd; then
-        if grep -q '^mld_ap=1$' "$HOSTAPD_CONF"; then
+        # If 160 MHz failed (e.g., DFS or firmware width limit), seamlessly step back to 80 MHz.
+        if grep -qE '^(vht|he|eht)_oper_chwidth=2$' "$HOSTAPD_CONF"; then
             {
-                printf '%s hostapd failed with mld_ap=1; retrying single-link 802.11be\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')"
+                printf '%s hostapd failed at 160 MHz; falling back to 80 MHz\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')"
                 tail -n 5 "$HOSTAPD_LOG" 2>/dev/null || true
             } >> "$FALLBACK_LOG" 2>/dev/null || true
             reset_iface_down __ap
-            sed -i -e '/^mld_ap=/d' "$HOSTAPD_CONF"
+            if [ "$band" = "a" ]; then
+                BIXI_5G_160MHZ=0 write_hostapd_conf "$band" "$std" "$sec" "$hidden" "$ssid" "$password" "$COUNTRY"
+                sed -i -e 's/^channel=36$/channel=149/' \
+                    -e '/^ieee80211h=/d' \
+                    -e 's/\[VHT160\]//g' -e 's/\[SHORT-GI-160\]//g' \
+                    -e 's/_oper_chwidth=2/_oper_chwidth=1/g' \
+                    -e 's/_centr_freq_seg0_idx=50/_centr_freq_seg0_idx=155/g' "$HOSTAPD_CONF"
+            elif [ "$band" = "6ghz" ]; then
+                sed -i -e 's/^op_class=134$/op_class=133/' \
+                    -e 's/_oper_chwidth=2/_oper_chwidth=1/g' \
+                    -e 's/_centr_freq_seg0_idx=15/_centr_freq_seg0_idx=7/g' "$HOSTAPD_CONF"
+            fi
             chmod 600 "$HOSTAPD_CONF"
+        fi
+        if ! pid_alive "$HOSTAPD_PID" && ! start_hostapd; then
+            if grep -q '^mld_ap=1$' "$HOSTAPD_CONF"; then
+                {
+                    printf '%s hostapd failed with mld_ap=1; retrying single-link 802.11be\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')"
+                    tail -n 5 "$HOSTAPD_LOG" 2>/dev/null || true
+                } >> "$FALLBACK_LOG" 2>/dev/null || true
+                reset_iface_down __ap
+                sed -i -e '/^mld_ap=/d' "$HOSTAPD_CONF"
+                chmod 600 "$HOSTAPD_CONF"
+            fi
         fi
         if ! pid_alive "$HOSTAPD_PID" && ! start_hostapd; then
             if grep -q '^ieee80211be=1$' "$HOSTAPD_CONF"; then
@@ -605,11 +694,11 @@ cmd_start() {
             fi
         fi
     fi
-    # Wait briefly for hostapd to bring the AP up before assigning IPv4 and starting dnsmasq.
+    # Wait briefly for hostapd to bring the AP up (or enter DFS CAC on 160 MHz) before assigning IPv4.
     if command -v hostapd_cli >/dev/null 2>&1; then
         local w=0
         while [ "$w" -lt 25 ]; do
-            if hostapd_cli -p "$RUN_DIR/hostapd" status 2>/dev/null | grep -q '^state=ENABLED$'; then
+            if hostapd_cli -p "$RUN_DIR/hostapd" status 2>/dev/null | grep -qE '^state=(ENABLED|DFS)$'; then
                 break
             fi
             sleep 0.2
@@ -622,11 +711,18 @@ cmd_start() {
     fi
     ip -4 addr flush dev "$IFACE" 2>/dev/null || true
     ip addr add "$ADDR" dev "$IFACE"
+    if [ -x /usr/local/bin/bixi-rps-accel.sh ]; then
+        /usr/local/bin/bixi-rps-accel.sh >/dev/null 2>&1 || true
+    fi
     if ! start_dnsmasq; then
         tail -n 5 "$RUN_DIR/dnsmasq.log" >&2 2>/dev/null || true
         abort_start "dnsmasq failed to start"
     fi
     write_status "$effective_std" "$IFACE" "$band" "$ssid" "$sec" "$hidden"
+    if [ -r /usr/local/libexec/bixi-owrt-bridge.py ]; then
+        /usr/bin/python3 /usr/local/libexec/bixi-owrt-bridge.py --apply-guard >/dev/null 2>&1 || true
+        systemctl try-restart --no-block bixi-openwrt.service >/dev/null 2>&1 || true
+    fi
     trap - ERR
     printf 'bixi-hotspot-ctl: hotspot started on %s (%s, Wi-Fi %s, %s)\n' "$IFACE" "$band" "$effective_std" "$sec"
 }
@@ -645,6 +741,9 @@ cmd_stop() {
     remove_nft
     clear_address
     rm -f "$STATUS" "$STATUS.tmp" "$HOSTAPD_CONF" "$DNSMASQ_CONF"
+    if [ -r /usr/local/libexec/bixi-owrt-bridge.py ]; then
+        /usr/bin/python3 /usr/local/libexec/bixi-owrt-bridge.py --apply-guard >/dev/null 2>&1 || true
+    fi
     restore_nm
     printf 'bixi-hotspot-ctl: hotspot stopped\n'
 }
