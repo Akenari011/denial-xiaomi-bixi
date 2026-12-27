@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Safe Slot-A online (Denial Linux) upgrader for the bixi low-power + 3-camera test kernel (7.4.0+).
+"""Safe Slot-A online (Denial Linux) upgrader for bixi-cam-lp-v3 kernel (7.4.0+).
 
 - Never touches Slot B (boot_b / init_boot_b / super / persist).
-- Removes clk_ignore_unused / pd_ignore_unused from bootargs for real power-domain collapse.
-- Adds 256 MiB CMA, camss-csid-980 C-PHY fix, PM8010M + GPIO127 camera rails, and all 3 cameras:
-  front OV32B40 (i2c9@0x10 -> CSIPHY4), rear ultra-wide S5KJN5 + GT9764 (i2c8@0x3d/0x0c -> CSIPHY2),
-  rear main OVX8000/OV50E40 (cci0_i2c1@0x36 -> CSIPHY1).
-- Preserves verified pure-C 67W MiPPS charger, genuine WCN7860 hw2.0 amss20.bin, and audio topology.
+- Includes stock Xiaomi 98%->100% JEITA full-charge driver (ITERM=248mA, VTERM+20mV, CP_STATE).
+- Adds 50MP main OV50E40 autofocus (GT9764 @ cci0_i2c1 0x0c) + stock silent damping (0x06/0x07)
+  and stepped anti-knock move for both OV50E40 & S5KJN5 VCMs.
+- Embeds stock Xiaomi 5-point CCM + 17x13 golden lens shading for all 3 cameras in tail braun/.
+- Adds quadratic perceptual 14-bit DBV backlight mapping (2..3200 nit) matching stock HyperOS curve.
+- Applies stock 170.0 Hz (5882 us) LRA haptics period and loglevel=4 quiet console.
 - Full 96 MiB boot_a backup + full readback SHA-256 verification with automatic rollback on mismatch.
 """
 import hashlib
@@ -20,26 +21,35 @@ import time
 
 KERNEL_REL = "7.4.0+"
 BASE_URL = "https://github.com/Akenari011/denial-xiaomi-bixi/raw/bixi-cam-lp-v1"
-IMG_ZST_SHA256 = "c20a38b40c79c2f53742071a40d031a06782726dc4b0dfd4dca3400c44ee8315"
-IMG_RAW_SHA256 = "e751cb41d46bbf85401e137c6d83af908281db62ab2a215741eea2a631c7184f"
-TREE_SHA256 = "6368363e2537a2e45340fc9163de01c32fcbbffc608d9fb749aafb0c7e02bbda"
+IMG_ZST_SHA256 = "b5b9dfa7009d0ff799c3667f6ea6b4aa8bfee2f7d75b2b7c525f62f92052255c"
+IMG_RAW_SHA256 = "31ba69224481bae655dad0376a82445ab6d913cbce079260c08f595dc04b4a49"
+TREE_SHA256 = "0ceebeb34da7fcbb2df67955c448e4b9a7a728de9e97bf6ce6f6126c267a63f0"
 TEEFP_SHA256 = "c87dd76ee6bbaf18fe0e4583360d5525f46203a1cf1343b37a6ec4cab2093969"
 PATCH_URL = "https://github.com/Akenari011/denial-xiaomi-bixi/releases/download/bixi-k102-boot-2/patch-boot-gki"
 PATCH_SHA256 = "028e22da7d7d3376949554cdab8e05e7183032cd457209a1a26761e8880c4297"
 BOOT_PART_SIZE = 100663296  # 96 MiB
 
 BRAUN_SENSORS = {
+    "ov50e40.toml": (
+        "# OmniVision OV50E40 (bixi main): cap AE at 12x for clean low-light shots.\n"
+        "black = 64\n"
+        "white = 1000\n"
+        "analogue_gain = { m0 = 1, c0 = 0, m1 = 0, c1 = 1024 }\n"
+        "max_gain = 12\n"
+    ),
     "ov32b40.toml": (
-        "# OmniVision OV32B40. Gain is code / 256 from 0x0100 to 0x0f80 (15.5x).\n"
+        "# OmniVision OV32B40 (bixi front): gain is code / 256; cap AE at 8x.\n"
         "black = 64\n"
         "white = 1000\n"
         "analogue_gain = { m0 = 1, c0 = 0, m1 = 0, c1 = 256 }\n"
+        "max_gain = 8\n"
     ),
     "s5kjn5.toml": (
-        "# Samsung S5KJN5. Gain is code / 32 from 0x0020 (1x).\n"
+        "# Samsung S5KJN5 (bixi ultrawide): gain is code / 32; cap AE at 8x.\n"
         "black = 64\n"
+        "white = 1000\n"
         "analogue_gain = { m0 = 1, c0 = 0, m1 = 0, c1 = 32 }\n"
-        "max_gain = 16\n"
+        "max_gain = 8\n"
     ),
 }
 
@@ -305,22 +315,24 @@ def main() -> int:
         if sensors_dir.is_dir():
             for name, content in BRAUN_SENSORS.items():
                 target = sensors_dir / name
-                if not target.exists():
-                    tmp = target.with_name(f".{name}.tmp.{os.getpid()}")
-                    tmp.write_text(content, encoding="utf-8")
-                    os.chmod(tmp, 0o644)
-                    tmp.replace(target)
-                    print(f"  [已补齐] {target}")
+                if target.exists():
+                    shutil.copyfile(target, backup_dir / f"braun_sensor_{name}.before_v3_{ts}")
+                tmp = target.with_name(f".{name}.tmp.{os.getpid()}")
+                tmp.write_text(content, encoding="utf-8")
+                os.chmod(tmp, 0o644)
+                tmp.replace(target)
+                print(f"  [已更新] {target}")
 
         if Path("/etc/systemd/system/bixi-audio-tplg-override.service").exists():
             subprocess.run(["systemctl", "disable", "bixi-audio-tplg-override.service"], check=False)
             for wants_link in Path("/etc/systemd/system").glob("*.wants/bixi-audio-tplg-override.service"):
                 wants_link.unlink(missing_ok=True)
 
-        print("\n=== 刷入成功！省电(去clk/pd_ignore_unused) + 三摄测试内核已写入 boot_a ===")
+        print("\n=== 刷入成功！bixi-cam-lp-v3 终极原厂融合内核已写入 boot_a ===")
+        print("包含: 98%->100%原厂满充 | 主摄AF+双摄静音阻尼 | 三摄原厂色彩+暗角 | 2..3200nit感知背光 | 170Hz线性马达 | loglevel=4")
         print(f"boot_a 原备份: {backup_img}")
         print(f"boot_a 原 SHA: {backup_sha}")
-        print("现在请执行 sudo reboot 重启，重启后运行三摄与省电验收命令！")
+        print("请先继续运行用户态全量原厂调优脚本，再 sudo reboot 一次生效！")
     return 0
 
 
