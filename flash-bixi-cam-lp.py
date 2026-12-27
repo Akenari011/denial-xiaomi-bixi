@@ -1,0 +1,332 @@
+#!/usr/bin/env python3
+"""Safe Slot-A online (Denial Linux) upgrader for the bixi low-power + 3-camera test kernel (7.4.0+).
+
+- Never touches Slot B (boot_b / init_boot_b / super / persist).
+- Removes clk_ignore_unused / pd_ignore_unused from bootargs for real power-domain collapse.
+- Adds 256 MiB CMA, camss-csid-980 C-PHY fix, PM8010M + GPIO127 camera rails, and all 3 cameras:
+  front OV32B40 (i2c9@0x10 -> CSIPHY4), rear ultra-wide S5KJN5 + GT9764 (i2c8@0x3d/0x0c -> CSIPHY2),
+  rear main OVX8000/OV50E40 (cci0_i2c1@0x36 -> CSIPHY1).
+- Preserves verified pure-C 67W MiPPS charger, genuine WCN7860 hw2.0 amss20.bin, and audio topology.
+- Full 96 MiB boot_a backup + full readback SHA-256 verification with automatic rollback on mismatch.
+"""
+import hashlib
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+KERNEL_REL = "7.4.0+"
+BASE_URL = "https://github.com/Akenari011/denial-xiaomi-bixi/raw/bixi-cam-lp-v1"
+IMG_ZST_SHA256 = "38ab8bffe745a59cbb8198eaceec68d829dbdef78df7d962196eefca39f2b49e"
+IMG_RAW_SHA256 = "a532bdb0a94c1bd73d145706c36daa448ee8d49023d74cef730a2459653a7369"
+TREE_SHA256 = "6368363e2537a2e45340fc9163de01c32fcbbffc608d9fb749aafb0c7e02bbda"
+TEEFP_SHA256 = "c87dd76ee6bbaf18fe0e4583360d5525f46203a1cf1343b37a6ec4cab2093969"
+PATCH_URL = "https://github.com/Akenari011/denial-xiaomi-bixi/releases/download/bixi-k102-boot-2/patch-boot-gki"
+PATCH_SHA256 = "028e22da7d7d3376949554cdab8e05e7183032cd457209a1a26761e8880c4297"
+BOOT_PART_SIZE = 100663296  # 96 MiB
+
+BRAUN_SENSORS = {
+    "ov32b40.toml": (
+        "# OmniVision OV32B40. Gain is code / 256 from 0x0100 to 0x0f80 (15.5x).\n"
+        "black = 64\n"
+        "white = 1000\n"
+        "analogue_gain = { m0 = 1, c0 = 0, m1 = 0, c1 = 256 }\n"
+    ),
+    "s5kjn5.toml": (
+        "# Samsung S5KJN5. Gain is code / 32 from 0x0020 (1x).\n"
+        "black = 64\n"
+        "analogue_gain = { m0 = 1, c0 = 0, m1 = 0, c1 = 32 }\n"
+        "max_gain = 16\n"
+    ),
+}
+
+
+def sha256_file(path: Path, limit: int | None = None) -> str:
+    h = hashlib.sha256()
+    rem = limit
+    with open(path, "rb") as f:
+        while True:
+            chunk_sz = 1048576 if rem is None else min(1048576, rem)
+            if chunk_sz <= 0:
+                break
+            buf = f.read(chunk_sz)
+            if not buf:
+                break
+            h.update(buf)
+            if rem is not None:
+                rem -= len(buf)
+    return h.hexdigest()
+
+
+def download_verified(url: str, dst: Path, expected_sha: str) -> None:
+    if dst.is_file() and sha256_file(dst) == expected_sha:
+        print(f"  [缓存命中] {dst.name} ({expected_sha[:12]}...)")
+        return
+    print(f"  [下载中] {dst.name} ...")
+    part = dst.with_suffix(dst.suffix + ".part")
+    subprocess.run(
+        ["curl", "-fSL", "--retry", "3", "--connect-timeout", "15", "-o", str(part), url],
+        check=True,
+    )
+    got = sha256_file(part)
+    if got != expected_sha:
+        part.unlink(missing_ok=True)
+        raise RuntimeError(f"SHA-256 校验失败: {dst.name} (期望 {expected_sha}, 实际 {got})")
+    part.replace(dst)
+    print(f"  [校验通过] {dst.name} ({got[:12]}...)")
+
+
+def find_boot_a() -> Path:
+    for cand in ("/dev/disk/by-partlabel/boot_a", "/dev/block/by-name/boot_a"):
+        p = Path(cand)
+        if p.exists():
+            return p
+    raise RuntimeError("未找到 boot_a 分区设备 (/dev/disk/by-partlabel/boot_a)")
+
+
+def ensure_tool(name: str, pkg: str) -> str:
+    for cand in (shutil.which(name), f"/usr/bin/{name}", f"/system/bin/{name}"):
+        if cand and os.access(cand, os.X_OK):
+            return cand
+    if shutil.which("pacman"):
+        print(f"==> 正在安装 {pkg} ...")
+        subprocess.run(["pacman", "-Sy", "--noconfirm", "--needed", pkg], check=True)
+        found = shutil.which(name)
+        if found:
+            return found
+    raise RuntimeError(f"未找到 {name}，请先安装 {pkg}")
+
+
+def copy_fw(src: Path, dst: Path) -> None:
+    if not src.is_file():
+        raise RuntimeError(f"缺少宿主机固件文件: {src}")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(src, dst)
+    os.chmod(dst, 0o644)
+
+
+def atomic_install(src: Path, dst: Path, mode: int = 0o644) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(f".{dst.name}.tmp.{os.getpid()}")
+    shutil.copyfile(src, tmp)
+    os.chmod(tmp, mode)
+    tmp.replace(dst)
+
+
+def main() -> int:
+    if os.geteuid() != 0:
+        print("请使用 sudo 运行。", file=sys.stderr)
+        return 1
+
+    boot_a = find_boot_a()
+    mkfs_erofs = ensure_tool("mkfs.erofs", "erofs-utils")
+    zstd_bin = ensure_tool("zstd", "zstd")
+    fw_root = Path("/usr/lib/firmware")
+    if not fw_root.is_dir():
+        print("错误: 未找到 /usr/lib/firmware，请在 Denial 系统内运行。", file=sys.stderr)
+        return 1
+
+    cache_dir = Path("/var/cache/bixi-cam-lp-v1")
+    backup_dir = Path("/var/backups")
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    backup_dir.mkdir(parents=True, exist_ok=True)
+
+    print("==> 1. 下载并严格校验省电+三摄测试内核产物 (7.4.0+)")
+    img_zst = cache_dir / "Image.zst"
+    img_path = cache_dir / "Image"
+    tree_tar = cache_dir / "bixi-cam-lp-tail-tree.tar.gz"
+    teefp_path = cache_dir / "tee-fp.ko"
+    patch_bin = cache_dir / "patch-boot-gki"
+
+    download_verified(f"{BASE_URL}/Image.zst", img_zst, IMG_ZST_SHA256)
+    download_verified(f"{BASE_URL}/bixi-cam-lp-tail-tree.tar.gz", tree_tar, TREE_SHA256)
+    download_verified(f"{BASE_URL}/tee-fp.ko", teefp_path, TEEFP_SHA256)
+    download_verified(PATCH_URL, patch_bin, PATCH_SHA256)
+    os.chmod(patch_bin, 0o755)
+
+    if not (img_path.is_file() and sha256_file(img_path) == IMG_RAW_SHA256):
+        subprocess.run([zstd_bin, "-df", str(img_zst), "-o", str(img_path)], check=True)
+        got = sha256_file(img_path)
+        if got != IMG_RAW_SHA256:
+            raise RuntimeError(f"解压后 Image SHA-256 异常: {got}")
+    print(f"  [Image 就绪] SHA-256 = {IMG_RAW_SHA256[:12]}...")
+
+    with tempfile.TemporaryDirectory(prefix="bixi-cam-lp-work-") as td:
+        work = Path(td)
+        tree_root = work / "tree"
+        tree_root.mkdir()
+
+        print("==> 2. 组装匹配的 7.4.0+ 省电+三摄 tail.erofs 与本机固件")
+        subprocess.run(["tar", "-xzf", str(tree_tar), "-C", str(tree_root)], check=True)
+        rel_dir = tree_root / KERNEL_REL
+        if not (rel_dir / "kernel").is_dir():
+            raise RuntimeError(f"tail-tree 缺少 {rel_dir}/kernel")
+        for req in ("dmail/device.toml", "fingerprint/sensor.conf", "firmware/qcom/sm8750/Xiaomi-MIX-Flip-2-tplg.bin"):
+            if not (rel_dir / req).is_file():
+                raise RuntimeError(f"tail-tree 缺少关键配置: {req}")
+
+        fd = rel_dir / "firmware"
+        wlan_src = fw_root / "ath12k/WCN7860/hw2.0"
+        stock_peach = Path("/run/stock-firmware/modem/image/peach")
+        wlan_dst = fd / "ath12k/WCN7860/hw2.0"
+        wlan_dst.mkdir(parents=True, exist_ok=True)
+
+        # WCN7860 hw2.0 必须使用 6,930,496 字节的正品 amss20.bin
+        amss_src = None
+        for cand in (
+            stock_peach / "amss20.bin",
+            wlan_src / "amss20.bin",
+            wlan_src / "amss.bin",
+        ):
+            if cand.is_file() and cand.stat().st_size == 6930496:
+                amss_src = cand
+                break
+        if amss_src is None:
+            raise RuntimeError("未找到正品 WCN7860 hw2.0 固件 amss20.bin (期望 6930496 字节)")
+        copy_fw(amss_src, wlan_dst / "amss.bin")
+        print(f"  [OK] WCN7860 amss.bin <- {amss_src} (6930496B hw2.0 正品)")
+
+        def pick_wlan(candidates: tuple[Path, ...], dst_name: str) -> None:
+            for sp in candidates:
+                if sp.is_file():
+                    copy_fw(sp, wlan_dst / dst_name)
+                    return
+            raise RuntimeError(f"未找到 WLAN 固件 {dst_name}: {[str(c) for c in candidates]}")
+
+        pick_wlan((wlan_src / "aux_ucode20.elf", stock_peach / "aux_ucode20.elf", wlan_src / "aux_ucode.bin"), "aux_ucode.bin")
+        pick_wlan((wlan_src / "phy_ucode20.elf", stock_peach / "phy_ucode20.elf", wlan_src / "m3.bin"), "m3.bin")
+        pick_wlan((wlan_src / "regdb.bin", stock_peach / "regdb.bin"), "regdb.bin")
+        pick_wlan((wlan_src / "qdss.cfg", wlan_src / "qdss_trace_config_v2.cfg"), "qdss.cfg")
+        pick_wlan((wlan_src / "board.bin", stock_peach / "bd_o8.elf", wlan_src / "bd_o8.elf", wlan_src / "bdwlan.elf"), "board.bin")
+
+        for rel_fw in (
+            "qcom/gen80000_sqe.fw",
+            "qcom/gen80000_gmu.bin",
+            "qcom/gen80000_aqe.fw",
+            "qcom/sm8750/xiaomi/bixi/gen80000_zap.mbn",
+            "qcom/sm8750/xiaomi/bixi/vpu35_4v.mbn",
+            "qca/gngbtfw20.mbn",
+            "qca/gngbtnv20.bin",
+            "regulatory.db",
+            "regulatory.db.p7s",
+        ):
+            copy_fw(fw_root / rel_fw, fd / rel_fw)
+
+        cirrus_src = fw_root / "cirrus"
+        if cirrus_src.is_dir():
+            cirrus_dst = fd / "cirrus"
+            cirrus_dst.mkdir(parents=True, exist_ok=True)
+            for item in cirrus_src.iterdir():
+                if item.is_file():
+                    copy_fw(item, cirrus_dst / item.name)
+
+        tail_erofs = work / "tail.erofs"
+        subprocess.run(
+            [mkfs_erofs, "--quiet", "-b4096", "-zlz4hc", "--all-root", "-T0", str(tail_erofs), str(tree_root)],
+            check=True,
+        )
+        tail_sz = tail_erofs.stat().st_size
+        if not (1_000_000 < tail_sz < 55_000_000):
+            raise RuntimeError(f"tail.erofs 大小异常: {tail_sz}")
+        print(f"  [OK] tail.erofs 组装完成 ({tail_sz / 1048576:.2f} MiB)")
+
+        ts = time.strftime("%Y%m%d_%H%M%S")
+        backup_img = backup_dir / f"bixi_boot_a_before_cam_lp_{ts}.img"
+        print(f"==> 3. 完整备份当前 boot_a ({boot_a}) -> {backup_img}")
+        with open(boot_a, "rb") as src_f, open(backup_img, "wb") as dst_f:
+            rem = BOOT_PART_SIZE
+            while rem > 0:
+                buf = src_f.read(min(1048576, rem))
+                if not buf:
+                    break
+                dst_f.write(buf)
+                rem -= len(buf)
+            dst_f.flush()
+            os.fsync(dst_f.fileno())
+        if backup_img.stat().st_size != BOOT_PART_SIZE:
+            raise RuntimeError(f"boot_a 备份大小不是 96 MiB: {backup_img.stat().st_size}")
+        backup_sha = sha256_file(backup_img)
+        print(f"  [备份完成] SHA-256 = {backup_sha}")
+
+        new_boot = work / "boot_new.img"
+        print("==> 4. 合成省电+三摄 boot_a 镜像")
+        subprocess.run(
+            [str(patch_bin), str(backup_img), str(img_path), str(new_boot), "--tail", str(tail_erofs)],
+            check=True,
+        )
+        if new_boot.stat().st_size != BOOT_PART_SIZE:
+            raise RuntimeError(f"新 boot 镜像大小异常: {new_boot.stat().st_size}")
+        with open(new_boot, "rb") as f:
+            if f.read(8) != b"ANDROID!":
+                raise RuntimeError("新 boot 镜像缺少 ANDROID! 头")
+        new_sha = sha256_file(new_boot)
+        print(f"  [合成通过] 新 boot_a SHA-256 = {new_sha}")
+
+        print(f"==> 5. 写入 {boot_a} 并执行 96 MiB 回读校验 (绝不触碰 Slot B)")
+        try:
+            with open(new_boot, "rb") as src_f, open(boot_a, "rb+") as dst_f:
+                while True:
+                    buf = src_f.read(1048576)
+                    if not buf:
+                        break
+                    dst_f.write(buf)
+                dst_f.flush()
+                os.fsync(dst_f.fileno())
+            os.sync()
+            readback_sha = sha256_file(boot_a, limit=BOOT_PART_SIZE)
+            if readback_sha != new_sha:
+                raise RuntimeError(f"回读不一致 ({readback_sha} != {new_sha})")
+        except Exception as exc:
+            print(f"!! 写入异常 ({exc})，自动回滚原 boot_a !!", file=sys.stderr)
+            if sha256_file(backup_img) == backup_sha:
+                with open(backup_img, "rb") as bf, open(boot_a, "rb+") as df:
+                    while True:
+                        buf = bf.read(1048576)
+                        if not buf:
+                            break
+                        df.write(buf)
+                    df.flush()
+                    os.fsync(df.fileno())
+                os.sync()
+                print(f"  [回滚结果] readback={sha256_file(boot_a, limit=BOOT_PART_SIZE)}", file=sys.stderr)
+            return 1
+
+        print("==> 6. 同步 tee-fp.ko 并补齐 braun 三摄传感器调优参数")
+        dst_teefp = Path("/usr/lib/bixi/tee-fp.ko")
+        if dst_teefp.is_file():
+            shutil.copyfile(dst_teefp, backup_dir / f"tee-fp.ko.before_cam_lp_{ts}")
+            atomic_install(teefp_path, dst_teefp, 0o644)
+            print(f"  [已同步] {dst_teefp}")
+
+        sensors_dir = Path("/usr/share/braun/sensors")
+        if sensors_dir.is_dir():
+            for name, content in BRAUN_SENSORS.items():
+                target = sensors_dir / name
+                if not target.exists():
+                    tmp = target.with_name(f".{name}.tmp.{os.getpid()}")
+                    tmp.write_text(content, encoding="utf-8")
+                    os.chmod(tmp, 0o644)
+                    tmp.replace(target)
+                    print(f"  [已补齐] {target}")
+
+        if Path("/etc/systemd/system/bixi-audio-tplg-override.service").exists():
+            subprocess.run(["systemctl", "disable", "bixi-audio-tplg-override.service"], check=False)
+            for wants_link in Path("/etc/systemd/system").glob("*.wants/bixi-audio-tplg-override.service"):
+                wants_link.unlink(missing_ok=True)
+
+        print("\n=== 刷入成功！省电(去clk/pd_ignore_unused) + 三摄测试内核已写入 boot_a ===")
+        print(f"boot_a 原备份: {backup_img}")
+        print(f"boot_a 原 SHA: {backup_sha}")
+        print("现在请执行 sudo reboot 重启，重启后运行三摄与省电验收命令！")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except Exception as e:
+        print(f"\n[升级中止] {e}", file=sys.stderr)
+        raise SystemExit(1)
