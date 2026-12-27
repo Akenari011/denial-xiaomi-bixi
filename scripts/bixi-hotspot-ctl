@@ -594,6 +594,12 @@ cmd_start() {
         fi
         sec=wpa3
     fi
+    # WCN7860 ath12k single-link SoftAP (without mld_ap=1) drops encrypted data frames
+    # when 802.11be EHT is paired with WPA3-SAE; run HE (Wi-Fi 6) when WPA3 is selected.
+    if [ "$std" = 7 ] && [ "$sec" = wpa3 ]; then
+        note "ath12k single-link SoftAP drops data frames on 802.11be+WPA3; using 802.11ax (Wi-Fi 6) for WPA3 stability"
+        std=6
+    fi
     if [ "$sec" = open ]; then
         [ -z "$password" ] || fail "an open hotspot takes no password"
     else
