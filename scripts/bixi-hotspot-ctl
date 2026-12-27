@@ -387,7 +387,7 @@ write_hostapd_conf() {
                         vht_chwidth=2
                         vht_seg0=50
                         vht_extra="[VHT160]"
-                        if printf '%s\n' "$iw_vht" | grep -q 'short GI (160 MHz)'; then
+                        if printf '%s\n' "$iw_vht" | grep -qiE 'short GI \(160'; then
                             vht_extra="${vht_extra}[SHORT-GI-160]"
                         fi
                     fi
@@ -478,6 +478,7 @@ write_hostapd_conf() {
                     "wpa_key_mgmt=SAE" \
                     "rsn_pairwise=CCMP" \
                     "ieee80211w=2" \
+                    "beacon_prot=0" \
                     "sae_require_mfp=1" \
                     "sae_pwe=$pwe" \
                     "sae_password=$password"
