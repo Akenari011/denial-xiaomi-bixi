@@ -79,6 +79,12 @@ cat > /etc/udev/rules.d/99-bixi-rps.rules <<'EOF'
 SUBSYSTEM=="net", ACTION=="add|change", KERNEL=="rmnet*|wlan*|ap*", RUN+="/usr/local/bin/bixi-rps-accel.sh"
 EOF
 
+cat > /etc/sysctl.d/99-bixi-ims.conf <<'EOF'
+net.ipv6.conf.rmnet_ims0.disable_ipv6 = 0
+net.ipv6.conf.rmnet_ims0.accept_dad = 0
+net.ipv6.conf.rmnet_ims0.autoconf = 0
+EOF
+
 [ -f /etc/conf.d/wireless-regdom ] || printf 'WIRELESS_REGDOM="CN"\n' > /etc/conf.d/wireless-regdom
 
 if [ ! -f /etc/default/bixi-openwrt ] || ! grep -q '^BIXI_OWRT_LISTEN_LAN=' /etc/default/bixi-openwrt; then
@@ -87,6 +93,9 @@ fi
 
 if [ -f /etc/mihomo/config.yaml ]; then
     sed -i -E 's/(^[[:space:]]*stack:[[:space:]]*)gvisor\b/\1mixed/I; s/(^[[:space:]]*find-process-mode:[[:space:]]*)always\b/\1strict/I' /etc/mihomo/config.yaml
+    if ! grep -q 'rmnet_ims0' /etc/mihomo/config.yaml; then
+        sed -i '/^[[:space:]]*auto-detect-interface:/a\  exclude-interface:\n    - rmnet_ims0' /etc/mihomo/config.yaml
+    fi
 fi
 
 udevadm control --reload-rules

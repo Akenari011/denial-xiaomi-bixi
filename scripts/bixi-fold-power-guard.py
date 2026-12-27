@@ -148,14 +148,13 @@ def ensure_android_tuned() -> bool:
                 cmds = (
                     "; ".join(exports)
                     + "; "
-                    "settings put global cached_apps_freezer enabled; "
+                    "settings put global cached_apps_freezer device_default; "
                     "settings put global settings_enable_monitor_phantom_procs false; "
                     "device_config set_sync_disabled_for_tests persistent; "
                     "device_config put activity_manager max_phantom_processes 2147483647; "
                     "device_config put activity_manager max_cached_processes 128; "
                     "device_config put activity_manager kill_bg_restricted_cached_idle false; "
-                    "settings put global activity_manager_constants max_cached_processes=128,kill_bg_restricted_cached_idle=false; "
-                    "pm disable-user --user 0 com.android.bluetooth >/dev/null 2>&1 || true"
+                    "settings put global activity_manager_constants max_cached_processes=128,kill_bg_restricted_cached_idle=false"
                 )
                 subprocess.run(
                     ["nsenter", "-t", str(ss_pid), "-m", "-u", "-i", "-n", "-p", "/system/bin/sh", "-c", cmds],
