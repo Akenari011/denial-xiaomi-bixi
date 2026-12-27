@@ -20,8 +20,8 @@ import time
 
 KERNEL_REL = "7.4.0+"
 BASE_URL = "https://github.com/Akenari011/denial-xiaomi-bixi/raw/bixi-cam-lp-v1"
-IMG_ZST_SHA256 = "38ab8bffe745a59cbb8198eaceec68d829dbdef78df7d962196eefca39f2b49e"
-IMG_RAW_SHA256 = "a532bdb0a94c1bd73d145706c36daa448ee8d49023d74cef730a2459653a7369"
+IMG_ZST_SHA256 = "c20a38b40c79c2f53742071a40d031a06782726dc4b0dfd4dca3400c44ee8315"
+IMG_RAW_SHA256 = "e751cb41d46bbf85401e137c6d83af908281db62ab2a215741eea2a631c7184f"
 TREE_SHA256 = "6368363e2537a2e45340fc9163de01c32fcbbffc608d9fb749aafb0c7e02bbda"
 TEEFP_SHA256 = "c87dd76ee6bbaf18fe0e4583360d5525f46203a1cf1343b37a6ec4cab2093969"
 PATCH_URL = "https://github.com/Akenari011/denial-xiaomi-bixi/releases/download/bixi-k102-boot-2/patch-boot-gki"
