@@ -1,0 +1,58 @@
+name: Build bixi hapticd (phonewave)
+
+on:
+  workflow_dispatch:
+    inputs:
+      phonewave_branch:
+        description: "Branch in Akenari011/phonewave to build"
+        required: true
+        default: "bixi"
+
+permissions:
+  contents: read
+
+jobs:
+  build-hapticd:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libudev-dev dbus
+
+      - name: Checkout Akenari011/phonewave
+        uses: actions/checkout@v4
+        with:
+          repository: Akenari011/phonewave
+          ref: ${{ inputs.phonewave_branch }}
+          fetch-depth: 1
+          path: phonewave
+
+      - name: Install Rust 1.88.0
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.88.0
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: phonewave/services/haptics/hapticd -> target
+
+      - name: Test and build hapticd
+        working-directory: phonewave/services/haptics/hapticd
+        run: |
+          set -euo pipefail
+          cargo test --locked
+          cargo build --release --locked
+          ls -lh target/release/hapticd target/release/hapticctl
+          sha256sum target/release/hapticd target/release/hapticctl
+
+      - name: Upload hapticd artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bixi-hapticd-pcm
+          path: |
+            phonewave/services/haptics/hapticd/target/release/hapticd
+            phonewave/services/haptics/hapticd/target/release/hapticctl
+          if-no-files-found: error
