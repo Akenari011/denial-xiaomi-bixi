@@ -20,10 +20,38 @@ LAST_ANALYZE_FLAG=""
 safe_unload_sensor() {
   local drv
   drv="$1"
+  local -a unbound_ids=()
+  local devpath devid
+
   if [[ ! -d "/sys/module/${drv}" ]]; then
     return 0
   fi
-  sudo rmmod "$drv" 2>/dev/null
+
+  # qcom-camss 持有已绑定 V4L2 async subdev 的模块引用计数，必须先 unbind I2C 设备再 rmmod；
+  # 若 rmmod 仍失败，立即按记录的 devid 显式写回 bind，绝不留下已加载未绑定的传感器。
+  if [[ -d "/sys/bus/i2c/drivers/${drv}" ]]; then
+    for devpath in "/sys/bus/i2c/drivers/${drv}"/*-*; do
+      if [[ -e "$devpath" ]]; then
+        devid="$(basename "$devpath")"
+        if echo "$devid" | sudo tee "/sys/bus/i2c/drivers/${drv}/unbind" >/dev/null 2>&1; then
+          unbound_ids+=("$devid")
+        fi
+      fi
+    done
+  fi
+
+  if sudo rmmod "$drv" 2>/dev/null; then
+    return 0
+  fi
+  sleep 0.1
+  if sudo rmmod "$drv" 2>/dev/null; then
+    return 0
+  fi
+
+  for devid in "${unbound_ids[@]}"; do
+    echo "$devid" | sudo tee "/sys/bus/i2c/drivers/${drv}/bind" >/dev/null 2>&1 || true
+  done
+  return 1
 }
 
 safe_rmmod_clk() {
@@ -89,9 +117,7 @@ restore_safe_state() {
   sudo modprobe s5kjn5 2>/dev/null || true
   sudo modprobe ov32b40 2>/dev/null || true
   if [[ ! -e /sys/bus/i2c/drivers/ov50e40/7-0010 ]]; then
-    if [[ -d /sys/module/ov50e40 ]]; then
-      sudo rmmod ov50e40 2>/dev/null || true
-    fi
+    safe_unload_sensor ov50e40 || true
     sudo modprobe ov50e40 2>/dev/null || true
   fi
   ensure_braun_running
