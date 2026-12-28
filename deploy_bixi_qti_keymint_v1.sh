@@ -5,7 +5,7 @@
 set -euo pipefail
 
 BIN_URL="https://raw.githubusercontent.com/Akenari011/denial-xiaomi-bixi/power-opt-v2/qcom_qti_keymintd_v1"
-BIN_SHA256="9bc42f120d600db077640a329af6ee0a4021f6418e605d9856fbb298c40da71d"
+BIN_SHA256="5ca5114e595b0539a3bd39f9b92956c0cb0bab9e935dbc8f4dea03766f9c6617"
 INSTALL_DIR="/usr/local/lib/bixi-keymint"
 INSTALL_BIN="${INSTALL_DIR}/qcom-qti-keymintd"
 DROPIN_KM_SOCK="/etc/systemd/system/qcom-keymint.socket.d/bixi-qti.conf"
@@ -171,6 +171,8 @@ if [[ "$TEST_RC" -ne 0 ]]; then
   fi
   echo "--- 自检只读诊断 (绝不写入任何分区) ---"
   ps -ef | grep -iE "tee|qsee|goodix|keymint|secure-storage" | grep -v grep || true
+  echo "--- 自检期间 QTEE 0x7000/gf3626-storage 回调线索 (最近 60 秒) ---"
+  journalctl --since "60 seconds ago" --no-pager 2>/dev/null | grep -iE "gf3626-storage|qcomtee|listener|denied" | tail -n 25 || true
   if grep -q "RpcGenerateCertificateV2Request" "${TMPDIR_WORK}/selftest.log"; then
     echo "--- 仅在 CSRv2 未命中时只读检查 vendor_a libkeymaster_portable.so 线索 ---"
     if [[ -b /dev/mapper/vendor_a ]]; then
@@ -190,7 +192,7 @@ if [[ "$TEST_RC" -ne 0 ]]; then
   exit 1
 fi
 if [[ "$HAVE_REAL_VER" -eq 1 ]]; then
-  echo "  [OK] 真机硬件 TEE 4/4 自检全部通过！"
+  echo "  [OK] 真机硬件 TEE 全量自检全部通过！"
 else
   echo "  [OK] 真机硬件 TEE 只读探测通过（正式版本配置将由重启后的 Droidloom SetHalInfo 完成）！"
 fi
