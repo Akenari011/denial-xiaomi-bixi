@@ -5,7 +5,7 @@
 set -euo pipefail
 
 BIN_URL="https://raw.githubusercontent.com/Akenari011/denial-xiaomi-bixi/power-opt-v2/qcom_qti_keymintd_v1"
-BIN_SHA256="8a3bd84f599219165e5e3ec79c7876ca521b31593d0f5014607e0908c42e0188"
+BIN_SHA256="9bc42f120d600db077640a329af6ee0a4021f6418e605d9856fbb298c40da71d"
 INSTALL_DIR="/usr/local/lib/bixi-keymint"
 INSTALL_BIN="${INSTALL_DIR}/qcom-qti-keymintd"
 DROPIN_KM_SOCK="/etc/systemd/system/qcom-keymint.socket.d/bixi-qti.conf"
