@@ -1,13 +1,25 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: LGPL-2.1-or-later
 # Dual-boot safe SM8750 QTI KeyMint V3 + RKP V3 host proxy deployment & verification for Xiaomi MIX Flip 2 (bixi).
-# Strictly read-only with respect to Slot B / RPMB; never touches pacman-managed binaries, steinerd_v5, or braun_v44.
+# Hard safety guarantees:
+# - Strictly read-only persist (/run/bixi_persist_ro mounted ro,noload,nosuid,nodev,noexec + ReadOnlyPaths + C ST_RDONLY check).
+# - Strictly read-only RPMB (0x2000 double-gated to type 2/4 reads only; 0x101/0x103 hard-blocked).
+# - Never touches Slot B (_b), pacman-managed binaries, steinerd_v5, braun_v44, or existing fingerprint templates.
 set -euo pipefail
 
 BIN_URL="https://raw.githubusercontent.com/Akenari011/denial-xiaomi-bixi/power-opt-v2/qcom_qti_keymintd_v1"
 BIN_SHA256="38715735f38730a0bf518a28d6c72947fdf26520e9b23f3d0d285224a34c3fbd"
+GF_BIN_URL="https://raw.githubusercontent.com/Akenari011/denial-xiaomi-bixi/power-opt-v2/gf3626_qtee_worker_bixi"
+GF_BIN_SHA256="fd98d9932ce069782c3daa446f4a77d52050676ffdf632ecd196075089d78c71"
+
 INSTALL_DIR="/usr/local/lib/bixi-keymint"
 INSTALL_BIN="${INSTALL_DIR}/qcom-qti-keymintd"
+INSTALL_GF_BIN="${INSTALL_DIR}/gf3626-qtee-worker"
+
+PERSIST_DEV="/dev/disk/by-partlabel/persist"
+PERSIST_RO_DIR="/run/bixi_persist_ro"
+PERSIST_RO_UNIT="/etc/systemd/system/run-bixi_persist_ro.mount"
+DROPIN_GF_SVC="/etc/systemd/system/gf3626-qtee-resident.service.d/bixi-ro-persist.conf"
 DROPIN_KM_SOCK="/etc/systemd/system/qcom-keymint.socket.d/bixi-qti.conf"
 DROPIN_KM_SVC="/etc/systemd/system/qcom-keymint.service.d/bixi-qti.conf"
 DROPIN_DL="/etc/systemd/system/droidloomd.service.d/bixi-cpuset.conf"
@@ -76,34 +88,165 @@ if [[ ! -c /dev/tee0 ]]; then
   echo "[ERR] /dev/tee0 不存在，无法连接 SM8750 QTEE" >&2
   exit 1
 fi
+if [[ ! -b "$PERSIST_DEV" ]]; then
+  echo "[ERR] $PERSIST_DEV 不存在，无法建立只读 persist 挂载" >&2
+  exit 1
+fi
 
 TMPDIR_WORK="$(mktemp -d /tmp/bixi-qti-km-deploy.XXXXXX)"
-MNT_RO=""
 cleanup() {
-  if [[ -n "${MNT_RO:-}" ]] && mountpoint -q "$MNT_RO" 2>/dev/null; then
-    umount "$MNT_RO" 2>/dev/null || true
-  fi
+  set +eu
   rm -rf "$TMPDIR_WORK"
 }
 trap cleanup EXIT
 
-echo "==> 1. 下载并校验静态 aarch64 代理 qcom_qti_keymintd_v1"
+HAD_PREV_BIN=0
+HAD_PREV_GF_BIN=0
+HAD_PREV_PERSIST_UNIT=0
+HAD_PREV_GF_DROPIN=0
+WAS_SOCK_ACTIVE=0
+
+[[ -f "$INSTALL_BIN" ]] && { cp -a "$INSTALL_BIN" "${TMPDIR_WORK}/prev_bin"; HAD_PREV_BIN=1; }
+[[ -f "$INSTALL_GF_BIN" ]] && { cp -a "$INSTALL_GF_BIN" "${TMPDIR_WORK}/prev_gf_bin"; HAD_PREV_GF_BIN=1; }
+[[ -f "$PERSIST_RO_UNIT" ]] && { cp -a "$PERSIST_RO_UNIT" "${TMPDIR_WORK}/prev_persist_unit"; HAD_PREV_PERSIST_UNIT=1; }
+[[ -f "$DROPIN_GF_SVC" ]] && { cp -a "$DROPIN_GF_SVC" "${TMPDIR_WORK}/prev_gf_dropin"; HAD_PREV_GF_DROPIN=1; }
+if systemctl is-active --quiet qcom-keymint.socket 2>/dev/null; then
+  WAS_SOCK_ACTIVE=1
+fi
+
+rollback_all() {
+  set +e
+  echo "[ROLLBACK] 正在原子恢复全部二进制、服务配置与指纹守护进程..."
+  if [[ "$HAD_PREV_BIN" -eq 1 ]]; then
+    mv -f "${TMPDIR_WORK}/prev_bin" "$INSTALL_BIN"
+  else
+    rm -f "$INSTALL_BIN"
+  fi
+  if [[ "$HAD_PREV_GF_BIN" -eq 1 ]]; then
+    mv -f "${TMPDIR_WORK}/prev_gf_bin" "$INSTALL_GF_BIN"
+  else
+    rm -f "$INSTALL_GF_BIN"
+  fi
+  if [[ "$HAD_PREV_GF_DROPIN" -eq 1 ]]; then
+    mv -f "${TMPDIR_WORK}/prev_gf_dropin" "$DROPIN_GF_SVC"
+  else
+    rm -f "$DROPIN_GF_SVC"
+  fi
+  # First restart gf3626-qtee-resident so it releases persist_ro_fd & private mount ns
+  # before we unmount run-bixi_persist_ro.mount (avoids EBUSY orphan mount).
+  systemctl daemon-reload 2>/dev/null || true
+  systemctl restart gf3626-qtee-resident.service 2>/dev/null || true
+  if [[ "$HAD_PREV_PERSIST_UNIT" -eq 1 ]]; then
+    mv -f "${TMPDIR_WORK}/prev_persist_unit" "$PERSIST_RO_UNIT"
+    systemctl daemon-reload 2>/dev/null || true
+  else
+    systemctl stop run-bixi_persist_ro.mount 2>/dev/null || true
+    systemctl disable run-bixi_persist_ro.mount 2>/dev/null || true
+    rm -f "$PERSIST_RO_UNIT"
+    systemctl daemon-reload 2>/dev/null || true
+    rmdir "$PERSIST_RO_DIR" 2>/dev/null || true
+  fi
+  if [[ "$WAS_SOCK_ACTIVE" -eq 1 ]]; then
+    systemctl start qcom-keymint.socket 2>/dev/null || true
+  fi
+  echo "[ROLLBACK] 回滚完成: gf3626-qtee-resident=$(systemctl is-active gf3626-qtee-resident.service 2>/dev/null || true)"
+}
+
+echo "==> 1. 下载并校验静态 aarch64 代理与只读 persist 共享 GPFS 组件"
 curl -fsSL --retry 3 "$BIN_URL" -o "${TMPDIR_WORK}/qcom_qti_keymintd_v1"
 GOT_SHA="$(sha256sum "${TMPDIR_WORK}/qcom_qti_keymintd_v1" | awk '{print $1}')"
 if [[ "$GOT_SHA" != "$BIN_SHA256" ]]; then
-  echo "[ERR] SHA-256 校验失败: got=${GOT_SHA} want=${BIN_SHA256}" >&2
+  echo "[ERR] qcom_qti_keymintd_v1 SHA-256 校验失败: got=${GOT_SHA} want=${BIN_SHA256}" >&2
   exit 1
 fi
 echo "  [校验通过] qcom_qti_keymintd_v1 (${GOT_SHA:0:12}...)"
 
-HAD_PREV_BIN=0
-if [[ -f "$INSTALL_BIN" ]]; then
-  cp -a "$INSTALL_BIN" "${TMPDIR_WORK}/prev_bin"
-  HAD_PREV_BIN=1
+curl -fsSL --retry 3 "$GF_BIN_URL" -o "${TMPDIR_WORK}/gf3626_qtee_worker_bixi"
+GOT_GF_SHA="$(sha256sum "${TMPDIR_WORK}/gf3626_qtee_worker_bixi" | awk '{print $1}')"
+if [[ "$GOT_GF_SHA" != "$GF_BIN_SHA256" ]]; then
+  echo "[ERR] gf3626_qtee_worker_bixi SHA-256 校验失败: got=${GOT_GF_SHA} want=${GF_BIN_SHA256}" >&2
+  exit 1
 fi
+echo "  [校验通过] gf3626_qtee_worker_bixi (${GOT_GF_SHA:0:12}...)"
+
 install -d -m 0755 "$INSTALL_DIR"
 install -m 0755 -o root -g root "${TMPDIR_WORK}/qcom_qti_keymintd_v1" "${INSTALL_BIN}.new"
 mv -f "${INSTALL_BIN}.new" "$INSTALL_BIN"
+install -m 0755 -o root -g root "${TMPDIR_WORK}/gf3626_qtee_worker_bixi" "${INSTALL_GF_BIN}.new"
+mv -f "${INSTALL_GF_BIN}.new" "$INSTALL_GF_BIN"
+
+echo "==> 1b. 配置三层只读 persist 挂载 (/run/bixi_persist_ro) 与 gf3626 无侵入 drop-in"
+PERSIST_FSTYPE="$(blkid -s TYPE -o value "$PERSIST_DEV" 2>/dev/null || true)"
+[[ -n "$PERSIST_FSTYPE" ]] || PERSIST_FSTYPE="ext4"
+if [[ "$PERSIST_FSTYPE" == "ext4" ]]; then
+  PERSIST_OPTS="ro,noload,nosuid,nodev,noexec,nofail"
+else
+  PERSIST_OPTS="ro,nosuid,nodev,noexec,nofail"
+fi
+
+cat > "$PERSIST_RO_UNIT" <<EOF
+[Unit]
+Description=Strictly Read-Only Persist Partition for Bixi QTEE KeyMint
+DefaultDependencies=no
+After=local-fs-pre.target
+Before=local-fs.target gf3626-qtee-resident.service umount.target
+Conflicts=umount.target
+
+[Mount]
+What=${PERSIST_DEV}
+Where=${PERSIST_RO_DIR}
+Type=${PERSIST_FSTYPE}
+Options=${PERSIST_OPTS}
+
+[Install]
+WantedBy=local-fs.target
+EOF
+
+install -d -m 0755 /etc/systemd/system/gf3626-qtee-resident.service.d
+cat > "$DROPIN_GF_SVC" <<EOF
+[Unit]
+After=run-bixi_persist_ro.mount
+Wants=run-bixi_persist_ro.mount
+
+[Service]
+ExecStart=
+ExecStart=${INSTALL_GF_BIN} serve
+ReadOnlyPaths=-${PERSIST_RO_DIR}
+CapabilityBoundingSet=
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+EOF
+
+systemctl daemon-reload
+if ! systemctl start run-bixi_persist_ro.mount; then
+  echo "[ERR] run-bixi_persist_ro.mount 启动失败" >&2
+  rollback_all
+  exit 1
+fi
+MNT_OPTS="$(findmnt -rn -o OPTIONS "$PERSIST_RO_DIR" 2>/dev/null | head -n 1 || true)"
+echo "  ${PERSIST_RO_DIR} 挂载选项: ${MNT_OPTS}"
+if [[ ",${MNT_OPTS}," != *",ro,"* ]]; then
+  echo "[ERR] ${PERSIST_RO_DIR} 未处于只读模式，立即中止并回滚！" >&2
+  rollback_all
+  exit 1
+fi
+
+systemctl restart gf3626-qtee-resident.service || true
+GF_ACTIVE=0
+for _ in 1 2 3 4 5; do
+  if systemctl is-active --quiet gf3626-qtee-resident.service 2>/dev/null; then
+    GF_ACTIVE=1
+    break
+  fi
+  sleep 1
+done
+if [[ "$GF_ACTIVE" -ne 1 ]]; then
+  echo "[ERR] gf3626-qtee-resident.service 未能正常启动，立即回滚保护指纹！" >&2
+  journalctl -u gf3626-qtee-resident.service -n 20 --no-pager 2>&1 || true
+  rollback_all
+  exit 1
+fi
+echo "  [OK] gf3626-qtee-resident.service 已就绪 (指纹 + 只读 persist GPFS 0x7000)"
+journalctl -u gf3626-qtee-resident.service -n 6 --no-pager 2>&1 || true
 
 echo "==> 2. 读取运行中 Android 容器真实版本与安全补丁日期 (纯数字, 零隐私)"
 HAVE_REAL_VER=0
@@ -139,13 +282,9 @@ else
   echo "  [提示] 未读取到运行中的 Android 容器版本 (sys_pid=${SYS_PID:-none})，将仅执行只读 --probe-only（绝不向 QTEE 锁入猜测版本）"
 fi
 
-WAS_SOCK_ACTIVE=0
-if systemctl is-active --quiet qcom-keymint.socket 2>/dev/null; then
-  WAS_SOCK_ACTIVE=1
-fi
-
-echo "==> 3. 执行真机硬件 TEE 验证 (绝不碰 Slot B/RPMB)"
+echo "==> 3. 执行真机硬件 TEE 5 步全量验证 (绝不写 persist / 绝不写 RPMB / 绝不碰 Slot B)"
 systemctl stop qcom-keymint.service qcom-keymint.socket 2>/dev/null || true
+CUR_ST="$(journalctl -q -n 1 --show-cursor 2>/dev/null | sed -n 's/^-- cursor: //p' | tail -n 1 || true)"
 set +e
 if [[ "$HAVE_REAL_VER" -eq 1 ]]; then
   "$INSTALL_BIN" --selftest \
@@ -160,44 +299,26 @@ fi
 set -e
 
 if [[ "$TEST_RC" -ne 0 ]]; then
-  echo "[WARN] 硬件 TEE 验证未通过 (rc=${TEST_RC})，正在回滚并中止启用服务，系统保持原安全状态！"
-  if [[ "$HAD_PREV_BIN" -eq 1 ]]; then
-    mv -f "${TMPDIR_WORK}/prev_bin" "$INSTALL_BIN"
+  echo "[WARN] 硬件 TEE 验证未通过 (rc=${TEST_RC})，正在全量回滚，系统保持原安全状态！"
+  echo "--- 自检期间 gf3626-storage (0x7000) 日志 ---"
+  if [[ -n "$CUR_ST" ]]; then
+    journalctl -q --no-pager --after-cursor="$CUR_ST" 2>/dev/null | grep -E 'gf3626-storage' > "${TMPDIR_WORK}/gf_fail.log" || true
   else
-    rm -f "$INSTALL_BIN"
+    journalctl -q --no-pager --since "60 seconds ago" 2>/dev/null | grep -E 'gf3626-storage' > "${TMPDIR_WORK}/gf_fail.log" || true
   fi
-  if [[ "$WAS_SOCK_ACTIVE" -eq 1 ]]; then
-    systemctl start qcom-keymint.socket 2>/dev/null || true
-  fi
-  echo "--- 自检只读诊断 (绝不写入任何分区) ---"
-  ps -ef | grep -iE "tee|qsee|goodix|keymint|secure-storage" | grep -v grep || true
-  echo "--- 自检期间 QTEE 0x7000/gf3626-storage 回调线索 (最近 60 秒) ---"
-  journalctl --since "60 seconds ago" --no-pager 2>/dev/null | grep -iE "gf3626-storage|qcomtee|listener|denied" | tail -n 25 || true
-  if grep -q "RpcGenerateCertificateV2Request" "${TMPDIR_WORK}/selftest.log"; then
-    echo "--- 仅在 CSRv2 未命中时只读检查 vendor_a libkeymaster_portable.so 线索 ---"
-    if [[ -b /dev/mapper/vendor_a ]]; then
-      MNT_RO="${TMPDIR_WORK}/vendor_ro"
-      mkdir -p "$MNT_RO"
-      if mount -o ro /dev/mapper/vendor_a "$MNT_RO" 2>/dev/null; then
-        if [[ -f "${MNT_RO}/lib64/libkeymaster_portable.so" ]]; then
-          if command -v nm >/dev/null 2>&1; then
-            nm -D "${MNT_RO}/lib64/libkeymaster_portable.so" 2>/dev/null | grep -i "validateAndExtractPubKeys" || true
-          fi
-          strings "${MNT_RO}/lib64/libkeymaster_portable.so" 2>/dev/null | grep -iE "validateAndExtract|mac|tag|cose|pubkey" | head -n 25 || true
-        fi
-        umount "$MNT_RO" 2>/dev/null || true
-      fi
-    fi
-  fi
+  tail -n 30 "${TMPDIR_WORK}/gf_fail.log"
+  rollback_all
   exit 1
 fi
 if [[ "$HAVE_REAL_VER" -eq 1 ]]; then
-  echo "  [OK] 真机硬件 TEE 全量自检全部通过！"
+  echo "  [OK] 真机硬件 TEE 5 步全量自检全部通过！"
 else
   echo "  [OK] 真机硬件 TEE 只读探测通过（正式版本配置将由重启后的 Droidloom SetHalInfo 完成）！"
 fi
 
-echo "==> 4. 安装无侵入 systemd drop-in 并启动 /run/keymint/worker.sock"
+echo "==> 4. 持久化启用只读 persist 挂载、安装 qcom-keymint drop-in 并启动 /run/keymint/worker.sock"
+systemctl enable run-bixi_persist_ro.mount
+
 install -d -m 0755 /etc/systemd/system/qcom-keymint.socket.d
 cat > "$DROPIN_KM_SOCK" <<'EOF'
 [Unit]
@@ -209,6 +330,8 @@ install -d -m 0755 /etc/systemd/system/qcom-keymint.service.d
 cat > "$DROPIN_KM_SVC" <<'EOF'
 [Unit]
 Description=Xiaomi bixi SM8750 QTI KeyMint V3 + Google RKP V3 host proxy daemon
+After=run-bixi_persist_ro.mount gf3626-qtee-resident.service
+Wants=run-bixi_persist_ro.mount gf3626-qtee-resident.service
 Before=droidloomd.service phonewave-droidloom.service
 
 [Service]
@@ -217,7 +340,7 @@ ExecStart=/usr/local/lib/bixi-keymint/qcom-qti-keymintd
 EOF
 
 DROIDLOOMD_DROPIN_CHANGED=0
-if systemctl list-unit-files droidloomd.service 2>/dev/null | grep -q '^droidloomd\.service'; then
+if systemctl cat droidloomd.service >/dev/null 2>&1; then
   if [[ -f "$DROPIN_DL" ]] && grep -q '^DelegateControllers=' "$DROPIN_DL" 2>/dev/null; then
     rm -f "$DROPIN_DL"
     systemctl daemon-reload
@@ -244,12 +367,12 @@ sleep 1
 ls -la /run/keymint/worker.sock
 echo "  qcom-keymint.socket=$(systemctl is-active qcom-keymint.socket 2>/dev/null || true)"
 
-echo "==> 5. 重启 Droidloom 容器接入真实宿主机 QTEE KeyMint + RKP"
+echo "==> 5. 重启 Droidloom 容器接入真实宿主机 QTEE KeyMint V3 + Google RKP V3"
 DL_RESTART_OK=0
 if command -v droidloomctl >/dev/null 2>&1 && [[ -n "$USER_BUS_SOCK" ]]; then
   RESTART_MODE_ARGS=()
   if [[ ! -f "${USER_RUNTIME_DIR}/droidloom/session.env" ]] && \
-     systemctl list-unit-files phonewave-droidloom.service 2>/dev/null | grep -q '^phonewave-droidloom\.service'; then
+     systemctl cat phonewave-droidloom.service >/dev/null 2>&1; then
     RESTART_MODE_ARGS=(--mode mobile)
   fi
 
@@ -275,26 +398,32 @@ else
   echo "  [提示] 当前会话缺少用户级 D-Bus/Wayland 环境 (bus=${USER_BUS_SOCK:-none})，请以桌面用户手动执行: droidloomctl restart"
 fi
 
-echo "==> 6. 实时安全级别与 Google RKP 验收日志 (已自动脱敏)"
+echo "==> 6. 实时安全级别、Google RKP 与指纹共存验收日志 (已自动脱敏)"
 echo "--- 宿主机 qcom-keymint.socket / service 日志 ---"
-systemctl status qcom-keymint.socket qcom-keymint.service --no-pager -l 2>&1 | head -n 30 || true
+systemctl status qcom-keymint.socket qcom-keymint.service --no-pager -l > "${TMPDIR_WORK}/km_status.log" 2>&1 || true
+head -n 30 "${TMPDIR_WORK}/km_status.log"
 journalctl -u qcom-keymint.service -n 40 --no-pager 2>&1 || true
 
 if command -v droidloomctl >/dev/null 2>&1 && [[ -n "$USER_BUS_SOCK" ]]; then
   echo "--- 容器内 KeyMint & RKP 接入日志 (droidloomctl logs -n 2000, 已脱敏) ---"
   run_as_user droidloomctl logs -n 2000 2>/dev/null | \
     grep -iE "keymint|rkpd|RkpdServerInterface|RemoteProvisioning|Host KeyMint|SetHalVersion|SetHalInfo|android\.hardware\.security" | \
-    grep -viE "android_id|gsf|imsi|imei|iccid|serial|token=|mac_address" | tail -n 55 || true
+    grep -viE "android_id|gsf|imsi|imei|iccid|serial|token=|mac_address" > "${TMPDIR_WORK}/dl_rkp.log" || true
+  tail -n 55 "${TMPDIR_WORK}/dl_rkp.log"
 fi
 
 NEW_SYS_PID="$(find_system_server_pid)"
 if [[ -n "$NEW_SYS_PID" ]] && command -v nsenter >/dev/null 2>&1; then
   echo "--- 容器内 RKP HAL dumpsys 状态 (pid=${NEW_SYS_PID}, 已脱敏) ---"
   nsenter -t "$NEW_SYS_PID" -m -u -i -n -p -- /system/bin/dumpsys android.hardware.security.rkp.IRemotelyProvisionedComponent/default 2>/dev/null | \
-    grep -viE "android_id|gsf|imsi|imei|iccid|serial|token=" | head -n 25 || true
+    grep -viE "android_id|gsf|imsi|imei|iccid|serial|token=" > "${TMPDIR_WORK}/rkp_dump.log" || true
+  head -n 25 "${TMPDIR_WORK}/rkp_dump.log"
 fi
 
 STEINER_AFTER="$(sha256sum /usr/bin/steinerd 2>/dev/null | awk '{print substr($1,1,12)}' || echo missing)"
 BRAUN_AFTER="$(sha256sum /usr/bin/braun 2>/dev/null | awk '{print substr($1,1,12)}' || echo missing)"
-echo "==> 7. 完好性校验: steinerd=${STEINER_BEFORE}->${STEINER_AFTER} braun=${BRAUN_BEFORE}->${BRAUN_AFTER} dl_restart=${DL_RESTART_OK}"
+GF_FINAL="$(systemctl is-active gf3626-qtee-resident.service 2>/dev/null || true)"
+FP_FINAL="$(systemctl is-active fprintd.service 2>/dev/null || true)"
+PERSIST_FINAL="$(findmnt -rn -o OPTIONS "$PERSIST_RO_DIR" 2>/dev/null | head -n 1 || true)"
+echo "==> 7. 完好性校验: steinerd=${STEINER_BEFORE}->${STEINER_AFTER} braun=${BRAUN_BEFORE}->${BRAUN_AFTER} gf3626=${GF_FINAL} fprintd=${FP_FINAL} persist_ro=${PERSIST_FINAL} dl_restart=${DL_RESTART_OK}"
 echo "==> 部署与验收脚本执行完毕！"
