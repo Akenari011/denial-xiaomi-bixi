@@ -9,7 +9,7 @@ if [ "$(id -u)" -ne 0 ]; then
 fi
 
 APPLY_URL="https://github.com/Akenari011/denial-xiaomi-bixi/raw/power-opt-v2/apply_bixi_stock_tune_v42.sh"
-APPLY_SHA="a83fbdf47d06a8d12e81bc8f40056b1f6f4b6a2dbec8bcaf3a5d7a7d5cc01538"
+APPLY_SHA="bc4ada5186e423333892cee1dc8a7f576c61a6538281ded00c70e8ad84715ff5"
 FLASH_URL="https://github.com/Akenari011/denial-xiaomi-bixi/raw/bixi-cam-lp-v4/flash-bixi-cam-lp-v42.py"
 FLASH_SHA="d26e755397665eca805bbf4b4d6dc2bf5f4616561f5567bba6cc3229a2c23070"
 
@@ -17,7 +17,8 @@ TMP="$(mktemp -d /tmp/bixi-install-v42.XXXXXX)"
 trap 'rm -rf "$TMP"' EXIT
 
 fetch_and_check() {
-  local name="$1" url="$2" want="$3" dst="$TMP/$name"
+  local name="$1" url="$2" want="$3"
+  local dst="$TMP/$name"
   curl -fSL --retry 3 --connect-timeout 15 -o "$dst" "$url"
   local got
   got="$(sha256sum "$dst" | awk '{print $1}')"

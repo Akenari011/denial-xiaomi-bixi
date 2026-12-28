@@ -21,7 +21,8 @@ trap 'rm -rf "$TMP"' EXIT
 mkdir -p "$BK"
 
 dl_verify() {
-  local name="$1" url="$2" want="$3" dst="$TMP/$name"
+  local name="$1" url="$2" want="$3"
+  local dst="$TMP/$name"
   echo "  [下载] $name ..."
   curl -fSL --retry 3 --connect-timeout 15 -o "$dst" "$url"
   local got
