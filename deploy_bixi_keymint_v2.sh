@@ -13,7 +13,7 @@ BASE_URL="https://raw.githubusercontent.com/Akenari011/denial-xiaomi-bixi/power-
 DAEMON_URL="${BASE_URL}/bixi-keybox-keymintd"
 DAEMON_SHA256="89ba45a29332dc8e4f467e3e266d63f62825bd9c0dd7eac12826358fd92a9939"
 CTL_URL="${BASE_URL}/bixi-keymint-ctl"
-CTL_SHA256="be58200ba1d68945c4d8a75a22d9f77a9914d6daf2d10b10893d0cb01d56f740"
+CTL_SHA256="a7f9bc78128ad1c62050adfcf59cdc177d4fb0b549b0b334e14917dd9d61b903"
 
 DAEMON_BIN="/usr/local/bin/bixi-keybox-keymintd"
 CTL_BIN="/usr/local/bin/bixi-keymint-ctl"
@@ -126,12 +126,23 @@ if [ "$DO_ROLLBACK" -eq 1 ]; then
   rm -f "$SOCKET_UNIT" "$SERVICE_UNIT" "$MONITOR_SERVICE_UNIT" "$MONITOR_TIMER_UNIT"
   systemctl daemon-reload
 
+  VENDOR_DLKM_FLAG="${BACKUP_DIR}/vendor_dlkm_managed.flag"
+  VENDOR_DLKM_MANAGED=0
+  [ -f "$VENDOR_DLKM_FLAG" ] && VENDOR_DLKM_MANAGED=1
   if [ -d "${BACKUP_DIR}/stock-fp-orig" ] && [ -d /etc/droidloom/stock-fp ]; then
     for pf in "${BACKUP_DIR}/stock-fp-orig"/*.prop; do
       [ -f "$pf" ] || continue
-      install -m 0644 -o root -g root "$pf" "/etc/droidloom/stock-fp/$(basename "$pf")"
+      base_pf="$(basename "$pf")"
+      if [ "$VENDOR_DLKM_MANAGED" -eq 1 ] && [ "$base_pf" = "vendor_dlkm.build.prop" ]; then
+        continue
+      fi
+      install -m 0644 -o root -g root "$pf" "/etc/droidloom/stock-fp/${base_pf}"
     done
     echo "  [已还原] /etc/droidloom/stock-fp 原厂 bixi 指纹 prop"
+  fi
+  if [ "$VENDOR_DLKM_MANAGED" -eq 1 ]; then
+    rm -f /etc/droidloom/stock-fp/vendor_dlkm.build.prop "${BACKUP_DIR}/stock-fp-orig/vendor_dlkm.build.prop" "$VENDOR_DLKM_FLAG"
+    echo "  [已清理] 动态纳管的 vendor_dlkm.build.prop 覆盖文件与标记"
   fi
   rm -f "${STATE_DIR}/active_pif.json"
   if [ -f "$CONFIG_TOML" ]; then
@@ -189,15 +200,25 @@ PY
     cp -a "${BACKUP_DIR}/cell.json.before_kmv2" "$CELL_JSON"
     echo "  [已恢复] $CELL_JSON"
   else
-    python3 - "$CELL_JSON" "$STOCK_RC" <<'PY'
+    python3 - "$CELL_JSON" "$STOCK_RC" "$VENDOR_DLKM_MANAGED" <<'PY'
 import json, os, sys
-p, stock_rc = sys.argv[1], sys.argv[2]
+p, stock_rc, dlkm_managed = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
 spec = json.load(open(p, encoding="utf-8"))
 overrides = spec.get("android_file_overrides")
 if isinstance(overrides, list):
+    new_overrides = []
     for item in overrides:
+        if (
+            dlkm_managed
+            and isinstance(item, dict)
+            and item.get("target") == "/vendor/vendor_dlkm/etc/build.prop"
+            and item.get("source") == "/etc/droidloom/stock-fp/vendor_dlkm.build.prop"
+        ):
+            continue
         if isinstance(item, dict) and item.get("target") == "/vendor/etc/init/droidloom-framework.rc":
             item["source"] = stock_rc
+        new_overrides.append(item)
+    spec["android_file_overrides"] = new_overrides
 tmp = p + ".tmp"
 with open(tmp, "w", encoding="utf-8") as f:
     json.dump(spec, f, indent=2, ensure_ascii=False)
@@ -205,7 +226,7 @@ with open(tmp, "w", encoding="utf-8") as f:
 os.chmod(tmp, 0o644)
 os.replace(tmp, p)
 PY
-    echo "  [已还原] $CELL_JSON 中 droidloom-framework.rc 指向官方文件"
+    echo "  [已还原] $CELL_JSON 中 droidloom-framework.rc 指向官方文件并清理托管条目"
   fi
 
   if [ -f "${BACKUP_DIR}/droidloom-framework.rc.before_kmv2" ]; then
@@ -680,7 +701,7 @@ on post-fs-data
     setprop remote_provisioning.tee.rkp_only false
     setprop remote_provisioning.hostname ""
 
-# 等容器 LocalTa 完成 BootInfo 初始化并解锁 User 0 后，再补齐原本为空的 vbmeta 只读展示属性
+# 等容器 LocalTa 完成 BootInfo 初始化并解锁 User 0 后，再补齐原本为空的 vbmeta/crypto 只读展示属性
 on property:sys.boot_completed=1
     setprop ro.boot.vbmeta.device_state locked
     setprop ro.boot.vbmeta.hash_alg sha256
@@ -690,6 +711,7 @@ on property:sys.boot_completed=1
     setprop ro.boot.vbmeta.digest ${VBMETA_DIGEST}
     setprop vendor.boot.vbmeta.device_state locked
     setprop vendor.boot.verifiedbootstate green
+    setprop ro.crypto.state encrypted
 # <<< BIXI-KEYMINT-END <<<
 EOF
 

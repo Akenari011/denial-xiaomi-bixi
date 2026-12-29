@@ -58,6 +58,8 @@ ACTIVE_PIF_PATH = STATE_DIR / "active_pif.json"
 BACKUP_DIR = Path("/var/backups/bixi-keymint")
 KEYBOX_BACKUP_DIR = BACKUP_DIR / "keyboxes"
 STOCK_FP_ORIG_DIR = BACKUP_DIR / "stock-fp-orig"
+VENDOR_DLKM_FLAG = BACKUP_DIR / "vendor_dlkm_managed.flag"
+VENDOR_DLKM_TARGET = "/vendor/vendor_dlkm/etc/build.prop"
 DAEMON_BIN = Path("/usr/local/bin/bixi-keybox-keymintd")
 SOCKET_PATH = Path("/run/keymint/worker.sock")
 
@@ -1081,7 +1083,7 @@ def _render_bixi_keymint_rc_block(vb_hash: str) -> str:
         "    setprop remote_provisioning.tee.rkp_only false\n"
         "    setprop remote_provisioning.hostname \"\"\n"
         "\n"
-        "# 等容器 LocalTa 完成 BootInfo 初始化并解锁 User 0 后，再补齐原本为空的 vbmeta 只读展示属性\n"
+        "# 等容器 LocalTa 完成 BootInfo 初始化并解锁 User 0 后，再补齐原本为空的 vbmeta/crypto 只读展示属性\n"
         "on property:sys.boot_completed=1\n"
         "    setprop ro.boot.vbmeta.device_state locked\n"
         "    setprop ro.boot.vbmeta.hash_alg sha256\n"
@@ -1091,6 +1093,7 @@ def _render_bixi_keymint_rc_block(vb_hash: str) -> str:
         f"    setprop ro.boot.vbmeta.digest {vb_hash}\n"
         "    setprop vendor.boot.vbmeta.device_state locked\n"
         "    setprop vendor.boot.verifiedbootstate green\n"
+        "    setprop ro.crypto.state encrypted\n"
         "# <<< BIXI-KEYMINT-END <<<\n"
     )
 
@@ -1194,11 +1197,38 @@ def clear_gms_cache(wipe_gms: bool = False) -> list[str]:
             msgs.append("[OK] 已安全强停 com.google.android.gms（保留账号与 FCM 推送数据）")
         else:
             msgs.append(f"[提示] 强停 com.google.android.gms 失败 ({rc}): {(err or out).strip()}")
+        # 精准清理 DroidGuard 与 GMS 临时缓存，不触碰账号数据库
+        rc_dg, out_dg, err_dg = nsenter_run(
+            [
+                "/system/bin/sh",
+                "-c",
+                (
+                    'for p in /proc/[0-9]*; do [ -r "$p/cmdline" ] || continue; '
+                    'c=$(tr "\\000" "\\n" <"$p/cmdline" 2>/dev/null | head -n 1); '
+                    'case "$c" in com.google.android.gms.unstable|com.google.android.gms.unstable:*|'
+                    'com.android.vending|com.android.vending:*) kill -9 "${p#/proc/}" 2>/dev/null;; esac; done; '
+                    'rm -rf /data/data/com.google.android.gms/cache/* '
+                    '/data/data/com.google.android.gms/code_cache/* '
+                    '/data/data/com.google.android.gms/app_dg_cache/* '
+                    '/data/user_de/0/com.google.android.gms/cache/* 2>/dev/null || true'
+                ),
+            ],
+            timeout=15,
+        )
+        if rc_dg == 0:
+            msgs.append("[OK] 已清理 DroidGuard (gms.unstable) 进程与临时缓存")
+        else:
+            msgs.append(f"[提示] 清理 DroidGuard 缓存失败 ({rc_dg}): {(err_dg or out_dg).strip()}")
     rc2, out2, err2 = nsenter_run(["/system/bin/cmd", "package", "clear", "com.android.vending"], timeout=15)
     if rc2 == 0:
         msgs.append(f"[OK] 已清空 com.android.vending 缓存: {out2.strip() or 'Success'}")
     else:
         msgs.append(f"[提示] 清空 com.android.vending 失败 ({rc2}): {(err2 or out2).strip()}")
+    rc_odad, out_odad, _ = nsenter_run(["/system/bin/cmd", "package", "list", "packages", "com.google.android.odad"], timeout=8)
+    if rc_odad == 0 and any(ln.strip() == "package:com.google.android.odad" for ln in out_odad.splitlines()):
+        rc3, out3, _ = nsenter_run(["/system/bin/cmd", "package", "clear", "com.google.android.odad"], timeout=10)
+        if rc3 == 0:
+            msgs.append(f"[OK] 已清空 Play Protect (com.google.android.odad): {out3.strip() or 'Success'}")
     append_history("clear-gms", True, f"wipe_gms={wipe_gms}")
     return msgs
 
@@ -1237,6 +1267,10 @@ def parse_pif_profile(raw_bytes: bytes) -> dict[str, str]:
                 continue
             k, v = s.split("=", 1)
             raw_map[k.strip().upper()] = v.strip().strip('"').strip("'")
+
+    # 兼容 CustomMyKeymint / PlayIntegrityFix 的 DEVICE_INITIAL_SDK_INT 字段名
+    if "DEVICE_INITIAL_SDK_INT" in raw_map and "FIRST_API_LEVEL" not in raw_map:
+        raw_map["FIRST_API_LEVEL"] = raw_map["DEVICE_INITIAL_SDK_INT"]
 
     # 兼容直接提供 FINGERPRINT 推导 BRAND/PRODUCT/DEVICE/ID/INCREMENTAL
     fp = raw_map.get("FINGERPRINT", "")
@@ -1312,28 +1346,85 @@ def _probe_google_ota_metadata(ota_zip_url: str) -> tuple[str, str]:
     return fp, patch
 
 
-def fetch_google_pixel_beta_pif() -> dict[str, str]:
-    """优先从 Google 官方公开正式版 OTA（匹配容器 Android 17）提取 100% 真实 Pixel 指纹，失败时回落官方 Beta OTA。"""
+def _resolve_canary_patch_date(preview_id: str) -> str:
+    """根据 Google FlashStation 的 previewMetadata.id（如 canary-202612）查询官方 Pixel 安全公告补丁日。"""
+    m = re.search(r"canary-(\d{4})(\d{2})", preview_id or "", flags=re.I)
+    if not m:
+        return datetime.date.today().replace(day=5).isoformat()
+    ym = f"{m.group(1)}-{m.group(2)}"
+    fallback = f"{ym}-05"
+    try:
+        html = _safe_https_fetch(
+            "https://source.android.com/docs/security/bulletin/pixel",
+            max_bytes=2 * 1024 * 1024,
+            timeout=12,
+            allowed_hosts={"source.android.com"},
+        ).decode("utf-8", errors="replace")
+        m_td = re.search(rf"<td>\s*({re.escape(ym)}-\d{{2}})\s*</td>", html)
+        if m_td:
+            return validate_patch_date(m_td.group(1), allow_auto=False)
+    except Exception:
+        pass
+    return validate_patch_date(fallback, allow_auto=False)
+
+
+def fetch_google_pixel_beta_pif(preferred_product: str | None = None) -> dict[str, str]:
+    """优先直连 Google 官方 FlashStation 拉取最新 Pixel Canary 指纹（与 RKP Keybox 匹配），失败依次回退同源仓库与官方 Beta OTA。"""
     model_map = {
+        "kodiak": ("Pixel 11 Pro XL", "37"),
+        "grizzly": ("Pixel 11 Pro", "37"),
+        "cubs": ("Pixel 11", "37"),
+        "yogi": ("Pixel 11 Pro Fold", "37"),
         "mustang": ("Pixel 10 Pro XL", "36"),
         "blazer": ("Pixel 10 Pro", "36"),
         "frankel": ("Pixel 10", "36"),
+        "rango": ("Pixel 10 Pro Fold", "36"),
+        "stallion": ("Pixel 10a", "35"),
         "tegu": ("Pixel 9a", "35"),
         "komodo": ("Pixel 9 Pro XL", "34"),
         "caiman": ("Pixel 9 Pro", "34"),
         "tokay": ("Pixel 9", "34"),
+        "comet": ("Pixel 9 Pro Fold", "34"),
         "akita": ("Pixel 8a", "34"),
         "husky": ("Pixel 8 Pro", "34"),
         "shiba": ("Pixel 8", "34"),
+        "felix": ("Pixel Fold", "33"),
+        "tangorpro": ("Pixel Tablet", "33"),
+        "lynx": ("Pixel 7a", "33"),
+        "cheetah": ("Pixel 7 Pro", "33"),
+        "panther": ("Pixel 7", "33"),
+        "bluejay": ("Pixel 6a", "32"),
     }
-    preferred = ("mustang", "blazer", "frankel", "komodo", "caiman", "tokay", "tegu", "husky", "shiba", "akita")
+    # 与 B 槽三绿预设及 2026-11 Google RKP 校验完全对齐：优先 Pixel 11 Canary，其次 felix/tangorpro/Pixel 10/9/6a Canary
+    default_products = [
+        "kodiak_beta",
+        "grizzly_beta",
+        "cubs_beta",
+        "yogi_beta",
+        "felix_beta",
+        "tangorpro_beta",
+        "mustang_beta",
+        "blazer_beta",
+        "frankel_beta",
+        "caiman_beta",
+        "bluejay_beta",
+    ]
+    if preferred_product:
+        norm = preferred_product.strip().lower()
+        if not norm.endswith("_beta"):
+            norm = f"{norm}_beta"
+        if not re.fullmatch(r"[a-z0-9_]{3,32}", norm):
+            raise ValueError(f"无效的 Pixel 设备代号: {preferred_product}")
+        products = [norm] + [p for p in default_products if p != norm]
+    else:
+        products = list(default_products)
 
     def _build_profile_from_real_fp(fp: str, patch: str, src_url: str) -> dict[str, str]:
         m = re.match(r"^([^/]+)/([^/]+)/([^:]+):([^/]+)/([^/]+)/([^:]+):([^/]+)/(.+)$", fp)
         if not m:
             raise ValueError(f"无法解析官方指纹格式: {fp}")
         brand, product, device, _, build_id, inc, _, _ = m.groups()
-        model, first_api = model_map.get(device.lower(), (f"Pixel ({device})", "34"))
+        model, first_api = model_map.get(device.lower(), (f"Pixel ({device})", "37"))
         payload = {
             "FINGERPRINT": fp,
             "BRAND": brand,
@@ -1353,57 +1444,76 @@ def fetch_google_pixel_beta_pif() -> dict[str, str]:
                 pass
         return parse_pif_profile(json.dumps(payload).encode("utf-8"))
 
-    # 1. 优先抓取 Google 官方正式版 OTA（匹配当前容器 Android 17 且长期有效不过期）
+    # 1. 主源：直连 Google 官方 Android Flash Tool (FlashStation API) 获取最新 Pixel Canary 构建
     try:
-        ota_index = "https://developers.google.com/android/ota"
-        ota_html = _safe_https_fetch(
-            ota_index,
-            max_bytes=4 * 1024 * 1024,
+        flash_html = _safe_https_fetch(
+            "https://flash.android.com/",
+            max_bytes=2 * 1024 * 1024,
             timeout=15,
-            allowed_hosts={"developers.google.com"},
-            extra_headers={"Cookie": "devsite_wall_acks=nexus-ota-tos"},
+            allowed_hosts={"flash.android.com"},
         ).decode("utf-8", errors="replace")
-        all_links = re.findall(
-            r'https://dl\.google\.com/dl/android/aosp/([a-z0-9_]+)-ota-([a-z0-9.]+)-[0-9a-f]+\.zip',
-            ota_html,
-            flags=re.I,
-        )
-        # 筛选最新 2026+ 构建并优先匹配 Android 17 (:17/)
-        candidates: list[str] = []
-        for dev in preferred:
-            dev_links = [
-                f"https://dl.google.com/dl/android/aosp/{d}-ota-{b}"
-                for d, b in all_links
-                if d.lower() == dev and ".26" in b.lower()
-            ]
-            if dev_links:
-                # 在原 HTML 中取该机型最后一条完整 URL
-                full_m = re.findall(
-                    rf'https://dl\.google\.com/dl/android/aosp/{dev}-ota-[a-z0-9.]+\.26[0-9.]+-[0-9a-f]+\.zip',
-                    ota_html,
-                    flags=re.I,
-                )
-                if full_m:
-                    candidates.append(full_m[-1])
-        fallback_prof = None
-        for lk in candidates[:6]:
-            try:
-                fp, patch = _probe_google_ota_metadata(lk)
-                if not fp:
+        m_cfg = re.search(r"<body[^>]*data-client-config=([^>\s]+)", flash_html)
+        api_key = ""
+        if m_cfg:
+            parts = m_cfg.group(1).split(";")
+            if len(parts) > 1:
+                cand_key = parts[1].split("&")[0].strip().strip('"').strip("'")
+                if re.fullmatch(r"[A-Za-z0-9_-]{20,80}", cand_key):
+                    api_key = cand_key
+        if api_key:
+            for prod in products[:6]:
+                try:
+                    api_url = f"https://content-flashstation-pa.googleapis.com/v1/builds?product={prod}&key={api_key}"
+                    raw = _safe_https_fetch(
+                        api_url,
+                        max_bytes=4 * 1024 * 1024,
+                        timeout=15,
+                        allowed_hosts={"content-flashstation-pa.googleapis.com"},
+                        extra_headers={"Referer": "https://flash.android.com"},
+                    )
+                    data = json.loads(raw.decode("utf-8"))
+                    builds = data.get("flashstationBuild") or []
+                    canaries = [
+                        b for b in builds
+                        if isinstance(b, dict)
+                        and isinstance(b.get("previewMetadata"), dict)
+                        and b["previewMetadata"].get("canary") is True
+                        and b.get("releaseCandidateName")
+                        and b.get("buildId")
+                    ]
+                    if not canaries:
+                        continue
+                    active_canaries = [b for b in canaries if b["previewMetadata"].get("active") is True]
+                    chosen = active_canaries[-1] if active_canaries else canaries[-1]
+                    dev = prod[:-5] if prod.endswith("_beta") else prod
+                    rc_name = str(chosen["releaseCandidateName"]).strip()
+                    build_id = str(chosen["buildId"]).strip()
+                    prev_id = str(chosen["previewMetadata"].get("id", "")).strip()
+                    patch = _resolve_canary_patch_date(prev_id)
+                    fp = f"google/{prod}/{dev}:CANARY/{rc_name}/{build_id}:user/release-keys"
+                    return _build_profile_from_real_fp(fp, patch, "https://flash.android.com/")
+                except Exception:
                     continue
-                prof = _build_profile_from_real_fp(fp, patch, ota_index)
-                if ":17/" in fp:
-                    return prof
-                if fallback_prof is None:
-                    fallback_prof = prof
-            except Exception:
-                continue
-        if fallback_prof is not None:
-            return fallback_prof
     except Exception:
         pass
 
-    # 2. 兜底抓取 Google 官方 Android Developers Beta OTA（优先 Android 17 页面）
+    # 2. 备选源：与 B 槽同源的 KOWX712/PlayIntegrityFix@bot Canary 镜像配置
+    for prod in products[:5]:
+        try:
+            bot_url = f"https://raw.githubusercontent.com/KOWX712/PlayIntegrityFix/bot/device_prop/{prod}.prop"
+            raw = _safe_https_fetch(
+                bot_url,
+                max_bytes=16384,
+                timeout=12,
+                allowed_hosts={"raw.githubusercontent.com"},
+            )
+            prof = parse_pif_profile(raw)
+            if prof.get("FINGERPRINT"):
+                return prof
+        except Exception:
+            continue
+
+    # 3. 兜底源：Google 官方 Android Developers Beta OTA 包头
     ota_page_url = ""
     ota_html = ""
     for cand in (
@@ -1424,13 +1534,8 @@ def fetch_google_pixel_beta_pif() -> dict[str, str]:
         except Exception:
             continue
     if not ota_page_url:
-        raise RuntimeError("无法访问 Google 官方 Pixel OTA 页面（请改用本地 pif.json）")
+        raise RuntimeError("无法访问 Google 官方 Pixel Canary/Beta 页面（请改用本地 pif.json）")
 
-    beta_urls = re.findall(
-        r'https://dl\.google\.com/developers/android/[^"\'\s<>]+/([a-z0-9_]+)_beta-ota-[a-z0-9.]+-[0-9a-f]+\.zip',
-        ota_html,
-        flags=re.I,
-    )
     full_beta_urls = re.findall(
         r'https://dl\.google\.com/developers/android/[^"\'\s<>]+/[a-z0-9_]+_beta-ota-[a-z0-9.]+-[0-9a-f]+\.zip',
         ota_html,
@@ -1441,7 +1546,7 @@ def fetch_google_pixel_beta_pif() -> dict[str, str]:
 
     ordered = sorted(
         full_beta_urls,
-        key=lambda u: next((i for i, d in enumerate(preferred) if f"/{d}_beta-ota-" in u.lower()), 99),
+        key=lambda u: next((i for i, p in enumerate(products) if f"/{p}-ota-" in u.lower()), 99),
     )
     for lk in ordered[:5]:
         try:
@@ -1459,12 +1564,115 @@ def _backup_stock_fp_once() -> bool:
     prop_files = sorted(STOCK_FP_DIR.glob("*.prop"))
     if not prop_files:
         return False
-    if STOCK_FP_ORIG_DIR.is_dir() and any(STOCK_FP_ORIG_DIR.glob("*.prop")):
-        return True
     STOCK_FP_ORIG_DIR.mkdir(parents=True, exist_ok=True)
     os.chmod(STOCK_FP_ORIG_DIR, 0o700)
     for pf in prop_files:
-        shutil.copy2(pf, STOCK_FP_ORIG_DIR / pf.name)
+        dst = STOCK_FP_ORIG_DIR / pf.name
+        if not dst.exists():
+            shutil.copy2(pf, dst)
+    return True
+
+
+def _read_container_vendor_dlkm_prop() -> bytes:
+    rc, out, _ = nsenter_run(
+        [
+            "/system/bin/sh",
+            "-c",
+            "[ -f /vendor/vendor_dlkm/etc/build.prop ] && [ ! -L /vendor/vendor_dlkm/etc/build.prop ] && head -c 65537 /vendor/vendor_dlkm/etc/build.prop",
+        ],
+        timeout=6,
+    )
+    raw = out.encode("utf-8", errors="strict") if rc == 0 else b""
+    if not raw or len(raw) > MAX_PIF_BYTES or b"ro.vendor_dlkm.build." not in raw:
+        return b""
+    return raw
+
+
+def _remove_managed_vendor_dlkm_override() -> bool:
+    """原子移除 cell.json 中由本工具动态纳管的 vendor_dlkm 覆盖条目并清理残留文件与标记。"""
+    changed = False
+    live_dst = STOCK_FP_DIR / "vendor_dlkm.build.prop"
+    orig_dst = STOCK_FP_ORIG_DIR / "vendor_dlkm.build.prop"
+    if CELL_JSON.is_file():
+        try:
+            spec = json.loads(CELL_JSON.read_text(encoding="utf-8"))
+            overrides = spec.get("android_file_overrides")
+            if isinstance(overrides, list):
+                new_overrides = [
+                    item
+                    for item in overrides
+                    if not (
+                        isinstance(item, dict)
+                        and item.get("target") == VENDOR_DLKM_TARGET
+                        and item.get("source") == str(live_dst)
+                    )
+                ]
+                if len(new_overrides) != len(overrides):
+                    spec["android_file_overrides"] = new_overrides
+                    atomic_write(
+                        CELL_JSON,
+                        (json.dumps(spec, indent=2, ensure_ascii=False) + "\n").encode("utf-8"),
+                        0o644,
+                        0,
+                        0,
+                    )
+                    changed = True
+        except Exception:
+            pass
+    for p in (live_dst, orig_dst, VENDOR_DLKM_FLAG):
+        if p.exists() or p.is_symlink():
+            p.unlink(missing_ok=True)
+            changed = True
+    return changed
+
+
+def _ensure_vendor_dlkm_stock_fp() -> bool:
+    """若容器存在常规文件 /vendor/vendor_dlkm/etc/build.prop 且未纳入 stock-fp，安全纳管以消除 droidloom_bixi 残留；若已托管但磁盘缺失则自愈。"""
+    if not STOCK_FP_DIR.is_dir() or not CELL_JSON.is_file():
+        return False
+    try:
+        spec = json.loads(CELL_JSON.read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    overrides = spec.get("android_file_overrides")
+    if not isinstance(overrides, list):
+        return False
+    live_dst = STOCK_FP_DIR / "vendor_dlkm.build.prop"
+    orig_dst = STOCK_FP_ORIG_DIR / "vendor_dlkm.build.prop"
+    existing = [x for x in overrides if isinstance(x, dict) and x.get("target") == VENDOR_DLKM_TARGET]
+    if existing:
+        # 防止 cell.json 中指向 live_dst 的托管条目出现悬空 source 导致容器启动失败
+        if any(x.get("source") == str(live_dst) for x in existing) and not live_dst.is_file():
+            if orig_dst.is_file():
+                atomic_write(live_dst, orig_dst.read_bytes(), 0o644, 0, 0)
+                return True
+            raw_heal = _read_container_vendor_dlkm_prop()
+            if raw_heal:
+                STOCK_FP_ORIG_DIR.mkdir(parents=True, exist_ok=True)
+                os.chmod(STOCK_FP_ORIG_DIR, 0o700)
+                atomic_write(orig_dst, raw_heal, 0o644, 0, 0)
+                atomic_write(live_dst, raw_heal, 0o644, 0, 0)
+                return True
+            # 既无备份又无法从容器读取，则原子剔除悬空条目防止容器无法启动
+            _remove_managed_vendor_dlkm_override()
+        return False
+    raw = _read_container_vendor_dlkm_prop()
+    if not raw:
+        return False
+    STOCK_FP_ORIG_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(STOCK_FP_ORIG_DIR, 0o700)
+    if not orig_dst.exists():
+        atomic_write(orig_dst, raw, 0o644, 0, 0)
+    atomic_write(live_dst, raw, 0o644, 0, 0)
+    atomic_write(VENDOR_DLKM_FLAG, b"managed_by=bixi-keymint-ctl\n", 0o600, 0, 0)
+    overrides.append({"source": str(live_dst), "target": VENDOR_DLKM_TARGET})
+    atomic_write(
+        CELL_JSON,
+        (json.dumps(spec, indent=2, ensure_ascii=False) + "\n").encode("utf-8"),
+        0o644,
+        0,
+        0,
+    )
     return True
 
 
@@ -1488,33 +1696,67 @@ def _rewrite_prop_file(path: Path, replacements: dict[str, str]) -> bool:
 
 
 def _apply_pif_to_stock_fp_dir(profile: dict[str, str]) -> list[str]:
+    _ensure_vendor_dlkm_stock_fp()
     if not _backup_stock_fp_once():
         return []
     rep: dict[str, str] = {
         "ro.build.type": "user",
         "ro.build.tags": "release-keys",
     }
-    if profile.get("FINGERPRINT"):
-        for k in (
-            "ro.build.fingerprint",
-            "ro.system.build.fingerprint",
-            "ro.system_ext.build.fingerprint",
-            "ro.product.build.fingerprint",
-            "ro.vendor.build.fingerprint",
-            "ro.odm.build.fingerprint",
-            "ro.bootimage.build.fingerprint",
-        ):
-            rep[k] = profile["FINGERPRINT"]
+    partitions = (
+        "system",
+        "system_ext",
+        "product",
+        "vendor",
+        "odm",
+        "bootimage",
+        "vendor_dlkm",
+        "system_dlkm",
+        "odm_dlkm",
+    )
+    fp = profile.get("FINGERPRINT", "")
+    if fp:
+        rep["ro.build.fingerprint"] = fp
+        for p in partitions:
+            rep[f"ro.{p}.build.fingerprint"] = fp
+        m_fp = re.match(r"^([^/]+)/([^/]+)/([^:]+):([^/]+)/([^/]+)/([^:]+):([^/]+)/(.+)$", fp)
+        if m_fp:
+            _, fp_prod, _, fp_rel, fp_id, fp_inc, _, _ = m_fp.groups()
+            rep["ro.build.flavor"] = f"{fp_prod}-user"
+            rep["ro.build.description"] = f"{fp_prod}-user {fp_rel} {fp_id} {fp_inc} release-keys"
+            rep["ro.build.display.id"] = fp_id
+    elif profile.get("PRODUCT"):
+        rep["ro.build.flavor"] = f"{profile['PRODUCT']}-user"
+
+    brand_keys = ("ro.product.brand",) + tuple(f"ro.product.{p}.brand" for p in partitions)
+    mfr_keys = ("ro.product.manufacturer",) + tuple(f"ro.product.{p}.manufacturer" for p in partitions)
+    model_keys = (
+        "ro.product.model",
+        "ro.product.marketname",
+        "ro.product.cert",
+        "ro.product.odm.marketname",
+        "ro.product.product.marketname",
+        "ro.product.odm.cert",
+    ) + tuple(f"ro.product.{p}.model" for p in partitions)
+    device_keys = (
+        "ro.product.device",
+        "ro.build.product",
+        "ro.product.board",
+    ) + tuple(f"ro.product.{p}.device" for p in partitions)
+    product_keys = ("ro.product.name",) + tuple(f"ro.product.{p}.name" for p in partitions)
+    id_keys = ("ro.build.id",) + tuple(f"ro.{p}.build.id" for p in partitions)
+    inc_keys = ("ro.build.version.incremental",) + tuple(f"ro.{p}.build.version.incremental" for p in partitions)
+
     for src_k, targets in (
-        ("BRAND", ("ro.product.brand", "ro.product.system.brand", "ro.product.system_ext.brand", "ro.product.product.brand", "ro.product.vendor.brand")),
-        ("MANUFACTURER", ("ro.product.manufacturer", "ro.product.system.manufacturer", "ro.product.system_ext.manufacturer", "ro.product.product.manufacturer", "ro.product.vendor.manufacturer")),
-        ("MODEL", ("ro.product.model", "ro.product.system.model", "ro.product.system_ext.model", "ro.product.product.model", "ro.product.vendor.model")),
-        ("DEVICE", ("ro.product.device", "ro.product.system.device", "ro.product.system_ext.device", "ro.product.product.device", "ro.product.vendor.device", "ro.build.product", "ro.product.board")),
-        ("PRODUCT", ("ro.product.name", "ro.product.system.name", "ro.product.system_ext.name", "ro.product.product.name", "ro.product.vendor.name")),
-        ("ID", ("ro.build.id", "ro.system.build.id", "ro.vendor.build.id", "ro.product.build.id", "ro.system_ext.build.id")),
-        ("INCREMENTAL", ("ro.build.version.incremental", "ro.system.build.version.incremental", "ro.vendor.build.version.incremental")),
+        ("BRAND", brand_keys),
+        ("MANUFACTURER", mfr_keys),
+        ("MODEL", model_keys),
+        ("DEVICE", device_keys),
+        ("PRODUCT", product_keys),
+        ("ID", id_keys),
+        ("INCREMENTAL", inc_keys),
         ("SECURITY_PATCH", ("ro.build.version.security_patch", "ro.vendor.build.security_patch")),
-        ("FIRST_API_LEVEL", ("ro.product.first_api_level",)),
+        ("FIRST_API_LEVEL", ("ro.product.first_api_level", "ro.board.first_api_level")),
     ):
         if profile.get(src_k):
             for t in targets:
@@ -1557,7 +1799,7 @@ def read_container_security_patch() -> str:
 
 
 def _is_pif_modified_from_stock() -> bool:
-    if ACTIVE_PIF_PATH.is_file():
+    if ACTIVE_PIF_PATH.is_file() or VENDOR_DLKM_FLAG.is_file():
         return True
     if STOCK_FP_ORIG_DIR.is_dir() and STOCK_FP_DIR.is_dir():
         for orig_f in sorted(STOCK_FP_ORIG_DIR.glob("*.prop")):
@@ -1572,6 +1814,9 @@ def _is_pif_modified_from_stock() -> bool:
 
 def _restore_stock_fp_props_from_backup() -> list[str]:
     restored_props: list[str] = []
+    if VENDOR_DLKM_FLAG.is_file():
+        if _remove_managed_vendor_dlkm_override():
+            restored_props.append(str(STOCK_FP_DIR / "vendor_dlkm.build.prop"))
     if STOCK_FP_ORIG_DIR.is_dir() and STOCK_FP_DIR.is_dir():
         for orig_f in sorted(STOCK_FP_ORIG_DIR.glob("*.prop")):
             dst = STOCK_FP_DIR / orig_f.name
@@ -1613,6 +1858,7 @@ def apply_three_green_preset(
     pif_bytes: bytes | None = None,
     fetch_pixel_beta: bool = False,
     keep_stock_fp: bool = True,
+    preferred_device: str | None = None,
 ) -> dict:
     steps: list[str] = []
     need_restart = False
@@ -1634,7 +1880,7 @@ def apply_three_green_preset(
         profile = parse_pif_profile(pif_bytes)
         keep_stock_fp = False
     elif fetch_pixel_beta:
-        profile = fetch_google_pixel_beta_pif()
+        profile = fetch_google_pixel_beta_pif(preferred_product=preferred_device)
         keep_stock_fp = False
 
     if not CONFIG_TOML.is_file():
@@ -1680,11 +1926,16 @@ def apply_three_green_preset(
             0,
         )
         need_restart = bool(mod_props)
+        fp_disp = profile.get("FINGERPRINT", "")
         steps.append(
-            f"1. 指纹模式：已应用 PIF ({profile.get('MODEL', profile.get('DEVICE', 'custom'))})，"
+            f"1. 指纹模式：已应用 PIF ({profile.get('MODEL', profile.get('DEVICE', 'custom'))} · {fp_disp})，"
             f"同步 {len(mod_props)} 个容器 prop 文件（原厂 bixi 已备份，可随时一键还原）"
         )
         steps.append(f"2. 安全补丁：已同步对齐为 {patch_val}")
+
+    if _ensure_bixi_keymint_rc_block():
+        need_restart = True
+        steps.append("2.5 容器属性块：已同步更新 droidloom-framework.rc（含 ro.crypto.state=encrypted）")
 
     rmsg = reload_daemon()
     steps.append(f"3. 宿主机 KeyMint V5 全应用接管：{rmsg}")
@@ -1903,10 +2154,15 @@ def collect_status() -> dict:
                         "remote_provisioning",
                         "security_patch",
                         "ro.build.fingerprint",
+                        "ro.vendor_dlkm.build.fingerprint",
+                        "ro.build.flavor",
                         "ro.build.version.release",
                         "ro.build.version.sdk",
+                        "ro.product.first_api_level",
                         "ro.product.model",
                         "ro.product.brand",
+                        "ro.crypto.state",
+                        "ro.boot.selinux",
                     )
                 ):
                     props[m.group(1)] = m.group(2)
@@ -2078,7 +2334,7 @@ WEBUI_HTML_TEMPLATE = """<!doctype html>
     <div class="row">
       <input type="file" id="pifFile" accept=".json,.prop,.txt">
       <button onclick="uploadPif()">应用本地 PIF 并对齐</button>
-      <button class="sec" onclick="doPost('/api/preset',{fetch_pixel_beta:true})">拉取 Google 官方 Pixel Beta</button>
+      <button class="sec" onclick="doPost('/api/preset',{fetch_pixel_beta:true})">拉取 Google 官方 Pixel Canary</button>
       <button class="sec" onclick="doPost('/api/restore-fp',{})">一键还原原厂 bixi 指纹</button>
     </div>
     <div class="mut">修改容器指纹后需在桌面终端执行 droidloomctl restart 生效；默认推荐保持原厂 bixi 指纹即可。</div>
@@ -2285,7 +2541,7 @@ async function runStockPreset() {
   closePresetModal();
   try {
     const res = await api('/api/preset', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({keep_stock_fp: true})});
-    const suffix = res.need_restart ? '（已还原原厂指纹，请在桌面终端执行 droidloomctl restart 生效）' : '';
+    const suffix = res.need_restart ? '（容器指纹/属性已更新，请在桌面终端执行 droidloomctl restart 生效）' : '';
     toast((res.steps ? res.steps.join(' | ') : '预设已应用') + suffix);
     loadAll();
   } catch (e) { toast(e.message); }
@@ -2424,7 +2680,13 @@ def run_webui(port: int) -> None:
                     data = json.loads(body.decode("utf-8")) if body else {}
                     fetch_beta = bool(data.get("fetch_pixel_beta", False)) if isinstance(data, dict) else False
                     keep_fp = bool(data.get("keep_stock_fp", not fetch_beta)) if isinstance(data, dict) else True
-                    res = apply_three_green_preset(fetch_pixel_beta=fetch_beta, keep_stock_fp=keep_fp)
+                    raw_dev = data.get("device") if isinstance(data, dict) else None
+                    pref_dev = raw_dev.strip() or None if isinstance(raw_dev, str) else None
+                    res = apply_three_green_preset(
+                        fetch_pixel_beta=fetch_beta,
+                        keep_stock_fp=keep_fp,
+                        preferred_device=pref_dev,
+                    )
                     self._send_json(200, res)
                 elif self.path == "/api/align-patch":
                     val, rmsg = align_security_patch()
@@ -2512,14 +2774,15 @@ def run_webui(port: int) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(
         prog="bixi-keymint-ctl",
-        description="Xiaomi MIX Flip 2 (bixi) 宿主机原生 AOSP KeyMint V5 管理工具 (v2.2)",
+        description="Xiaomi MIX Flip 2 (bixi) 宿主机原生 AOSP KeyMint V5 管理工具 (v2.2.3)",
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
     sub.add_parser("status", help="查看宿主机 KeyMint 模式、CBOR 探活、Keybox 剩余天数与容器属性")
 
     p_pre = sub.add_parser("preset", help="一键三绿预设（默认保留原厂 bixi 指纹 + 自动对齐补丁 + 刷新缓存）")
     p_pre.add_argument("--pif", help="可选：导入本地 pif.json 或 pif.prop 文件并同步对齐")
-    p_pre.add_argument("--fetch-pixel-beta", action="store_true", help="可选：从 Google 官方公开页面拉取最新 Pixel Beta 指纹")
+    p_pre.add_argument("--fetch-pixel-beta", action="store_true", help="可选：拉取 Google 官方最新 Pixel Canary 指纹（默认优先 Pixel 11 kodiak_beta）")
+    p_pre.add_argument("--device", default=None, help="配合 --fetch-pixel-beta 可选指定 Pixel 设备代号，如 kodiak_beta / felix_beta / bluejay_beta")
 
     sub.add_parser("align-patch", help="一键读取容器当前安全补丁日期并对齐至宿主机 KeyMint")
     sub.add_parser("restore-fp", help="一键无损还原原厂 Xiaomi MIX Flip 2 (bixi) 指纹")
@@ -2616,6 +2879,7 @@ def main() -> None:
                 pif_bytes=pif_bytes,
                 fetch_pixel_beta=args.fetch_pixel_beta,
                 keep_stock_fp=(not args.pif and not args.fetch_pixel_beta),
+                preferred_device=args.device,
             )
         except Exception as exc:
             die(str(exc))
@@ -2625,7 +2889,7 @@ def main() -> None:
         for w in res["warnings"]:
             print(f"  [提示] {w}")
         if res["need_restart"]:
-            print("  [下一步] 容器指纹已更新，请在桌面终端执行: droidloomctl restart")
+            print("  [下一步] 容器指纹/属性已更新，请在桌面终端执行: droidloomctl restart")
 
     elif args.cmd == "align-patch":
         try:
