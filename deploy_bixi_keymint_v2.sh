@@ -13,7 +13,7 @@ BASE_URL="https://raw.githubusercontent.com/Akenari011/denial-xiaomi-bixi/power-
 DAEMON_URL="${BASE_URL}/bixi-keybox-keymintd"
 DAEMON_SHA256="89ba45a29332dc8e4f467e3e266d63f62825bd9c0dd7eac12826358fd92a9939"
 CTL_URL="${BASE_URL}/bixi-keymint-ctl"
-CTL_SHA256="bc6a88e83f856927171ad54e657129b9efcdc2ec04abf54ad6867d2b56a4c4f6"
+CTL_SHA256="6807a3e57f4eb3bb410f0c89617d74f3e9747fc9cd3b738ef44698ec2766b0b3"
 
 DAEMON_BIN="/usr/local/bin/bixi-keybox-keymintd"
 CTL_BIN="/usr/local/bin/bixi-keymint-ctl"
@@ -545,23 +545,13 @@ fi
 cat >> "$RC_BASE" <<EOF
 
 # >>> BIXI-KEYMINT-BEGIN >>>
-# Xiaomi MIX Flip 2 (bixi) 宿主机 KeyMint V5 配套纯只读 BL 绿色锁定属性与禁 RKP 抢占（零容器常驻进程）
+# Xiaomi MIX Flip 2 (bixi) 宿主机 KeyMint V5 配套属性（绝不在 early-init 改动 LocalTa 依赖的 ro.boot.vbmeta.*）
 on early-init
     setprop ro.boot.flash.locked 1
-    setprop ro.boot.verifiedbootstate green
-    setprop ro.boot.veritymode enforcing
-    setprop ro.boot.vbmeta.device_state locked
-    setprop ro.boot.vbmeta.hash_alg sha256
-    setprop ro.boot.vbmeta.avb_version 1.2
-    setprop ro.boot.vbmeta.size 19968
-    setprop ro.boot.vbmeta.invalidate_on_error yes
-    setprop ro.boot.vbmeta.digest ${VBMETA_DIGEST}
     setprop ro.boot.warranty_bit 0
     setprop ro.warranty_bit 0
     setprop ro.vendor.boot.warranty_bit 0
     setprop ro.vendor.warranty_bit 0
-    setprop vendor.boot.vbmeta.device_state locked
-    setprop vendor.boot.verifiedbootstate green
     setprop ro.secureboot.lockstate locked
     setprop remote_provisioning.tee.rkp_only false
     setprop remote_provisioning.hostname ""
@@ -570,6 +560,17 @@ on post-fs-data
     setprop sys.oem_unlock_allowed 0
     setprop remote_provisioning.tee.rkp_only false
     setprop remote_provisioning.hostname ""
+
+# 等容器 LocalTa 完成 BootInfo 初始化并解锁 User 0 后，再补齐原本为空的 vbmeta 只读展示属性
+on property:sys.boot_completed=1
+    setprop ro.boot.vbmeta.device_state locked
+    setprop ro.boot.vbmeta.hash_alg sha256
+    setprop ro.boot.vbmeta.avb_version 1.2
+    setprop ro.boot.vbmeta.size 19968
+    setprop ro.boot.vbmeta.invalidate_on_error yes
+    setprop ro.boot.vbmeta.digest ${VBMETA_DIGEST}
+    setprop vendor.boot.vbmeta.device_state locked
+    setprop vendor.boot.verifiedbootstate green
 # <<< BIXI-KEYMINT-END <<<
 EOF
 
