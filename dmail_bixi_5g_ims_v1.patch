@@ -1,0 +1,1845 @@
+diff --git a/services/modem/dmail/src/daemon.rs b/services/modem/dmail/src/daemon.rs
+index 2c8ea1e..d47b4e2 100644
+--- a/services/modem/dmail/src/daemon.rs
++++ b/services/modem/dmail/src/daemon.rs
+@@ -19,7 +19,7 @@ use futures_lite::{StreamExt, future};
+ 
+ use crate::bus::{self, Bus, Command, Error, LocationProps, ModemProps, Reply, now};
+ use crate::config::{self, Device, Settings};
+-use crate::ims::{self, Registration, Report as ImsReport};
++use crate::ims::{self, Registration, Report as ImsReport, WakeReason};
+ use crate::netlink::{self, Netlink, RouteWatch};
+ use crate::qmi::{self, Client, Message, service};
+ use crate::qrtr::{self, Addr, Event as QrtrEvent, Lookup, Service};
+@@ -71,11 +71,24 @@ const VOICE_PREF_DEBOUNCE: Duration = Duration::from_secs(2);
+ const SECONDARY_REFRESH_DEBOUNCE: Duration = Duration::from_secs(5);
+ const FIVEGA_REFRESH_DEBOUNCE: Duration = Duration::from_secs(5);
+ const FIVEGA_HOLD_WINDOW: Duration = Duration::from_secs(25);
+-/// Hold VOICE_CENTRIC across the full 10-minute IMS registration attempt
+-/// (matching `ims::ATTEMPT` and DESIGN.md, VoLTE: after a dmail restart or a
+-/// refused bearer the modem waits 2, 3, then 5 minutes before sending
+-/// `DCM_ACTIVATE`, and only does so while kept `VOICE_CENTRIC`).
+-const IMS_VOICE_WAKE_WINDOW: Duration = Duration::from_secs(600);
++/// Hold VOICE_CENTRIC briefly whenever an IMS registration attempt starts,
++/// reopens, or recycles a stale bearer so a Qualcomm modem wakes its IMS stack
++/// and sends `DCM_ACTIVATE`; if no bearer comes up within 45 s, fall back to
++/// DATA_CENTRIC + PS_PREFERRED + PS_ONLY so 5G SA is never pinned on 4G LTE.
++const IMS_VOICE_WAKE_WINDOW: Duration = Duration::from_secs(45);
++/// Grace window while a physical `ims` bearer is active on the primary slot and
++/// IMSA is still `Registering` (waiting for SIP REGISTER); expires back to
++/// DATA_CENTRIC if registration stalls (e.g. SIP 408) instead of pinning 5G SA
++/// on 4G forever.
++const IMS_BEARER_GRACE_WINDOW: Duration = Duration::from_secs(90);
++/// Longer grace window for a newly opened secondary standby `ims` bearer so
++/// slow cold-boot SIP registration (observed up to 224 s on bixi SIM 2 without
++/// errors) is not interrupted prematurely; an explicit 408 error still recycles
++/// the bearer at 60 s and collapses the window back to `IMS_VOICE_WAKE_WINDOW`.
++const IMS_SECONDARY_BEARER_GRACE_WINDOW: Duration = Duration::from_secs(240);
++/// Minimum remaining wake budget before a repeated `Registering` report refreshes
++/// the slot's wake window (covers post-reconnect sessions without churn).
++const IMS_WAKE_REFRESH_THRESHOLD: Duration = Duration::from_secs(15);
+ 
+ #[cfg(test)]
+ fn voice_preference_for_ims(ims: Registration) -> network::VoicePreference {
+@@ -91,25 +104,29 @@ fn voice_preference_for_ims_at(
+     voice_preference_for_slot_at(ims, false, wake_until, now)
+ }
+ 
+-fn effective_slot_ims(ims: Registration, has_bearer: bool) -> Registration {
+-    if ims == Registration::Registered || has_bearer {
+-        Registration::Registered
+-    } else {
+-        ims
++fn should_rearm_registering_wake(wake_until: Option<Instant>, now: Instant) -> bool {
++    wake_until.is_none_or(|until| until <= now + IMS_WAKE_REFRESH_THRESHOLD)
++}
++
++/// Extends `current` to at least `now + window` without shortening an already
++/// longer active grace deadline.
++fn extend_wake_deadline(current: Option<Instant>, now: Instant, window: Duration) -> Instant {
++    let target = now + window;
++    match current {
++        Some(existing) if existing > target => existing,
++        _ => target,
+     }
+ }
+ 
+ fn voice_preference_for_slot_at(
+     ims: Registration,
+-    has_bearer: bool,
++    _has_bearer: bool,
+     wake_until: Option<Instant>,
+     now: Instant,
+ ) -> network::VoicePreference {
+     let wake_active = ims == Registration::Registering
+         && wake_until.is_some_and(|until| now < until);
+-    network::wanted_voice_preference(
+-        ims == Registration::Registered || has_bearer || wake_active,
+-    )
++    network::wanted_voice_preference(ims == Registration::Registered || wake_active)
+ }
+ 
+ fn should_send_voice_preference(
+@@ -582,10 +599,16 @@ impl Daemon<'_> {
+                 Event::PrimaryVoiceFlush => life.flush_pending_primary_voice(self).await,
+                 Event::Gnss(msg) => life.on_gnss(self, msg).await,
+                 Event::Ims(rep) => life.on_ims_report(self, &mut props, rep).await,
+-                Event::ImsWakeTimeout => life.hold_voice_preference().await,
++                Event::ImsWakeTimeout => {
++                    if self.settings.radio_enabled {
++                        life.hold_voice_preference().await;
++                    }
++                }
+                 Event::SecImsWakeTimeout => {
+-                    life.hold_secondary_voice_preference().await;
+-                    life.sync_modem_props(self, &mut props);
++                    if self.settings.radio_enabled {
++                        life.hold_secondary_voice_preference().await;
++                        life.sync_modem_props(self, &mut props);
++                    }
+                 }
+                 Event::Routes => life.follow_routes(self).await,
+                 Event::Command(Command::Restart(reply)) => {
+@@ -1629,7 +1652,7 @@ struct Life {
+     sec_ims_wake_until: Option<Instant>,
+     _sec_ims_wake_task: Option<Task<()>>,
+     sec_voice_pref_sent: Option<(Instant, network::VoicePreference)>,
+-    ims_wake_tx: Option<Sender<()>>,
++    ims_wake_tx: Option<Sender<WakeReason>>,
+     /// The network type last published, to log changes in the serving radios
+     /// or NR5G state even when Modem1.Technology stays the same.
+     shown: Option<network::Shown>,
+@@ -1901,14 +1924,14 @@ impl Life {
+             _tasks: tasks,
+         });
+         log(format!("DSDS: secondary SIM {slot} bound for standby"));
+-        if d.device.ims.is_some() {
++        if d.settings.radio_enabled && d.device.ims.is_some() {
+             self.sec_voice_pref_sent = None;
+             if self.sec_ims == Registration::Off {
+                 self.sec_ims = Registration::Registering;
+             }
+-            self.arm_secondary_ims_wake(d);
++            self.arm_secondary_ims_wake_at_least(d, IMS_VOICE_WAKE_WINDOW);
+             self.hold_secondary_voice_preference().await;
+-            self.nudge_ims_wake();
++            self.nudge_ims_wake(WakeReason::SecondaryAttach);
+         }
+         if sec_sim == Sim::Ready {
+             if let Some(ref sec) = self.secondary {
+@@ -1961,9 +1984,9 @@ impl Life {
+         let active_ims = if !d.settings.radio_enabled {
+             Registration::Off
+         } else if self.selected_is_secondary(d) {
+-            effective_slot_ims(self.sec_ims, self.sec_ims_has_bearer)
++            self.sec_ims
+         } else {
+-            effective_slot_ims(self.ims, self.ims_has_bearer)
++            self.ims
+         };
+         props.ims = active_ims.as_str().into();
+         let active = if self.selected_is_secondary(d) {
+@@ -2164,14 +2187,14 @@ impl Life {
+                 }
+                 if pri_newly_attached
+                     && d.device.ims.is_some()
+-                    && effective_slot_ims(self.ims, self.ims_has_bearer) != Registration::Registered
++                    && self.ims != Registration::Registered
+                 {
+                     if self.ims == Registration::Off {
+                         self.ims = Registration::Registering;
+                     }
+-                    self.arm_primary_ims_wake(d);
++                    self.arm_primary_ims_wake_at_least(d, IMS_VOICE_WAKE_WINDOW);
+                     self.hold_voice_preference().await;
+-                    self.nudge_ims_wake();
++                    self.nudge_ims_wake(WakeReason::PrimaryAttach);
+                 }
+             }
+             Err(e) => log(format!("serving system: {e}")),
+@@ -2287,14 +2310,14 @@ impl Life {
+         }
+         if sec_newly_attached
+             && d.device.ims.is_some()
+-            && effective_slot_ims(self.sec_ims, self.sec_ims_has_bearer) != Registration::Registered
++            && self.sec_ims != Registration::Registered
+         {
+             if self.sec_ims == Registration::Off {
+                 self.sec_ims = Registration::Registering;
+             }
+-            self.arm_secondary_ims_wake(d);
++            self.arm_secondary_ims_wake_at_least(d, IMS_VOICE_WAKE_WINDOW);
+             self.hold_secondary_voice_preference().await;
+-            self.nudge_ims_wake();
++            self.nudge_ims_wake(WakeReason::SecondaryAttach);
+         }
+         self.sync_modem_props(d, props);
+     }
+@@ -2456,14 +2479,32 @@ impl Life {
+         }
+     }
+ 
+-    fn nudge_ims_wake(&self) {
++    fn nudge_ims_wake(&self, reason: WakeReason) {
+         if let Some(ref tx) = self.ims_wake_tx {
+-            let _ = tx.try_send(());
++            let _ = tx.try_send(reason);
+         }
+     }
+ 
+     fn arm_primary_ims_wake(&mut self, d: &Daemon<'_>) {
+-        let until = Instant::now() + IMS_VOICE_WAKE_WINDOW;
++        self.arm_primary_ims_wake_for(d, IMS_VOICE_WAKE_WINDOW);
++    }
++
++    fn arm_primary_ims_wake_at_least(&mut self, d: &Daemon<'_>, window: Duration) {
++        let now = Instant::now();
++        let until = extend_wake_deadline(self.ims_wake_until, now, window);
++        if self.ims_wake_until == Some(until) {
++            return;
++        }
++        self.ims_wake_until = Some(until);
++        let tx = self.events.clone();
++        self._ims_wake_task = Some(d.ex.spawn(async move {
++            Timer::at(until).await;
++            let _ = tx.try_send(Event::ImsWakeTimeout);
++        }));
++    }
++
++    fn arm_primary_ims_wake_for(&mut self, d: &Daemon<'_>, window: Duration) {
++        let until = Instant::now() + window;
+         self.ims_wake_until = Some(until);
+         let tx = self.events.clone();
+         self._ims_wake_task = Some(d.ex.spawn(async move {
+@@ -2473,7 +2514,25 @@ impl Life {
+     }
+ 
+     fn arm_secondary_ims_wake(&mut self, d: &Daemon<'_>) {
+-        let until = Instant::now() + IMS_VOICE_WAKE_WINDOW;
++        self.arm_secondary_ims_wake_for(d, IMS_VOICE_WAKE_WINDOW);
++    }
++
++    fn arm_secondary_ims_wake_at_least(&mut self, d: &Daemon<'_>, window: Duration) {
++        let now = Instant::now();
++        let until = extend_wake_deadline(self.sec_ims_wake_until, now, window);
++        if self.sec_ims_wake_until == Some(until) {
++            return;
++        }
++        self.sec_ims_wake_until = Some(until);
++        let tx = self.events.clone();
++        self._sec_ims_wake_task = Some(d.ex.spawn(async move {
++            Timer::at(until).await;
++            let _ = tx.try_send(Event::SecImsWakeTimeout);
++        }));
++    }
++
++    fn arm_secondary_ims_wake_for(&mut self, d: &Daemon<'_>, window: Duration) {
++        let until = Instant::now() + window;
+         self.sec_ims_wake_until = Some(until);
+         let tx = self.events.clone();
+         self._sec_ims_wake_task = Some(d.ex.spawn(async move {
+@@ -2482,14 +2541,15 @@ impl Life {
+         }));
+     }
+ 
+-    /// VoLTE preferred while IMS is registered or an `ims` bearer / wake window
+-    /// is active; data-centric otherwise, with PS voice preferred and service
++    /// VoLTE preferred while IMS is registered or within an active wake/bearer
++    /// grace window; data-centric otherwise, with PS voice preferred and service
+     /// domain PS only either way so the modem does not leave 5G SA/NSA for a
+-    /// circuit-switched voice domain (bixi, 2026-12-22) or fall back to LTE
+-    /// while IMS retries (bixi, 2026-12-23, 2026-12-25). The carrier profile
+-    /// loads once the SIM opens and sets its own preference; dmail follows
+-    /// selection preference indications and puts this back, debounced for 2 s
+-    /// against indication storms. See DESIGN.md, Boot, step 4, and VoLTE.
++    /// circuit-switched voice domain (bixi, 2026-12-22) or stay pinned on 4G LTE
++    /// when IMS stalls (bixi, 2026-12-23, 2026-12-25, 2026-12-29). The carrier
++    /// profile loads once the SIM opens and sets its own preference; dmail
++    /// follows selection preference indications and puts this back, debounced
++    /// for 2 s after an actual write against self-echo indication storms.
++    /// See DESIGN.md, Boot, step 4, and VoLTE.
+     async fn hold_voice_preference(&mut self) {
+         let now = Instant::now();
+         let want = voice_preference_for_slot_at(
+@@ -2537,10 +2597,7 @@ impl Life {
+         match network::voice_preference(&nas).await {
+             Ok(got)
+                 if got.usage == want.usage
+-                    && (want.voice.is_none() || got.voice == want.voice) =>
+-            {
+-                self.sec_voice_pref_sent = Some((now, want));
+-            }
++                    && (want.voice.is_none() || got.voice == want.voice) => {}
+             Ok(got) => {
+                 log(format!(
+                     "sim {slot} voice preference was {}; setting {} (preserving service domain)",
+@@ -2564,7 +2621,7 @@ impl Life {
+             return None;
+         }
+         let parent = d.device.data.ipa_netdev.clone();
+-        let (wake_tx, wake_rx) = async_channel::bounded(1);
++        let (wake_tx, wake_rx) = async_channel::bounded(8);
+         self.ims_wake_tx = Some(wake_tx);
+         let report = move |rep| {
+             let _ = tx.try_send(Event::Ims(rep));
+@@ -2573,9 +2630,29 @@ impl Life {
+     }
+ 
+     async fn on_ims_report(&mut self, d: &Daemon<'_>, props: &mut ModemProps, rep: ImsReport) {
++        if !d.settings.radio_enabled {
++            if let ImsReport::Bearer {
++                subscription,
++                active,
++            } = rep
++            {
++                if subscription == data::SUBSCRIPTION_SECONDARY {
++                    self.sec_ims_has_bearer = active;
++                } else {
++                    self.ims_has_bearer = active;
++                }
++            }
++            return;
++        }
+         match rep {
+             ImsReport::Primary(r) => {
+                 if r == self.ims {
++                    if r == Registration::Registering
++                        && should_rearm_registering_wake(self.ims_wake_until, Instant::now())
++                    {
++                        self.arm_primary_ims_wake(d);
++                        self.hold_voice_preference().await;
++                    }
+                     return;
+                 }
+                 self.ims = r;
+@@ -2590,6 +2667,12 @@ impl Life {
+             }
+             ImsReport::Secondary(r) => {
+                 if r == self.sec_ims {
++                    if r == Registration::Registering
++                        && should_rearm_registering_wake(self.sec_ims_wake_until, Instant::now())
++                    {
++                        self.arm_secondary_ims_wake(d);
++                        self.hold_secondary_voice_preference().await;
++                    }
+                     return;
+                 }
+                 self.sec_ims = r;
+@@ -2611,8 +2694,13 @@ impl Life {
+                         return;
+                     }
+                     self.sec_ims_has_bearer = active;
+-                    if !active && self.sec_ims == Registration::Registering {
+-                        self.arm_secondary_ims_wake(d);
++                    if self.sec_ims == Registration::Registering {
++                        let window = if active {
++                            IMS_SECONDARY_BEARER_GRACE_WINDOW
++                        } else {
++                            IMS_VOICE_WAKE_WINDOW
++                        };
++                        self.arm_secondary_ims_wake_for(d, window);
+                     }
+                     self.sync_modem_props(d, props);
+                     self.hold_secondary_voice_preference().await;
+@@ -2621,8 +2709,13 @@ impl Life {
+                         return;
+                     }
+                     self.ims_has_bearer = active;
+-                    if !active && self.ims == Registration::Registering {
+-                        self.arm_primary_ims_wake(d);
++                    if self.ims == Registration::Registering {
++                        let window = if active {
++                            IMS_BEARER_GRACE_WINDOW
++                        } else {
++                            IMS_VOICE_WAKE_WINDOW
++                        };
++                        self.arm_primary_ims_wake_for(d, window);
+                     }
+                     self.sync_modem_props(d, props);
+                     self.hold_voice_preference().await;
+@@ -3573,7 +3666,7 @@ impl Life {
+                     self.arm_secondary_ims_wake(d);
+                     self.hold_secondary_voice_preference().await;
+                 }
+-                self.nudge_ims_wake();
++                self.nudge_ims_wake(WakeReason::RadioOn);
+             }
+             self.sync_modem_props(d, props);
+         }
+@@ -3592,6 +3685,7 @@ impl Life {
+         modem::set_online(&self.m.dms).await.map_err(failed)?;
+         self.refused = false;
+         self.retry = FIRST_RETRY;
++        self.nudge_ims_wake(WakeReason::RadioOn);
+         Ok(())
+     }
+ 
+@@ -4261,6 +4355,9 @@ mod tests {
+ 
+     #[test]
+     fn voice_preference_uses_voice_centric_only_when_registered() {
++        assert_eq!(IMS_VOICE_WAKE_WINDOW, Duration::from_secs(45));
++        assert_eq!(IMS_BEARER_GRACE_WINDOW, Duration::from_secs(90));
++        assert_eq!(IMS_SECONDARY_BEARER_GRACE_WINDOW, Duration::from_secs(240));
+         let off = voice_preference_for_ims(Registration::Off);
+         let registering = voice_preference_for_ims(Registration::Registering);
+         let registered = voice_preference_for_ims(Registration::Registered);
+@@ -4280,22 +4377,63 @@ mod tests {
+         );
+         assert_eq!(waking.usage, Some(network::VOICE_CENTRIC));
+         assert_eq!(expired.usage, Some(network::DATA_CENTRIC));
+-        let bearer_held = voice_preference_for_slot_at(
++        // A stale live bearer (e.g. after SIP 408) must NOT pin VOICE_CENTRIC
++        // once the grace window expires, nor when IMS is Off.
++        let stale_bearer_expired = voice_preference_for_slot_at(
+             Registration::Registering,
+             true,
+-            Some(now + IMS_VOICE_WAKE_WINDOW),
+-            now + IMS_VOICE_WAKE_WINDOW + Duration::from_secs(300),
++            Some(now + IMS_BEARER_GRACE_WINDOW),
++            now + IMS_BEARER_GRACE_WINDOW,
++        );
++        assert_eq!(stale_bearer_expired.usage, Some(network::DATA_CENTRIC));
++        let off_with_bearer = voice_preference_for_slot_at(
++            Registration::Off,
++            true,
++            Some(now + IMS_BEARER_GRACE_WINDOW),
++            now,
++        );
++        assert_eq!(off_with_bearer.usage, Some(network::DATA_CENTRIC));
++        // Primary bearer grace (90 s) and secondary bearer grace (240 s, covers 224 s slow cold-boot SIP).
++        let bearer_grace_active = voice_preference_for_slot_at(
++            Registration::Registering,
++            true,
++            Some(now + IMS_BEARER_GRACE_WINDOW),
++            now + Duration::from_secs(60),
++        );
++        assert_eq!(bearer_grace_active.usage, Some(network::VOICE_CENTRIC));
++        let sec_slow_boot = voice_preference_for_slot_at(
++            Registration::Registering,
++            true,
++            Some(now + IMS_SECONDARY_BEARER_GRACE_WINDOW),
++            now + Duration::from_secs(224),
++        );
++        assert_eq!(sec_slow_boot.usage, Some(network::VOICE_CENTRIC));
++        // Repeated Registering report refreshes wake only when expired or <=15 s left.
++        assert!(should_rearm_registering_wake(None, now));
++        assert!(should_rearm_registering_wake(Some(now), now));
++        assert!(should_rearm_registering_wake(
++            Some(now + IMS_WAKE_REFRESH_THRESHOLD),
++            now
++        ));
++        assert!(!should_rearm_registering_wake(
++            Some(now + IMS_WAKE_REFRESH_THRESHOLD + Duration::from_secs(1)),
++            now
++        ));
++        // extend_wake_deadline never shortens an already longer active grace window.
++        let long_grace = now + IMS_SECONDARY_BEARER_GRACE_WINDOW;
++        assert_eq!(
++            extend_wake_deadline(Some(long_grace), now + Duration::from_secs(5), IMS_VOICE_WAKE_WINDOW),
++            long_grace
+         );
+-        assert_eq!(bearer_held.usage, Some(network::VOICE_CENTRIC));
+         assert_eq!(
+-            effective_slot_ims(Registration::Registering, true),
+-            Registration::Registered
++            extend_wake_deadline(Some(now + Duration::from_secs(10)), now, IMS_VOICE_WAKE_WINDOW),
++            now + IMS_VOICE_WAKE_WINDOW
+         );
+         assert_eq!(
+-            effective_slot_ims(Registration::Registering, false),
+-            Registration::Registering
++            extend_wake_deadline(None, now, IMS_VOICE_WAKE_WINDOW),
++            now + IMS_VOICE_WAKE_WINDOW
+         );
+-        for p in [off, registering, registered] {
++        for p in [off, registering, registered, stale_bearer_expired, off_with_bearer] {
+             assert_eq!(p.voice, Some(network::VOICE_PS_PREFERRED));
+             assert_eq!(p.service_domain, Some(network::SERVICE_DOMAIN_PS_ONLY));
+         }
+diff --git a/services/modem/dmail/src/ims.rs b/services/modem/dmail/src/ims.rs
+index 3b0d64e..9934929 100644
+--- a/services/modem/dmail/src/ims.rs
++++ b/services/modem/dmail/src/ims.rs
+@@ -29,8 +29,8 @@ const RESTART: Duration = Duration::from_secs(60);
+ /// 2, 3, then 5 minutes, longer each time (DESIGN.md, VoLTE).
+ const ATTEMPT: Duration = Duration::from_secs(600);
+ /// Between attempts, doubling up to the last.
+-const FIRST_PAUSE: Duration = Duration::from_secs(30);
+-const LAST_PAUSE: Duration = Duration::from_secs(180);
++const FIRST_PAUSE: Duration = Duration::from_secs(60);
++const LAST_PAUSE: Duration = Duration::from_secs(600);
+ /// Backoff before rebuilding an IMS session after registration is lost and
+ /// no IMS bearer remains.
+ const RECONNECT_BACKOFF: [Duration; 3] = [
+@@ -38,6 +38,22 @@ const RECONNECT_BACKOFF: [Duration; 3] = [
+     Duration::from_secs(60),
+     Duration::from_secs(180),
+ ];
++/// Backoff before recycling one SIM's stale IMS bearer (via DCM_DOWN + WDS stop,
++/// keeping rmnet_ims0, DCM, and the other SIM untouched) after registration is
++/// lost or fails with an explicit IMSA error.
++const STALE_BEARER_BACKOFF: [Duration; 3] = [
++    Duration::from_secs(60),
++    Duration::from_secs(120),
++    Duration::from_secs(300),
++];
++/// Longer grace period before recycling a freshly opened bearer that has never
++/// registered and has not reported an IMSA error (protects slow cold-boot SIP
++/// registration on standby SIMs).
++const COLD_BEARER_STALE_DELAY: Duration = Duration::from_secs(300);
++/// Maximum consecutive full session reopens that observe neither DCM_ACTIVATE
++/// nor any SIM registration before suppressing further destructive reopens
++/// until network reattach or modem activity resets the counter.
++const MAX_QUIET_REOPENS: usize = 1;
+ /// Brief pause after tearing down an IMS session before calling `Ims::open()`.
+ const REBUILD_SETTLE: Duration = Duration::from_secs(2);
+ /// Reject causes that stop packet service: 3GPP TS 24.301, 7, 8 and 14.
+@@ -129,6 +145,13 @@ pub enum Report {
+     Bearer { subscription: u32, active: bool },
+ }
+ 
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum WakeReason {
++    PrimaryAttach,
++    SecondaryAttach,
++    RadioOn,
++}
++
+ impl Registration {
+     pub fn as_str(self) -> &'static str {
+         match self {
+@@ -161,6 +184,12 @@ impl ImsaRegInfo {
+         }
+     }
+ 
++    /// True when IMSA reported a real non-zero SIP/registration failure code
++    /// (e.g. 408 Request Timeout), excluding Qualcomm's generic 999 placeholder.
++    fn has_error(&self) -> bool {
++        self.err_code.is_some_and(|c| c != 0 && c != 999)
++    }
++
+     fn summary(&self) -> String {
+         let status = match self.status {
+             Some(0) => "not_registered(0)".to_owned(),
+@@ -334,13 +363,24 @@ pub async fn run(
+     config: ImsConfig,
+     parent: String,
+     endpoint: Endpoint,
+-    wake: async_channel::Receiver<()>,
++    wake: async_channel::Receiver<WakeReason>,
+     report: impl Fn(Report),
+ ) {
+-    let mut attempt_pause = FIRST_PAUSE;
++    let mut pri_pause = FIRST_PAUSE;
++    let mut sec_pause = FIRST_PAUSE;
+     let mut reconnect_step = 0usize;
++    let mut quiet_reopens = 0usize;
+     loop {
+-        while wake.try_recv().is_ok() {}
++        let mut saw_wake = false;
++        while wake.try_recv().is_ok() {
++            saw_wake = true;
++        }
++        if saw_wake {
++            quiet_reopens = 0;
++            pri_pause = FIRST_PAUSE;
++            sec_pause = FIRST_PAUSE;
++            reconnect_step = 0;
++        }
+         report(Report::Bearer {
+             subscription: data::SUBSCRIPTION_PRIMARY,
+             active: false,
+@@ -349,44 +389,69 @@ pub async fn run(
+             subscription: data::SUBSCRIPTION_SECONDARY,
+             active: false,
+         });
+-        report(Report::Primary(Registration::Registering));
+-        report(Report::Secondary(Registration::Registering));
+         let result = match Ims::open(&config, &parent, endpoint).await {
+             Ok(mut ims) => {
+-                ims.serve(&wake, &report, &mut attempt_pause, &mut reconnect_step)
+-                    .await
++                ims.serve(
++                    &wake,
++                    &report,
++                    &mut pri_pause,
++                    &mut sec_pause,
++                    &mut reconnect_step,
++                    &mut quiet_reopens,
++                )
++                .await
+             }
+             Err(e) => Err(e),
+         };
+-        report(Report::Bearer {
+-            subscription: data::SUBSCRIPTION_PRIMARY,
+-            active: false,
+-        });
+-        report(Report::Bearer {
+-            subscription: data::SUBSCRIPTION_SECONDARY,
+-            active: false,
+-        });
+-        report(Report::Primary(Registration::Off));
+-        report(Report::Secondary(Registration::Off));
+         match result {
+             Ok(ServeOutcome::Reconnect(reason)) => {
++                report(Report::Bearer {
++                    subscription: data::SUBSCRIPTION_PRIMARY,
++                    active: false,
++                });
++                report(Report::Bearer {
++                    subscription: data::SUBSCRIPTION_SECONDARY,
++                    active: false,
++                });
+                 log(format!("{reason}; reopening IMS session"));
++                // Keep the full settle delay before reopening rmnet_ims0/DCM;
++                // any wake queued during settle is drained and resets backoff
++                // at the top of the next iteration.
+                 Timer::after(REBUILD_SETTLE).await;
+             }
+             Err(e) => {
++                // Report Off before clearing bearers so daemon.rs does not
++                // briefly re-arm VOICE_CENTRIC on `Bearer { active: false }`.
++                report(Report::Primary(Registration::Off));
++                report(Report::Secondary(Registration::Off));
++                report(Report::Bearer {
++                    subscription: data::SUBSCRIPTION_PRIMARY,
++                    active: false,
++                });
++                report(Report::Bearer {
++                    subscription: data::SUBSCRIPTION_SECONDARY,
++                    active: false,
++                });
+                 log(format!("{e}; again in a minute"));
+-                future::or(
++                let woken = future::or(
+                     async {
+                         Timer::after(RESTART).await;
++                        false
+                     },
+                     async {
+                         match wake.recv().await {
+-                            Ok(()) => {}
++                            Ok(_) => true,
+                             Err(_) => future::pending().await,
+                         }
+                     },
+                 )
+                 .await;
++                if woken {
++                    quiet_reopens = 0;
++                    pri_pause = FIRST_PAUSE;
++                    sec_pause = FIRST_PAUSE;
++                    reconnect_step = 0;
++                }
+             }
+         }
+     }
+@@ -398,6 +463,136 @@ enum ServeOutcome {
+     Reconnect(String),
+ }
+ 
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum ReconnectDecision {
++    /// Keep the shared rmnet_ims0/DCM session intact because at least one SIM
++    /// is still registered or holds an active bearer.
++    KeepSession,
++    /// Safe to reopen the shared session (no SIM registered, no active bearer,
++    /// and quiet reopen budget has not been exhausted).
++    Reopen,
++    /// Suppress another destructive reopen after consecutive quiet reopens saw
++    /// no DCM_ACTIVATE or registration; keep listening passively until activity
++    /// or network reattach resets the counter.
++    SuppressQuietReopen,
++}
++
++fn decide_reconnect(
++    any_registered: bool,
++    bearers_empty: bool,
++    quiet_reopens: usize,
++) -> ReconnectDecision {
++    if any_registered || !bearers_empty {
++        ReconnectDecision::KeepSession
++    } else if quiet_reopens < MAX_QUIET_REOPENS {
++        ReconnectDecision::Reopen
++    } else {
++        ReconnectDecision::SuppressQuietReopen
++    }
++}
++
++/// Whether `ReconnectWatch` is allowed to arm a post-loss reopen timer:
++/// false when either SIM is registered, or when all slots are paused in
++/// `give_up` backoff (so trailing bearer disconnects never bypass backoff).
++fn can_arm_reconnect(pri_reg: bool, pri_paused: bool, sec_reg: bool, sec_paused: bool) -> bool {
++    !pri_reg && !sec_reg && (!pri_paused || !sec_paused)
++}
++
++/// Tracks one SIM's live IMS bearer while IMSA reports it unregistered so a
++/// stale bearer (e.g. after SIP 408 timeout) is gracefully recycled with
++/// `DCM_DOWN` + `WDS STOP` without tearing down `rmnet_ims0`, DCM, or the
++/// other SIM's active bearer.
++struct StaleBearerWatch {
++    ever_registered: bool,
++    saw_error: bool,
++    step: usize,
++    recycle_at: Option<Instant>,
++}
++
++impl StaleBearerWatch {
++    fn new() -> Self {
++        Self {
++            ever_registered: false,
++            saw_error: false,
++            step: 0,
++            recycle_at: None,
++        }
++    }
++
++    fn delay(&self) -> Duration {
++        if self.ever_registered || self.saw_error {
++            STALE_BEARER_BACKOFF[self.step.min(STALE_BEARER_BACKOFF.len() - 1)]
++        } else {
++            COLD_BEARER_STALE_DELAY
++        }
++    }
++
++    fn wake(&self) -> Option<Instant> {
++        self.recycle_at
++    }
++
++    fn disarm(&mut self) {
++        self.recycle_at = None;
++    }
++
++    fn reset_backoff(&mut self) {
++        self.step = 0;
++        self.saw_error = false;
++        self.recycle_at = None;
++    }
++
++    fn sync(
++        &mut self,
++        registered: bool,
++        has_bearer: bool,
++        imsa_tracked: bool,
++        paused: bool,
++        saw_error: bool,
++        now: Instant,
++    ) {
++        if !imsa_tracked {
++            self.recycle_at = None;
++            return;
++        }
++        if registered {
++            self.ever_registered = true;
++            self.saw_error = false;
++            self.step = 0;
++            self.recycle_at = None;
++            return;
++        }
++        if !has_bearer {
++            // Only errors observed while a bearer is live may accelerate
++            // recycling that bearer; pre-bearer startup errors (e.g. 999/408)
++            // must never contaminate a fresh bearer's cold-start grace.
++            self.saw_error = false;
++            self.recycle_at = None;
++            return;
++        }
++        if saw_error {
++            self.saw_error = true;
++        }
++        if paused {
++            self.recycle_at = None;
++            return;
++        }
++        let candidate = now + self.delay();
++        if self.recycle_at.is_none_or(|cur| candidate < cur) {
++            self.recycle_at = Some(candidate);
++        }
++    }
++
++    fn poll_timer(&mut self, now: Instant) -> Option<Duration> {
++        if self.recycle_at.is_some_and(|at| at <= now) {
++            let used = self.delay();
++            self.recycle_at = None;
++            self.step = (self.step + 1).min(STALE_BEARER_BACKOFF.len() - 1);
++            return Some(used);
++        }
++        None
++    }
++}
++
+ /// Indices of live bearers eligible for sharing on WDS internal 236.
+ /// Same-family bearers come first; pass `None` for cross-family fallback
+ /// after both IP families fail to start a separate bearer.
+@@ -466,6 +661,13 @@ impl ReconnectWatch {
+         self.reconnect_at = None;
+     }
+ 
++    /// Suppresses future idle reconnect arming until fresh IMS activity
++    /// (new bearer or registration) is observed, e.g. after `PS_REFUSED`.
++    fn suppress(&mut self) {
++        self.seen_active = false;
++        self.reconnect_at = None;
++    }
++
+     fn mark_active(&mut self) {
+         self.seen_active = true;
+         self.reconnect_at = None;
+@@ -1292,6 +1494,18 @@ impl Attempt {
+         self.give_up_at.or(self.retry_at)
+     }
+ 
++    /// Wakes a paused attempt in place (without tearing down the shared session)
++    /// when cellular registration reattaches.
++    fn resume_from_pause(&mut self, now: Instant) -> bool {
++        if self.retry_at.is_none() {
++            return false;
++        }
++        self.retry_at = None;
++        self.pause = FIRST_PAUSE;
++        self.give_up_at = Some(now + ATTEMPT);
++        true
++    }
++
+     /// What to report when registration comes or goes, if anything changed.
+     fn registered(&mut self, up: bool) -> Option<Registration> {
+         if up == self.registered {
+@@ -1380,6 +1594,7 @@ struct Ims<'a> {
+     endpoint: Endpoint,
+     imsa: Client,
+     imsa_sec: Option<Client>,
++    sec_imsa_observed: bool,
+     nas: Client,
+     _qos: Client,
+     link_local: Client,
+@@ -1406,7 +1621,7 @@ enum Turn {
+     Imsa2(Result<Message, String>),
+     Nas(Message),
+     Bearer(Vec<u8>, Message),
+-    Wake,
++    Wake(WakeReason),
+     Time,
+ }
+ 
+@@ -1475,6 +1690,7 @@ impl<'a> Ims<'a> {
+             endpoint,
+             imsa,
+             imsa_sec,
++            sec_imsa_observed: false,
+             nas,
+             _qos: qos,
+             link_local,
+@@ -1494,37 +1710,114 @@ impl<'a> Ims<'a> {
+         })
+     }
+ 
+-    fn sync_bearer_reports(&mut self, report: &impl Fn(Report)) {
++    fn has_bearer_for_sub(&self, subscription: u32) -> bool {
++        self.bearers.iter().any(|b| b.subscription == subscription)
++    }
++
++    fn sec_imsa_tracked(&self) -> bool {
++        self.imsa_sec.is_some() && self.sec_imsa_observed
++    }
++
++    fn sync_bearer_reports(&mut self, sec_attempt: &mut Attempt, report: &impl Fn(Report)) {
+         for (idx, sub) in [
+             (0usize, data::SUBSCRIPTION_PRIMARY),
+             (1usize, data::SUBSCRIPTION_SECONDARY),
+         ] {
+-            let active = self.bearers.iter().any(|b| b.subscription == sub);
++            let active = self.has_bearer_for_sub(sub);
+             if self.reported_bearers[idx] != active {
+                 self.reported_bearers[idx] = active;
+                 report(Report::Bearer {
+                     subscription: sub,
+                     active,
+                 });
++                // Compatibility fallback for modems without secondary IMSA
++                // registration reporting: mirror bearer state into secondary
++                // registration until a real IMSA[sim2] message is observed.
++                if sub == data::SUBSCRIPTION_SECONDARY
++                    && !self.sec_imsa_tracked()
++                    && let Some(r) = sec_attempt.registered(active)
++                {
++                    report(Report::Secondary(r));
++                }
+             }
+         }
+     }
+ 
+     async fn stop_all_bearers(&mut self) {
+-        for b in self.bearers.drain(..) {
++        let drained: Vec<Bearer> = self.bearers.drain(..).collect();
++        for b in drained {
++            let pdp_id = dcm_pdp_id_for_mux(b.mux);
+             log(format!(
+-                "stopping bearer on cleanup (handle={:#x} mux={} req_id={} leases={})",
++                "stopping bearer on cleanup (handle={:#x} mux={} sub={} pdp_id={pdp_id:#04x} req_id={} leases={})",
+                 b.handle,
+                 b.mux,
++                b.subscription,
+                 format_hex_compact(&b.token),
+                 1 + b.aliases.len()
+             ));
++            for leased in all_leases(&b.token, &b.aliases) {
++                if let Err(e) = self.indicate(pdp_id, b.subscription, &leased, None).await {
++                    log(format!("DCM_DOWN notify on cleanup mux={}: {e}", b.mux));
++                }
++            }
+             if let Err(e) = data::stop(&b.wds, b.handle).await {
+                 log(format!("stopping IMS bearer mux={}: {e}", b.mux));
+             }
+         }
+     }
+ 
++    /// Gracefully recycles stale IMS bearer(s) belonging only to `subscription`
++    /// by sending `DCM_DOWN` indications to the modem and stopping their WDS
++    /// handles, while leaving `rmnet_ims0`, DCM, and the other SIM untouched.
++    async fn recycle_bearers_for_sub(
++        &mut self,
++        subscription: u32,
++        reason: &str,
++        sec_attempt: &mut Attempt,
++        report: &impl Fn(Report),
++    ) -> Result<usize, String> {
++        let mut kept = Vec::with_capacity(self.bearers.len());
++        let mut recycled = Vec::new();
++        for b in self.bearers.drain(..) {
++            if b.subscription == subscription {
++                recycled.push(b);
++            } else {
++                kept.push(b);
++            }
++        }
++        self.bearers = kept;
++        let count = recycled.len();
++        if count == 0 {
++            return Ok(0);
++        }
++        let mut first_err = None;
++        for b in recycled {
++            let pdp_id = dcm_pdp_id_for_mux(b.mux);
++            log(format!(
++                "recycling stale IMS bearer for sim {subscription} ({reason}; handle={:#x} mux={} pdp_id={pdp_id:#04x} req_id={} leases={})",
++                b.handle,
++                b.mux,
++                format_hex_compact(&b.token),
++                1 + b.aliases.len()
++            ));
++            for leased in all_leases(&b.token, &b.aliases) {
++                if first_err.is_none()
++                    && let Err(e) = self.indicate(pdp_id, b.subscription, &leased, None).await
++                {
++                    first_err = Some(e);
++                }
++            }
++            if let Err(e) = data::stop(&b.wds, b.handle).await {
++                log(format!("stopping stale IMS bearer mux={}: {e}", b.mux));
++            }
++        }
++        self.sync_bearer_reports(sec_attempt, report);
++        if let Some(e) = first_err {
++            return Err(e);
++        }
++        Ok(count)
++    }
++
+     /// Drops `token`'s lease on whichever physical bearer holds it. Stops and
+     /// removes that physical bearer only when its last lease goes away.
+     /// Returns the bearer's `(pdp_id, subscription)` when `token` held a lease.
+@@ -1592,13 +1885,22 @@ impl<'a> Ims<'a> {
+     /// Answers the modem and follows registration until something fails.
+     async fn serve(
+         &mut self,
+-        wake: &async_channel::Receiver<()>,
++        wake: &async_channel::Receiver<WakeReason>,
+         report: &impl Fn(Report),
+-        attempt_pause: &mut Duration,
++        pri_pause: &mut Duration,
++        sec_pause: &mut Duration,
+         reconnect_step: &mut usize,
++        quiet_reopens: &mut usize,
+     ) -> Result<ServeOutcome, String> {
+         let result = self
+-            .serve_loop(wake, report, attempt_pause, reconnect_step)
++            .serve_loop(
++                wake,
++                report,
++                pri_pause,
++                sec_pause,
++                reconnect_step,
++                quiet_reopens,
++            )
+             .await;
+         self.stop_all_bearers().await;
+         let _ = data::stop(&self.link_local, self.link_local_handle).await;
+@@ -1607,22 +1909,29 @@ impl<'a> Ims<'a> {
+ 
+     async fn serve_loop(
+         &mut self,
+-        ext_wake_rx: &async_channel::Receiver<()>,
++        ext_wake_rx: &async_channel::Receiver<WakeReason>,
+         report: &impl Fn(Report),
+-        attempt_pause: &mut Duration,
++        pri_pause: &mut Duration,
++        sec_pause: &mut Duration,
+         reconnect_step: &mut usize,
++        quiet_reopens: &mut usize,
+     ) -> Result<ServeOutcome, String> {
+         let mut dcm_buf = vec![0u8; 65536];
+         let mut udp_buf = vec![0u8; 4096];
+-        let mut attempt = Attempt::start_with_pause(*attempt_pause);
+-        let mut sec_attempt = Attempt::start_with_pause(*attempt_pause);
++        let mut attempt = Attempt::start_with_pause(*pri_pause);
++        let mut sec_attempt = Attempt::start_with_pause(*sec_pause);
+         let mut reconnect = ReconnectWatch::new(*reconnect_step);
++        let mut pri_stale = StaleBearerWatch::new();
++        let mut sec_stale = StaleBearerWatch::new();
++        let mut saw_session_activity = false;
++        let mut reset_quiet_on_exit = false;
+         if let Some(sub) = ims_only_subscription() {
+             log(format!(
+                 "single-SIM IMS filter active: DMAIL_IMS_ONLY_SUB={sub}"
+             ));
+         }
+         precheck_dual_sim_ims_profiles().await;
++        let mut pri_initial_reported = false;
+         match self
+             .imsa
+             .call(Message::request(IMSA_GET_REGISTRATION_STATUS), TIMEOUT)
+@@ -1631,27 +1940,79 @@ impl<'a> Ims<'a> {
+             Ok(reply) => {
+                 let info = parse_registration_status(&reply);
+                 log(format!("IMSA[sim1] initial: {}", info.summary()));
++                let now = Instant::now();
+                 if let Some(up) = info.is_registered() {
++                    if up {
++                        saw_session_activity = true;
++                        *quiet_reopens = 0;
++                    }
+                     if let Some(r) = attempt.registered(up) {
+                         report(Report::Primary(r));
++                        pri_initial_reported = true;
++                    }
++                    pri_stale.sync(
++                        attempt.registered,
++                        self.has_bearer_for_sub(data::SUBSCRIPTION_PRIMARY),
++                        true,
++                        attempt.retry_at.is_some(),
++                        info.has_error(),
++                        now,
++                    );
++                    if attempt.registered || sec_attempt.registered {
++                        reconnect.on_registered(true, self.bearers.is_empty(), now);
++                    } else if can_arm_reconnect(
++                        attempt.registered,
++                        attempt.retry_at.is_some(),
++                        sec_attempt.registered,
++                        sec_attempt.retry_at.is_some(),
++                    ) {
++                        reconnect.on_registered(false, self.bearers.is_empty(), now);
+                     }
+-                    reconnect.on_registered(up, self.bearers.is_empty(), Instant::now());
+                 }
+             }
+             Err(e) => log(format!("IMSA[sim1] initial status query failed: {e}")),
+         }
++        if !pri_initial_reported {
++            report(Report::Primary(Registration::Registering));
++        }
++        let mut sec_initial_reported = false;
+         if let Some(ref imsa2) = self.imsa_sec {
+             match imsa2
+                 .call(Message::request(IMSA_GET_REGISTRATION_STATUS), TIMEOUT)
+                 .await
+             {
+                 Ok(reply) => {
++                    self.sec_imsa_observed = true;
+                     let info = parse_registration_status(&reply);
+                     log(format!("IMSA[sim2] initial: {}", info.summary()));
+-                    if let Some(up) = info.is_registered()
+-                        && let Some(r) = sec_attempt.registered(up)
+-                    {
+-                        report(Report::Secondary(r));
++                    let now = Instant::now();
++                    if let Some(up) = info.is_registered() {
++                        if up {
++                            saw_session_activity = true;
++                            *quiet_reopens = 0;
++                        }
++                        if let Some(r) = sec_attempt.registered(up) {
++                            report(Report::Secondary(r));
++                            sec_initial_reported = true;
++                        }
++                        sec_stale.sync(
++                            sec_attempt.registered,
++                            self.has_bearer_for_sub(data::SUBSCRIPTION_SECONDARY),
++                            true,
++                            sec_attempt.retry_at.is_some(),
++                            info.has_error(),
++                            now,
++                        );
++                        if attempt.registered || sec_attempt.registered {
++                            reconnect.on_registered(true, self.bearers.is_empty(), now);
++                        } else if can_arm_reconnect(
++                            attempt.registered,
++                            attempt.retry_at.is_some(),
++                            sec_attempt.registered,
++                            sec_attempt.retry_at.is_some(),
++                        ) {
++                            reconnect.on_registered(false, self.bearers.is_empty(), now);
++                        }
+                     }
+                 }
+                 Err(e) => {
+@@ -1661,6 +2022,9 @@ impl<'a> Ims<'a> {
+                 }
+             }
+         }
++        if !sec_initial_reported {
++            report(Report::Secondary(Registration::Registering));
++        }
+         let result = 'serve: loop {
+             let turn = {
+                 let dcm = async {
+@@ -1701,13 +2065,16 @@ impl<'a> Ims<'a> {
+                 };
+                 let ext_wake = async {
+                     match ext_wake_rx.recv().await {
+-                        Ok(()) => Ok(Turn::Wake),
++                        Ok(reason) => Ok(Turn::Wake(reason)),
+                         Err(_) => future::pending().await,
+                     }
+                 };
+                 let wake = next_wake(
+-                    next_wake(attempt.wake(), self.hello_fallback_at),
+-                    reconnect.wake(),
++                    next_wake(
++                        next_wake(attempt.wake(), sec_attempt.wake()),
++                        next_wake(self.hello_fallback_at, reconnect.wake()),
++                    ),
++                    next_wake(pri_stale.wake(), sec_stale.wake()),
+                 );
+                 let time = async {
+                     match wake {
+@@ -1760,16 +2127,49 @@ impl<'a> Ims<'a> {
+                     if let Ok(msg) = Message::decode(&dcm_buf[..n])
+                         && msg.kind == Kind::Request
+                     {
++                        let is_ims_activate = msg.id == DCM_ACTIVATE
++                            && activation_apn(&msg)
++                                .is_some_and(|a| a.eq_ignore_ascii_case(BEARER_APN));
+                         self.modem = Some(from);
+                         if let Err(e) = self.on_request(msg, from).await {
+                             break Err(e);
+                         }
+-                        self.sync_bearer_reports(report);
+-                        reconnect.on_bearers_changed(
++                        if is_ims_activate {
++                            saw_session_activity = true;
++                            *quiet_reopens = 0;
++                        }
++                        self.sync_bearer_reports(&mut sec_attempt, report);
++                        let now = Instant::now();
++                        pri_stale.sync(
+                             attempt.registered,
+-                            self.bearers.is_empty(),
+-                            Instant::now(),
++                            self.has_bearer_for_sub(data::SUBSCRIPTION_PRIMARY),
++                            true,
++                            attempt.retry_at.is_some(),
++                            false,
++                            now,
++                        );
++                        sec_stale.sync(
++                            sec_attempt.registered,
++                            self.has_bearer_for_sub(data::SUBSCRIPTION_SECONDARY),
++                            self.sec_imsa_tracked(),
++                            sec_attempt.retry_at.is_some(),
++                            false,
++                            now,
+                         );
++                        if !self.bearers.is_empty()
++                            || can_arm_reconnect(
++                                attempt.registered,
++                                attempt.retry_at.is_some(),
++                                sec_attempt.registered,
++                                sec_attempt.retry_at.is_some(),
++                            )
++                        {
++                            reconnect.on_bearers_changed(
++                                attempt.registered || sec_attempt.registered,
++                                self.bearers.is_empty(),
++                                now,
++                            );
++                        }
+                     }
+                 }
+                 Turn::Udp(n) => {
+@@ -1788,11 +2188,33 @@ impl<'a> Ims<'a> {
+                     IMSA_REGISTRATION_CHANGED => {
+                         let info = parse_registration_changed(&msg);
+                         log(format!("IMSA[sim1] reg ind: {}", info.summary()));
++                        let now = Instant::now();
+                         if let Some(up) = info.is_registered() {
++                            if up {
++                                saw_session_activity = true;
++                                *quiet_reopens = 0;
++                            }
+                             if let Some(r) = attempt.registered(up) {
+                                 report(Report::Primary(r));
+                             }
+-                            reconnect.on_registered(up, self.bearers.is_empty(), Instant::now());
++                            pri_stale.sync(
++                                attempt.registered,
++                                self.has_bearer_for_sub(data::SUBSCRIPTION_PRIMARY),
++                                true,
++                                attempt.retry_at.is_some(),
++                                info.has_error(),
++                                now,
++                            );
++                            if attempt.registered || sec_attempt.registered {
++                                reconnect.on_registered(true, self.bearers.is_empty(), now);
++                            } else if can_arm_reconnect(
++                                attempt.registered,
++                                attempt.retry_at.is_some(),
++                                sec_attempt.registered,
++                                sec_attempt.retry_at.is_some(),
++                            ) {
++                                reconnect.on_registered(false, self.bearers.is_empty(), now);
++                            }
+                         }
+                     }
+                     IMSA_SERVICES_CHANGED => {
+@@ -1818,12 +2240,36 @@ impl<'a> Ims<'a> {
+                 },
+                 Turn::Imsa2(Ok(msg)) => match msg.id {
+                     IMSA_REGISTRATION_CHANGED => {
++                        self.sec_imsa_observed = true;
+                         let info = parse_registration_changed(&msg);
+                         log(format!("IMSA[sim2] reg ind: {}", info.summary()));
+-                        if let Some(up) = info.is_registered()
+-                            && let Some(r) = sec_attempt.registered(up)
+-                        {
+-                            report(Report::Secondary(r));
++                        let now = Instant::now();
++                        if let Some(up) = info.is_registered() {
++                            if up {
++                                saw_session_activity = true;
++                                *quiet_reopens = 0;
++                            }
++                            if let Some(r) = sec_attempt.registered(up) {
++                                report(Report::Secondary(r));
++                            }
++                            sec_stale.sync(
++                                sec_attempt.registered,
++                                self.has_bearer_for_sub(data::SUBSCRIPTION_SECONDARY),
++                                true,
++                                sec_attempt.retry_at.is_some(),
++                                info.has_error(),
++                                now,
++                            );
++                            if attempt.registered || sec_attempt.registered {
++                                reconnect.on_registered(true, self.bearers.is_empty(), now);
++                            } else if can_arm_reconnect(
++                                attempt.registered,
++                                attempt.retry_at.is_some(),
++                                sec_attempt.registered,
++                                sec_attempt.retry_at.is_some(),
++                            ) {
++                                reconnect.on_registered(false, self.bearers.is_empty(), now);
++                            }
+                         }
+                     }
+                     IMSA_SERVICES_CHANGED => {
+@@ -1850,6 +2296,23 @@ impl<'a> Ims<'a> {
+                 Turn::Imsa2(Err(e)) => {
+                     log(format!("dropping secondary IMSA watch: {e}"));
+                     self.imsa_sec = None;
++                    self.sec_imsa_observed = false;
++                    sec_stale.disarm();
++                    let active = self.has_bearer_for_sub(data::SUBSCRIPTION_SECONDARY);
++                    if let Some(r) = sec_attempt.registered(active) {
++                        report(Report::Secondary(r));
++                    }
++                    let now = Instant::now();
++                    if attempt.registered || sec_attempt.registered {
++                        reconnect.on_registered(true, self.bearers.is_empty(), now);
++                    } else if can_arm_reconnect(
++                        attempt.registered,
++                        attempt.retry_at.is_some(),
++                        sec_attempt.registered,
++                        sec_attempt.retry_at.is_some(),
++                    ) {
++                        reconnect.on_registered(false, self.bearers.is_empty(), now);
++                    }
+                 }
+                 Turn::Nas(msg) => {
+                     if msg.id == network::NETWORK_REJECT
+@@ -1859,14 +2322,106 @@ impl<'a> Ims<'a> {
+                         && let Some(r) =
+                             attempt.give_up(Instant::now(), "the network refused packet service")
+                     {
+-                        reconnect.disarm();
++                        pri_stale.disarm();
++                        if !sec_attempt.registered
++                            && !self.has_bearer_for_sub(data::SUBSCRIPTION_SECONDARY)
++                        {
++                            reconnect.suppress();
++                        }
+                         report(Report::Primary(r));
+                     }
+                 }
+-                Turn::Wake => {
+-                    if attempt.retry_at.is_some() {
+-                        attempt.pause = FIRST_PAUSE;
+-                        break Ok(ServeOutcome::Reconnect("network reattached".to_owned()));
++                Turn::Wake(reason) => {
++                    let now = Instant::now();
++                    let was_suppressed = *quiet_reopens >= MAX_QUIET_REOPENS;
++                    *quiet_reopens = 0;
++                    reconnect.step = 0;
++                    match reason {
++                        WakeReason::RadioOn => {
++                            attempt.pause = FIRST_PAUSE;
++                            sec_attempt.pause = FIRST_PAUSE;
++                            pri_stale.reset_backoff();
++                            sec_stale.reset_backoff();
++                            if !attempt.registered
++                                && !sec_attempt.registered
++                                && self.bearers.is_empty()
++                            {
++                                reset_quiet_on_exit = true;
++                                break Ok(ServeOutcome::Reconnect("radio turned on".to_owned()));
++                            }
++                            if attempt.resume_from_pause(now) {
++                                report(Report::Primary(Registration::Registering));
++                            }
++                            if sec_attempt.resume_from_pause(now) {
++                                report(Report::Secondary(Registration::Registering));
++                            }
++                            pri_stale.sync(
++                                attempt.registered,
++                                self.has_bearer_for_sub(data::SUBSCRIPTION_PRIMARY),
++                                true,
++                                attempt.retry_at.is_some(),
++                                false,
++                                now,
++                            );
++                            sec_stale.sync(
++                                sec_attempt.registered,
++                                self.has_bearer_for_sub(data::SUBSCRIPTION_SECONDARY),
++                                self.sec_imsa_tracked(),
++                                sec_attempt.retry_at.is_some(),
++                                false,
++                                now,
++                            );
++                        }
++                        WakeReason::PrimaryAttach => {
++                            attempt.pause = FIRST_PAUSE;
++                            let paused = attempt.retry_at.is_some();
++                            if (paused || was_suppressed)
++                                && !attempt.registered
++                                && !sec_attempt.registered
++                                && self.bearers.is_empty()
++                            {
++                                reset_quiet_on_exit = true;
++                                break Ok(ServeOutcome::Reconnect(
++                                    "primary network reattached".to_owned(),
++                                ));
++                            }
++                            if attempt.resume_from_pause(now) {
++                                report(Report::Primary(Registration::Registering));
++                                pri_stale.sync(
++                                    attempt.registered,
++                                    self.has_bearer_for_sub(data::SUBSCRIPTION_PRIMARY),
++                                    true,
++                                    false,
++                                    false,
++                                    now,
++                                );
++                            }
++                        }
++                        WakeReason::SecondaryAttach => {
++                            sec_attempt.pause = FIRST_PAUSE;
++                            let paused = sec_attempt.retry_at.is_some();
++                            if (paused || was_suppressed)
++                                && !attempt.registered
++                                && !sec_attempt.registered
++                                && self.bearers.is_empty()
++                            {
++                                reset_quiet_on_exit = true;
++                                break Ok(ServeOutcome::Reconnect(
++                                    "secondary network reattached".to_owned(),
++                                ));
++                            }
++                            if sec_attempt.resume_from_pause(now) {
++                                report(Report::Secondary(Registration::Registering));
++                                sec_stale.sync(
++                                    sec_attempt.registered,
++                                    self.has_bearer_for_sub(data::SUBSCRIPTION_SECONDARY),
++                                    self.sec_imsa_tracked(),
++                                    false,
++                                    false,
++                                    now,
++                                );
++                            }
++                        }
+                     }
+                 }
+                 Turn::Time => {
+@@ -1880,24 +2435,204 @@ impl<'a> Ims<'a> {
+                             }
+                         }
+                     }
++                    if let Some(delay) = pri_stale.poll_timer(now)
++                        && !attempt.registered
++                        && attempt.retry_at.is_none()
++                    {
++                        let why = format!("sim 1 unregistered with live bearer for {} s", delay.as_secs());
++                        match self
++                            .recycle_bearers_for_sub(
++                                data::SUBSCRIPTION_PRIMARY,
++                                &why,
++                                &mut sec_attempt,
++                                report,
++                            )
++                            .await
++                        {
++                            Ok(n) if n > 0 => {
++                                let after = Instant::now();
++                                if !self.bearers.is_empty()
++                                    || can_arm_reconnect(
++                                        attempt.registered,
++                                        attempt.retry_at.is_some(),
++                                        sec_attempt.registered,
++                                        sec_attempt.retry_at.is_some(),
++                                    )
++                                {
++                                    reconnect.on_bearers_changed(
++                                        attempt.registered || sec_attempt.registered,
++                                        self.bearers.is_empty(),
++                                        after,
++                                    );
++                                }
++                            }
++                            Ok(_) => {}
++                            Err(e) => break Err(e),
++                        }
++                    }
++                    if let Some(delay) = sec_stale.poll_timer(now)
++                        && !sec_attempt.registered
++                        && sec_attempt.retry_at.is_none()
++                        && self.sec_imsa_tracked()
++                    {
++                        let why = format!("sim 2 unregistered with live bearer for {} s", delay.as_secs());
++                        match self
++                            .recycle_bearers_for_sub(
++                                data::SUBSCRIPTION_SECONDARY,
++                                &why,
++                                &mut sec_attempt,
++                                report,
++                            )
++                            .await
++                        {
++                            Ok(n) if n > 0 => {
++                                let after = Instant::now();
++                                if !self.bearers.is_empty()
++                                    || can_arm_reconnect(
++                                        attempt.registered,
++                                        attempt.retry_at.is_some(),
++                                        sec_attempt.registered,
++                                        sec_attempt.retry_at.is_some(),
++                                    )
++                                {
++                                    reconnect.on_bearers_changed(
++                                        attempt.registered || sec_attempt.registered,
++                                        self.bearers.is_empty(),
++                                        after,
++                                    );
++                                }
++                            }
++                            Ok(_) => {}
++                            Err(e) => break Err(e),
++                        }
++                    }
+                     if let Some(action) = attempt.timer_action(now) {
+                         match action {
+                             TimerAction::Report(r) => {
+                                 if r == Registration::Off {
+-                                    reconnect.disarm();
++                                    pri_stale.disarm();
++                                    if !can_arm_reconnect(
++                                        attempt.registered,
++                                        attempt.retry_at.is_some(),
++                                        sec_attempt.registered,
++                                        sec_attempt.retry_at.is_some(),
++                                    ) {
++                                        reconnect.disarm();
++                                    }
+                                 }
+                                 report(Report::Primary(r));
+                             }
+                             TimerAction::Reconnect => {
+-                                break Ok(ServeOutcome::Reconnect("trying again".to_owned()));
++                                match decide_reconnect(
++                                    attempt.registered || sec_attempt.registered,
++                                    self.bearers.is_empty(),
++                                    *quiet_reopens,
++                                ) {
++                                    ReconnectDecision::Reopen => {
++                                        break Ok(ServeOutcome::Reconnect("trying again".to_owned()));
++                                    }
++                                    ReconnectDecision::KeepSession => {
++                                        log(
++                                            "sim 1 retrying in place (keeping active shared IMS session intact)",
++                                        );
++                                        report(Report::Primary(Registration::Registering));
++                                        pri_stale.sync(
++                                            attempt.registered,
++                                            self.has_bearer_for_sub(data::SUBSCRIPTION_PRIMARY),
++                                            true,
++                                            false,
++                                            false,
++                                            now,
++                                        );
++                                    }
++                                    ReconnectDecision::SuppressQuietReopen => {
++                                        log(
++                                            "skipping quiet IMS reopen (no modem DCM_ACTIVATE since last reopen); nudging sim 1 in place",
++                                        );
++                                        report(Report::Primary(Registration::Registering));
++                                    }
++                                }
++                            }
++                        }
++                    }
++                    if let Some(action) = sec_attempt.timer_action(now) {
++                        match action {
++                            TimerAction::Report(r) => {
++                                if r == Registration::Off {
++                                    sec_stale.disarm();
++                                    if !can_arm_reconnect(
++                                        attempt.registered,
++                                        attempt.retry_at.is_some(),
++                                        sec_attempt.registered,
++                                        sec_attempt.retry_at.is_some(),
++                                    ) {
++                                        reconnect.disarm();
++                                    }
++                                }
++                                report(Report::Secondary(r));
++                            }
++                            TimerAction::Reconnect => {
++                                match decide_reconnect(
++                                    attempt.registered || sec_attempt.registered,
++                                    self.bearers.is_empty(),
++                                    *quiet_reopens,
++                                ) {
++                                    ReconnectDecision::Reopen => {
++                                        break Ok(ServeOutcome::Reconnect(
++                                            "secondary IMS trying again".to_owned(),
++                                        ));
++                                    }
++                                    ReconnectDecision::KeepSession => {
++                                        log(
++                                            "sim 2 retrying in place (keeping active shared IMS session intact)",
++                                        );
++                                        report(Report::Secondary(Registration::Registering));
++                                        sec_stale.sync(
++                                            sec_attempt.registered,
++                                            self.has_bearer_for_sub(data::SUBSCRIPTION_SECONDARY),
++                                            self.sec_imsa_tracked(),
++                                            false,
++                                            false,
++                                            now,
++                                        );
++                                    }
++                                    ReconnectDecision::SuppressQuietReopen => {
++                                        log(
++                                            "skipping quiet IMS reopen (no modem DCM_ACTIVATE since last reopen); nudging sim 2 in place",
++                                        );
++                                        report(Report::Secondary(Registration::Registering));
++                                    }
++                                }
+                             }
+                         }
+                     }
+                     if let Some(delay) = reconnect.poll_timer(now) {
+-                        break Ok(ServeOutcome::Reconnect(format!(
+-                            "registration lost with no IMS bearer for {} s",
+-                            delay.as_secs()
+-                        )));
++                        if !can_arm_reconnect(
++                            attempt.registered,
++                            attempt.retry_at.is_some(),
++                            sec_attempt.registered,
++                            sec_attempt.retry_at.is_some(),
++                        ) {
++                            continue;
++                        }
++                        match decide_reconnect(
++                            attempt.registered || sec_attempt.registered,
++                            self.bearers.is_empty(),
++                            *quiet_reopens,
++                        ) {
++                            ReconnectDecision::Reopen => {
++                                break Ok(ServeOutcome::Reconnect(format!(
++                                    "registration lost with no IMS bearer for {} s",
++                                    delay.as_secs()
++                                )));
++                            }
++                            ReconnectDecision::KeepSession => {}
++                            ReconnectDecision::SuppressQuietReopen => {
++                                log(
++                                    "suppressing repeated quiet IMS reopen; waiting for modem activity or network reattach",
++                                );
++                            }
++                        }
+                     }
+                 }
+                 Turn::Bearer(token, msg) => {
+@@ -1927,18 +2662,52 @@ impl<'a> Ims<'a> {
+                                 break 'serve Err(e);
+                             }
+                         }
+-                        self.sync_bearer_reports(report);
+-                        reconnect.on_bearers_changed(
++                        self.sync_bearer_reports(&mut sec_attempt, report);
++                        let now = Instant::now();
++                        pri_stale.sync(
+                             attempt.registered,
+-                            self.bearers.is_empty(),
+-                            Instant::now(),
++                            self.has_bearer_for_sub(data::SUBSCRIPTION_PRIMARY),
++                            true,
++                            attempt.retry_at.is_some(),
++                            false,
++                            now,
+                         );
++                        sec_stale.sync(
++                            sec_attempt.registered,
++                            self.has_bearer_for_sub(data::SUBSCRIPTION_SECONDARY),
++                            self.sec_imsa_tracked(),
++                            sec_attempt.retry_at.is_some(),
++                            false,
++                            now,
++                        );
++                        if !self.bearers.is_empty()
++                            || can_arm_reconnect(
++                                attempt.registered,
++                                attempt.retry_at.is_some(),
++                                sec_attempt.registered,
++                                sec_attempt.retry_at.is_some(),
++                            )
++                        {
++                            reconnect.on_bearers_changed(
++                                attempt.registered || sec_attempt.registered,
++                                self.bearers.is_empty(),
++                                now,
++                            );
++                        }
+                     }
+                 }
+             }
+         };
+-        *attempt_pause = attempt.pause;
++        *pri_pause = attempt.pause;
++        *sec_pause = sec_attempt.pause;
+         *reconnect_step = reconnect.step;
++        if matches!(result, Ok(ServeOutcome::Reconnect(_))) {
++            if reset_quiet_on_exit || saw_session_activity {
++                *quiet_reopens = 0;
++            } else {
++                *quiet_reopens = quiet_reopens.saturating_add(1);
++            }
++        }
+         result
+     }
+ 
+@@ -3257,4 +4026,182 @@ mod tests {
+         assert!(preview.contains("0x10(20B)="), "{preview}");
+         assert!(preview.contains(".."), "{preview}");
+     }
++
++    #[test]
++    fn stale_bearer_watch_recycles_on_408_or_loss_and_protects_cold_slow_registration() {
++        let t0 = Instant::now();
++        let mut w = StaleBearerWatch::new();
++
++        // Untracked slot (no IMSA2 yet) must never arm recycling NOR pollute
++        // `ever_registered` or `saw_error` even if bearer-tracked fallback sets registered=true.
++        w.sync(true, true, false, false, true, t0);
++        assert_eq!(w.wake(), None);
++        assert!(!w.ever_registered);
++        assert!(!w.saw_error);
++
++        // Pre-bearer startup error (e.g. initial IMSA err_code=408 while no bearer
++        // exists yet) must NOT contaminate a subsequently opened bearer's 300 s grace.
++        w.sync(false, false, true, false, true, t0);
++        assert_eq!(w.wake(), None);
++        assert!(!w.saw_error);
++
++        // Cold boot with live bearer and no error uses 300 s grace (protects
++        // slow standby SIM registration such as 224 s on bixi SIM 2).
++        w.sync(false, true, true, false, false, t0);
++        assert_eq!(w.wake(), Some(t0 + COLD_BEARER_STALE_DELAY));
++        assert_eq!(w.poll_timer(t0 + Duration::from_secs(224)), None);
++
++        // An explicit SIP 408 error arriving while bearer is live shortens deadline to 60 s.
++        let t_err = t0 + Duration::from_secs(10);
++        w.sync(false, true, true, false, true, t_err);
++        assert_eq!(w.wake(), Some(t_err + Duration::from_secs(60)));
++        assert_eq!(w.poll_timer(t_err + Duration::from_secs(59)), None);
++        assert_eq!(
++            w.poll_timer(t_err + Duration::from_secs(60)),
++            Some(Duration::from_secs(60))
++        );
++
++        // While slot is paused (e.g. after give_up / PS_REFUSED), trailing 408
++        // indications must NEVER re-arm stale recycling.
++        let t_paused = t_err + Duration::from_secs(62);
++        w.sync(false, true, true, true, true, t_paused);
++        assert_eq!(w.wake(), None);
++
++        // Once active again, backoff steps 60 s -> 120 s -> 300 s (capped).
++        let t1 = t_err + Duration::from_secs(65);
++        w.sync(false, true, true, false, true, t1);
++        assert_eq!(w.wake(), Some(t1 + Duration::from_secs(120)));
++        assert_eq!(
++            w.poll_timer(t1 + Duration::from_secs(120)),
++            Some(Duration::from_secs(120))
++        );
++
++        let t2 = t1 + Duration::from_secs(125);
++        w.sync(false, true, true, false, true, t2);
++        assert_eq!(w.wake(), Some(t2 + Duration::from_secs(300)));
++        assert_eq!(
++            w.poll_timer(t2 + Duration::from_secs(300)),
++            Some(Duration::from_secs(300))
++        );
++
++        // Successful registration resets backoff and records ever_registered;
++        // subsequent post-registration drop arms 60 s even without error code.
++        let t3 = t2 + Duration::from_secs(310);
++        w.sync(true, true, true, false, false, t3);
++        assert_eq!(w.wake(), None);
++        assert!(w.ever_registered);
++        assert_eq!(w.step, 0);
++
++        let t_drop = t3 + Duration::from_secs(5);
++        w.sync(false, true, true, false, false, t_drop);
++        assert_eq!(w.wake(), Some(t_drop + Duration::from_secs(60)));
++        // Once the bearer drops, the watch disarms and clears saw_error immediately.
++        w.sync(false, false, true, false, false, t_drop + Duration::from_secs(10));
++        assert_eq!(w.wake(), None);
++        assert!(!w.saw_error);
++    }
++
++    #[test]
++    fn decide_reconnect_and_pause_guards_protect_active_sim_and_ps_refused() {
++        // Never tear down the shared session while either SIM is registered or
++        // still holds an active bearer (prevents SIM 1 408 killing healthy SIM 2).
++        assert_eq!(
++            decide_reconnect(true, true, 0),
++            ReconnectDecision::KeepSession
++        );
++        assert_eq!(
++            decide_reconnect(true, false, 0),
++            ReconnectDecision::KeepSession
++        );
++        assert_eq!(
++            decide_reconnect(false, false, 0),
++            ReconnectDecision::KeepSession
++        );
++
++        // When both SIMs are unregistered and no bearer remains: allow one
++        // clean reopen, then suppress repeated quiet reopens until activity/wake.
++        assert_eq!(decide_reconnect(false, true, 0), ReconnectDecision::Reopen);
++        assert_eq!(
++            decide_reconnect(false, true, MAX_QUIET_REOPENS),
++            ReconnectDecision::SuppressQuietReopen
++        );
++        assert_eq!(
++            decide_reconnect(false, true, MAX_QUIET_REOPENS + 5),
++            ReconnectDecision::SuppressQuietReopen
++        );
++
++        // can_arm_reconnect: false when any SIM registered or all slots paused.
++        assert!(can_arm_reconnect(false, false, false, false));
++        assert!(can_arm_reconnect(false, true, false, false));
++        assert!(can_arm_reconnect(false, false, false, true));
++        assert!(!can_arm_reconnect(false, true, false, true));
++        assert!(!can_arm_reconnect(true, false, false, false));
++        assert!(!can_arm_reconnect(false, false, true, false));
++
++        // ReconnectWatch::suppress prevents trailing bearer disconnect after
++        // PS_REFUSED from reviving a 20 s reopen timer.
++        let t0 = Instant::now();
++        let mut rw = ReconnectWatch::new(0);
++        rw.mark_active();
++        rw.suppress();
++        rw.on_bearers_changed(false, true, t0 + Duration::from_secs(2));
++        assert_eq!(rw.wake(), None);
++        // Fresh activity re-enables tracking later.
++        rw.mark_active();
++        rw.on_bearers_changed(false, true, t0 + Duration::from_secs(5));
++        assert_eq!(rw.wake(), Some(t0 + Duration::from_secs(25)));
++    }
++
++    #[test]
++    fn attempt_resume_from_pause_wakes_only_paused_slot() {
++        let mut a = Attempt::start();
++        let now = Instant::now();
++        // Active (non-paused) attempt is untouched.
++        assert!(!a.resume_from_pause(now));
++
++        let give_up_at = a.wake().unwrap();
++        assert_eq!(
++            a.timer_action(give_up_at),
++            Some(TimerAction::Report(Registration::Off))
++        );
++        assert!(a.retry_at.is_some());
++        assert_eq!(a.pause, FIRST_PAUSE * 2);
++
++        // Resuming from pause clears retry_at, resets pause, and arms ATTEMPT.
++        let wake_at = give_up_at + Duration::from_secs(5);
++        assert!(a.resume_from_pause(wake_at));
++        assert_eq!(a.retry_at, None);
++        assert_eq!(a.pause, FIRST_PAUSE);
++        assert_eq!(a.give_up_at, Some(wake_at + ATTEMPT));
++    }
++
++    #[test]
++    fn imsa_reg_info_detects_real_errors_and_ignores_999_placeholder() {
++        let ok = parse_registration_changed(
++            &Message::request(IMSA_REGISTRATION_CHANGED)
++                .with(0x11, 0u32.to_le_bytes())
++                .with(0x10, 0u16.to_le_bytes()),
++        );
++        assert!(!ok.has_error());
++
++        let no_err = parse_registration_changed(
++            &Message::request(IMSA_REGISTRATION_CHANGED).with(0x11, 1u32.to_le_bytes()),
++        );
++        assert!(!no_err.has_error());
++
++        let placeholder_999 = parse_registration_changed(
++            &Message::request(IMSA_REGISTRATION_CHANGED)
++                .with(0x11, 0u32.to_le_bytes())
++                .with(0x10, 999u16.to_le_bytes()),
++        );
++        assert!(!placeholder_999.has_error());
++
++        let timeout = parse_registration_changed(
++            &Message::request(IMSA_REGISTRATION_CHANGED)
++                .with(0x11, 0u32.to_le_bytes())
++                .with(0x10, 408u16.to_le_bytes())
++                .with(0x12, b"Request Timeout\0"),
++        );
++        assert!(timeout.has_error());
++    }
+ }
