@@ -1,0 +1,1134 @@
+#!/usr/bin/env python3
+"""Xiaomi MIX Flip 2 (bixi) 宿主机原生 AOSP KeyMint V5 管理工具 (bixi-keymint-ctl)
+
+零容器侵入、零 ptrace、零内核 SELinux 依赖，直接通过 Droidloom 官方
+`/run/keymint/worker.sock` 通道管理宿主机 KeyMint 守护进程：
+- status           查看宿主机 KeyMint 模式、socket 实时 CBOR 探活、keybox 与容器 BL 属性
+- import-keybox    严格校验私钥配对与 Google 吊销名单并免重启热加载 keybox.xml
+- check-keybox     核对当前 keybox.xml 证书链与 Google 官方吊销名单（十六进制+十进制全兼容）
+- set-vbhash       同步 64 位 vbmeta digest 到宿主机 config.toml 与容器 droidloom-framework.rc
+- patch            设置安全补丁日期 (YYYY-MM-DD 或 auto) 并热重载
+- mode             一键在 keybox (本地 KeyMint V5) 与 qcom (硬件 TEE 直通) 模式间无损切换
+- clear-gms        清理容器内 GMS / Play 商店缓存以便重测 Play Integrity
+- reload           向 bixi-keymint.service 发送 SIGHUP 立即热重载
+- webui            按需启动本机 127.0.0.1:18765 网页控制台（零 innerHTML，强 Host/Origin/CSRF 防护）
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import hmac
+import http.server
+import json
+import os
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import tempfile
+import tomllib
+import urllib.error
+import urllib.request
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+CELL_JSON = Path("/etc/droidloom/cell.json")
+FRAMEWORK_RC = Path("/etc/droidloom/droidloom-framework.rc")
+CONFIG_TOML = Path("/etc/bixi-keymint/config.toml")
+STATE_DIR = Path("/var/lib/bixi-keymint")
+KEYBOX_PATH = STATE_DIR / "keybox.xml"
+STATUS_JSON_PATH = STATE_DIR / "google_attestation_status.json"
+BACKUP_DIR = Path("/var/backups/bixi-keymint")
+DAEMON_BIN = Path("/usr/local/bin/bixi-keybox-keymintd")
+SOCKET_PATH = Path("/run/keymint/worker.sock")
+
+GOOGLE_STATUS_URL = "https://android.googleapis.com/attestation/status"
+MAX_STATUS_JSON_BYTES = 10 * 1024 * 1024
+ANDROID_NSENTER_ENV = [
+    "env",
+    "PATH=/system/bin:/vendor/bin:/apex/com.android.runtime/bin",
+    "ANDROID_ROOT=/system",
+    "ANDROID_DATA=/data",
+]
+
+
+def die(msg: str, code: int = 1) -> None:
+    print(f"[错误] {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def require_root() -> None:
+    if os.geteuid() != 0:
+        die("请使用 sudo 运行 bixi-keymint-ctl。")
+
+
+def atomic_write(path: Path, content: bytes, mode: int, uid: int = 0, gid: int = 0) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, mode)
+        os.chown(tmp, uid, gid)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except Exception:
+            pass
+        raise
+
+
+def run_cmd(cmd: list[str], timeout: int = 15, input_bytes: bytes | None = None) -> tuple[int, str, str]:
+    try:
+        p = subprocess.run(
+            cmd,
+            input=input_bytes,
+            capture_output=True,
+            timeout=timeout,
+            check=False,
+        )
+        return (
+            p.returncode,
+            p.stdout.decode("utf-8", errors="replace"),
+            p.stderr.decode("utf-8", errors="replace"),
+        )
+    except FileNotFoundError:
+        return 127, "", f"命令不存在: {cmd[0]}"
+    except subprocess.TimeoutExpired:
+        return 124, "", f"命令超时: {' '.join(cmd)}"
+
+
+def find_container_init_pid() -> str:
+    rc, out, _ = run_cmd(["ps", "-eo", "pid=,args="], timeout=5)
+    if rc != 0:
+        return ""
+    lines = [line.strip() for line in out.splitlines() if line.strip()]
+    patterns = [
+        r"^(\d+)\s+/system/bin/init\s+second_stage\b",
+        r"^(\d+)\s+/init\s+second_stage\b",
+        r"^(\d+)\s+/system/bin/init(?:\s|$)",
+        r"^(\d+)\s+system_server(?:\s|$)",
+    ]
+    for pat in patterns:
+        for line in lines:
+            m = re.match(pat, line)
+            if m:
+                return m.group(1)
+    return ""
+
+
+def nsenter_run(cmd: list[str], timeout: int = 10) -> tuple[int, str, str]:
+    pid = find_container_init_pid()
+    if not pid:
+        return 1, "", "容器未运行"
+    full = ["nsenter", "-t", pid, "-m", "-u", "-i", "-n", "-p", "--"] + ANDROID_NSENTER_ENV + cmd
+    return run_cmd(full, timeout=timeout)
+
+
+def _normalize_pem(raw: str) -> str:
+    lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+    return "\n".join(lines) + "\n"
+
+
+def _openssl_x509_info(pem_text: str) -> dict:
+    rc, out, err = run_cmd(
+        ["openssl", "x509", "-noout", "-serial", "-subject", "-issuer", "-dates"],
+        timeout=10,
+        input_bytes=pem_text.encode("utf-8"),
+    )
+    if rc != 0:
+        return {"serial": "", "subject": "", "issuer": "", "not_before": "", "not_after": "", "err": err.strip()}
+    info = {"serial": "", "subject": "", "issuer": "", "not_before": "", "not_after": ""}
+    for line in out.splitlines():
+        if line.startswith("serial="):
+            info["serial"] = line.split("=", 1)[1].strip().lower()
+        elif line.startswith("subject="):
+            info["subject"] = line.split("=", 1)[1].strip()
+        elif line.startswith("issuer="):
+            info["issuer"] = line.split("=", 1)[1].strip()
+        elif line.startswith("notBefore="):
+            info["not_before"] = line.split("=", 1)[1].strip()
+        elif line.startswith("notAfter="):
+            info["not_after"] = line.split("=", 1)[1].strip()
+    return info
+
+
+def _openssl_pub_match(priv_pem: str, cert_pem: str) -> bool | None:
+    rc1, pub1, _ = run_cmd(
+        ["openssl", "pkey", "-passin", "pass:", "-pubout"],
+        timeout=10,
+        input_bytes=priv_pem.encode("utf-8"),
+    )
+    rc2, pub2, _ = run_cmd(
+        ["openssl", "x509", "-pubkey", "-noout"],
+        timeout=10,
+        input_bytes=cert_pem.encode("utf-8"),
+    )
+    if rc1 == 127 or rc2 == 127:
+        return None
+    if rc1 != 0 or rc2 != 0:
+        return False
+    return pub1.strip() == pub2.strip() and bool(pub1.strip())
+
+
+def parse_keybox_xml(xml_bytes: bytes, require_openssl: bool = False) -> dict:
+    if len(xml_bytes) > 512 * 1024:
+        raise ValueError("keybox.xml 体积超过 512 KiB 上限")
+    try:
+        root = ET.fromstring(xml_bytes)
+    except ET.ParseError as exc:
+        raise ValueError(f"XML 语法无效: {exc}") from exc
+
+    entries = []
+    for key_el in root.findall(".//Key"):
+        algo = (key_el.attrib.get("algorithm") or "").strip().lower()
+        if algo not in ("ecdsa", "ec", "rsa"):
+            continue
+        priv_el = key_el.find("PrivateKey")
+        if priv_el is None or not (priv_el.text or "").strip():
+            raise ValueError(f"Key ({algo}) 缺少 PrivateKey")
+        priv_pem = _normalize_pem(priv_el.text or "")
+        cert_els = key_el.findall(".//Certificate")
+        if not cert_els:
+            raise ValueError(f"Key ({algo}) 缺少 Certificate")
+        certs = []
+        first_pem = ""
+        for idx, c_el in enumerate(cert_els):
+            pem = _normalize_pem(c_el.text or "")
+            if "BEGIN CERTIFICATE" not in pem:
+                raise ValueError(f"Key ({algo}) 第 {idx} 张证书不是有效 PEM")
+            if idx == 0:
+                first_pem = pem
+            meta = _openssl_x509_info(pem)
+            if require_openssl and not meta["serial"]:
+                raise ValueError(f"openssl 无法解析 Key ({algo}) 第 {idx} 张证书: {meta.get('err', '')}")
+            certs.append({
+                "index": idx,
+                "serial": meta["serial"],
+                "subject": meta["subject"],
+                "issuer": meta["issuer"],
+                "not_before": meta["not_before"],
+                "not_after": meta["not_after"],
+            })
+        matched = _openssl_pub_match(priv_pem, first_pem)
+        if matched is False:
+            raise ValueError(f"Key ({algo}) 私钥与第一张签发证书公钥不匹配")
+        if require_openssl and matched is None:
+            raise ValueError("系统缺少 openssl，无法校验私钥与证书匹配")
+        entries.append({
+            "algorithm": algo,
+            "cert_count": len(certs),
+            "pair_match": matched,
+            "certs": certs,
+        })
+
+    if not entries:
+        raise ValueError("keybox.xml 中未找到任何 ECDSA 或 RSA 密钥条目")
+    return {"entries": entries}
+
+
+def load_google_revocation_status(offline: bool = False) -> tuple[dict, str]:
+    raw_obj = None
+    source = "无可用吊销名单"
+    if not offline:
+        try:
+            req = urllib.request.Request(
+                GOOGLE_STATUS_URL,
+                headers={"User-Agent": "bixi-keymint-ctl/1.0"},
+            )
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                data = resp.read(MAX_STATUS_JSON_BYTES + 1)
+            if len(data) <= MAX_STATUS_JSON_BYTES:
+                parsed = json.loads(data.decode("utf-8"))
+                if isinstance(parsed, dict) and isinstance(parsed.get("entries"), dict):
+                    raw_obj = parsed
+                    source = "Google 在线最新名单"
+                    try:
+                        atomic_write(STATUS_JSON_PATH, data, 0o644, 0, 0)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+    if raw_obj is None and STATUS_JSON_PATH.is_file():
+        try:
+            parsed = json.loads(STATUS_JSON_PATH.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict) and isinstance(parsed.get("entries"), dict):
+                raw_obj = parsed
+                source = "本地缓存"
+        except Exception:
+            pass
+
+    normalized: dict[str, dict] = {}
+    if raw_obj:
+        for k, v in raw_obj["entries"].items():
+            if isinstance(k, str) and isinstance(v, dict):
+                normalized[k.strip().lower()] = v
+    return normalized, source
+
+
+def check_keybox_details(offline: bool = False) -> dict:
+    if not KEYBOX_PATH.is_file():
+        return {
+            "present": False,
+            "using_placeholder": True,
+            "path": str(KEYBOX_PATH),
+            "note": "尚未导入用户 keybox.xml（宿主机守护进程当前使用本地自签锁定占位链）",
+        }
+    try:
+        parsed = parse_keybox_xml(KEYBOX_PATH.read_bytes(), require_openssl=False)
+    except Exception as exc:
+        return {"present": True, "valid": False, "path": str(KEYBOX_PATH), "error": str(exc)}
+
+    rev_entries, rev_source = load_google_revocation_status(offline=offline)
+    any_revoked = False
+    any_unknown = False
+    is_aosp_test = False
+    for entry in parsed["entries"]:
+        for c in entry["certs"]:
+            s_hex = c["serial"].replace(":", "").strip().lower()
+            if not s_hex:
+                c["revocation"] = "UNKNOWN (缺少 openssl 或序列号不可读)"
+                any_unknown = True
+            else:
+                s_norm = s_hex.lstrip("0") or "0"
+                cands = [s_hex, s_norm]
+                try:
+                    cands.append(str(int(s_hex, 16)))
+                except ValueError:
+                    pass
+                hit = next((rev_entries[k] for k in cands if k in rev_entries), None)
+                if hit:
+                    c["revocation"] = f"{hit.get('status', 'REVOKED')} ({hit.get('reason', 'unknown')})"
+                    any_revoked = True
+                elif not rev_entries:
+                    c["revocation"] = "UNKNOWN (无吊销名单)"
+                    any_unknown = True
+                else:
+                    c["revocation"] = "OK"
+            subj_iss = f"{c['subject']} {c['issuer']}"
+            if (
+                "Android Keystore Software Attestation" in subj_iss
+                or "Android Software Attestation" in subj_iss
+                or "Bixi Local Placeholder" in subj_iss
+            ):
+                is_aosp_test = True
+
+    return {
+        "present": True,
+        "using_placeholder": False,
+        "valid": True,
+        "path": str(KEYBOX_PATH),
+        "revocation_source": rev_source,
+        "any_revoked": any_revoked,
+        "any_unknown": any_unknown,
+        "is_aosp_test": is_aosp_test,
+        "entries": parsed["entries"],
+    }
+
+
+def reload_daemon() -> str:
+    rc, _, err = run_cmd(["systemctl", "is-active", "--quiet", "bixi-keymint.service"], timeout=5)
+    if rc == 0:
+        rc2, _, err2 = run_cmd(["systemctl", "kill", "-s", "HUP", "bixi-keymint.service"], timeout=5)
+        if rc2 == 0:
+            return "已向 bixi-keymint.service 发送 SIGHUP 热重载（免重启容器生效）"
+        return f"发送 SIGHUP 失败: {err2.strip()}"
+    return "bixi-keymint.service 当前未处于运行态（将在下次容器请求按需激活时自动载入最新配置）"
+
+
+def install_keybox_bytes(xml_bytes: bytes, source_label: str) -> dict:
+    # 1) 优先用守护进程自身静态内置 OpenSSL 3 + AOSP PKCS#8 解析器校验
+    daemon_validated = False
+    if DAEMON_BIN.is_file():
+        with tempfile.NamedTemporaryFile(prefix="kb_val_", suffix=".xml", delete=False) as tf:
+            tf.write(xml_bytes)
+            tmp_val = Path(tf.name)
+        try:
+            rc, out, err = run_cmd([str(DAEMON_BIN), "--validate-keybox", str(tmp_val)], timeout=10)
+            if rc != 0:
+                raise ValueError((err or out).strip() or "守护进程校验 keybox.xml 失败")
+            daemon_validated = True
+        finally:
+            tmp_val.unlink(missing_ok=True)
+
+    # 2) 二次 Python 解析（守护进程已用静态 OpenSSL 3 严校时，不硬依赖宿主机外部 openssl CLI）
+    parsed = parse_keybox_xml(xml_bytes, require_openssl=(not daemon_validated))
+
+    BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+    if KEYBOX_PATH.is_file():
+        ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        shutil.copy2(KEYBOX_PATH, BACKUP_DIR / f"keybox.xml.{ts}")
+    atomic_write(KEYBOX_PATH, xml_bytes, 0o600, 0, 0)
+    reload_msg = reload_daemon()
+    details = check_keybox_details(offline=False)
+    details["source"] = source_label
+    details["reload"] = reload_msg
+    details["parsed_keys"] = len(parsed["entries"])
+    return details
+
+
+def _split_toml_comment(value_and_rest: str) -> str:
+    in_str = None
+    i = 0
+    n = len(value_and_rest)
+    while i < n:
+        ch = value_and_rest[i]
+        if in_str == '"':
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_str = None
+        elif in_str == "'":
+            if ch == "'":
+                in_str = None
+        else:
+            if ch in ('"', "'"):
+                in_str = ch
+            elif ch == "#":
+                j = i
+                while j > 0 and value_and_rest[j - 1] in (" ", "\t"):
+                    j -= 1
+                return value_and_rest[j:]
+        i += 1
+    return ""
+
+
+def update_toml_section_keys(text: str, section: str, updates: dict[str, str]) -> str:
+    lines = text.splitlines(keepends=True)
+    if lines and not lines[-1].endswith("\n"):
+        lines[-1] += "\n"
+    header_re = re.compile(r"^[ \t]*(\[\[?)([A-Za-z0-9_.-]+)(\]\]?)[ \t]*(?:#.*)?$")
+    key_re = re.compile(r"^([ \t]*)([A-Za-z0-9_-]+)([ \t]*=[ \t]*)(.*)$")
+
+    out: list[str] = []
+    in_sec = False
+    seen_sec = False
+    remaining = dict(updates)
+
+    for line in lines:
+        stripped = line.rstrip("\r\n")
+        hm = header_re.match(stripped)
+        if hm:
+            if in_sec and remaining:
+                for k, v in remaining.items():
+                    out.append(f'{k} = "{v}"\n')
+                remaining.clear()
+            is_table = hm.group(1) == "[" and hm.group(3) == "]"
+            in_sec = is_table and (hm.group(2) == section)
+            if in_sec:
+                seen_sec = True
+            out.append(line)
+            continue
+        if in_sec:
+            km = key_re.match(stripped)
+            if km and km.group(2) in remaining:
+                k = km.group(2)
+                val = remaining.pop(k)
+                comment = _split_toml_comment(km.group(4))
+                out.append(f'{km.group(1)}{k}{km.group(3)}"{val}"{comment}\n')
+                continue
+        out.append(line)
+
+    if in_sec and remaining:
+        for k, v in remaining.items():
+            out.append(f'{k} = "{v}"\n')
+    elif not seen_sec and remaining:
+        if out and out[-1].strip():
+            out.append("\n")
+        out.append(f"[{section}]\n")
+        for k, v in remaining.items():
+            out.append(f'{k} = "{v}"\n')
+
+    result = "".join(out)
+    tomllib.loads(result)
+    return result
+
+
+def set_security_patch(value: str) -> tuple[str, str]:
+    value = value.strip()
+    if value != "auto":
+        try:
+            d = datetime.date.fromisoformat(value)
+        except ValueError as exc:
+            raise ValueError("日期格式必须为真实公历 YYYY-MM-DD（如 2026-06-05）或 auto") from exc
+        if len(value) != 10 or d.isoformat() != value:
+            raise ValueError("日期格式必须为 YYYY-MM-DD 或 auto")
+    if not CONFIG_TOML.is_file():
+        raise FileNotFoundError(f"未找到 {CONFIG_TOML}，请先运行部署脚本。")
+    new_text = update_toml_section_keys(
+        CONFIG_TOML.read_text(encoding="utf-8"),
+        "trust",
+        {"security_patch": value},
+    )
+    atomic_write(CONFIG_TOML, new_text.encode("utf-8"), 0o600, 0, 0)
+    return value, reload_daemon()
+
+
+def set_vbmeta_hash(digest: str) -> tuple[list[str], str]:
+    digest = digest.strip().lower()
+    if not re.match(r"^[0-9a-f]{64}$", digest):
+        raise ValueError("vbmeta digest 必须为 64 位十六进制字符串")
+    updated: list[str] = []
+    if CONFIG_TOML.is_file():
+        new_cfg = update_toml_section_keys(
+            CONFIG_TOML.read_text(encoding="utf-8"),
+            "trust",
+            {"vb_hash": digest},
+        )
+        atomic_write(CONFIG_TOML, new_cfg.encode("utf-8"), 0o600, 0, 0)
+        updated.append(str(CONFIG_TOML))
+    if FRAMEWORK_RC.is_file():
+        rc_text = FRAMEWORK_RC.read_text(encoding="utf-8")
+        pat = re.compile(r"(?m)^([ \t]*setprop[ \t]+ro\.boot\.vbmeta\.digest[ \t]+)\S+")
+        rc_new, cnt = pat.subn(rf"\g<1>{digest}", rc_text)
+        if cnt > 0:
+            atomic_write(FRAMEWORK_RC, rc_new.encode("utf-8"), 0o644, 0, 0)
+            updated.append(str(FRAMEWORK_RC))
+    if not updated:
+        raise FileNotFoundError("未找到可更新的 config.toml 或 droidloom-framework.rc")
+    return updated, reload_daemon()
+
+
+def _unit_state(unit: str) -> str:
+    rc, out, _ = run_cmd(["systemctl", "is-active", unit], timeout=5)
+    return out.strip() or f"rc={rc}"
+
+
+def _unit_enabled(unit: str) -> str:
+    rc, out, _ = run_cmd(["systemctl", "is-enabled", unit], timeout=5)
+    return out.strip() or f"rc={rc}"
+
+
+def _read_config_vbhash() -> str:
+    if CONFIG_TOML.is_file():
+        try:
+            cfg = tomllib.loads(CONFIG_TOML.read_text(encoding="utf-8"))
+            vh = str(cfg.get("trust", {}).get("vb_hash", "")).strip().lower()
+            if re.match(r"^[0-9a-f]{64}$", vh):
+                return vh
+        except Exception:
+            pass
+    return "0" * 64
+
+
+def _render_bixi_keymint_rc_block(vb_hash: str) -> str:
+    return (
+        "# >>> BIXI-KEYMINT-BEGIN >>>\n"
+        "# Xiaomi MIX Flip 2 (bixi) 宿主机 KeyMint V5 配套纯只读 BL 绿色锁定属性与禁 RKP 抢占（零容器常驻进程）\n"
+        "on early-init\n"
+        "    setprop ro.boot.flash.locked 1\n"
+        "    setprop ro.boot.verifiedbootstate green\n"
+        "    setprop ro.boot.veritymode enforcing\n"
+        "    setprop ro.boot.vbmeta.device_state locked\n"
+        "    setprop ro.boot.vbmeta.hash_alg sha256\n"
+        "    setprop ro.boot.vbmeta.avb_version 1.2\n"
+        "    setprop ro.boot.vbmeta.size 19968\n"
+        "    setprop ro.boot.vbmeta.invalidate_on_error yes\n"
+        f"    setprop ro.boot.vbmeta.digest {vb_hash}\n"
+        "    setprop ro.boot.warranty_bit 0\n"
+        "    setprop ro.warranty_bit 0\n"
+        "    setprop ro.vendor.boot.warranty_bit 0\n"
+        "    setprop ro.vendor.warranty_bit 0\n"
+        "    setprop vendor.boot.vbmeta.device_state locked\n"
+        "    setprop vendor.boot.verifiedbootstate green\n"
+        "    setprop ro.secureboot.lockstate locked\n"
+        "    setprop remote_provisioning.tee.rkp_only false\n"
+        "    setprop remote_provisioning.hostname \"\"\n"
+        "\n"
+        "on post-fs-data\n"
+        "    setprop sys.oem_unlock_allowed 0\n"
+        "    setprop remote_provisioning.tee.rkp_only false\n"
+        "    setprop remote_provisioning.hostname \"\"\n"
+        "# <<< BIXI-KEYMINT-END <<<\n"
+    )
+
+
+def _strip_bixi_keymint_rc_block() -> bool:
+    if not FRAMEWORK_RC.is_file():
+        return False
+    orig = FRAMEWORK_RC.read_text(encoding="utf-8")
+    cleaned = re.sub(
+        r"\n?# >>> BIXI-KEYMINT-BEGIN >>>.*?# <<< BIXI-KEYMINT-END <<<\n?",
+        "\n",
+        orig,
+        flags=re.S,
+    )
+    cleaned = cleaned.rstrip() + "\n"
+    if cleaned != orig:
+        atomic_write(FRAMEWORK_RC, cleaned.encode("utf-8"), 0o644, 0, 0)
+        return True
+    return False
+
+
+def _ensure_bixi_keymint_rc_block() -> bool:
+    if not FRAMEWORK_RC.is_file():
+        return False
+    orig = FRAMEWORK_RC.read_text(encoding="utf-8")
+    cleaned = re.sub(
+        r"\n?# >>> BIXI-KEYMINT-BEGIN >>>.*?# <<< BIXI-KEYMINT-END <<<\n?",
+        "\n",
+        orig,
+        flags=re.S,
+    ).rstrip()
+    block = _render_bixi_keymint_rc_block(_read_config_vbhash())
+    updated = f"{cleaned}\n\n{block}"
+    if updated != orig:
+        atomic_write(FRAMEWORK_RC, updated.encode("utf-8"), 0o644, 0, 0)
+        return True
+    return False
+
+
+def switch_mode(mode: str) -> str:
+    if mode == "keybox":
+        qcom_was_enabled = _unit_enabled("qcom-keymint.socket") == "enabled"
+        qcom_was_active = _unit_state("qcom-keymint.socket") == "active"
+        run_cmd(["systemctl", "stop", "qcom-keymint.service", "qcom-keymint.socket"], timeout=15)
+        run_cmd(["systemctl", "disable", "qcom-keymint.socket"], timeout=10)
+        rc, _, err = run_cmd(["systemctl", "enable", "--now", "bixi-keymint.socket"], timeout=15)
+        if rc != 0:
+            run_cmd(["systemctl", "stop", "bixi-keymint.service", "bixi-keymint.socket"], timeout=10)
+            run_cmd(["systemctl", "disable", "bixi-keymint.socket"], timeout=10)
+            if qcom_was_enabled or qcom_was_active:
+                run_cmd(["systemctl", "enable", "--now", "qcom-keymint.socket"], timeout=15)
+            raise RuntimeError(f"启用 bixi-keymint.socket 失败（已自动回滚原厂 qcom-keymint）: {err.strip()}")
+        rc2, out2, err2 = run_cmd([str(DAEMON_BIN), "--probe", str(SOCKET_PATH)], timeout=10)
+        if rc2 != 0:
+            run_cmd(["systemctl", "stop", "bixi-keymint.service", "bixi-keymint.socket"], timeout=10)
+            run_cmd(["systemctl", "disable", "bixi-keymint.socket"], timeout=10)
+            if qcom_was_enabled or qcom_was_active:
+                run_cmd(["systemctl", "enable", "--now", "qcom-keymint.socket"], timeout=15)
+            raise RuntimeError(
+                f"切换 keybox 模式后探活失败（已自动回滚原厂 qcom-keymint）: {(err2 or out2).strip()}"
+            )
+        rc_sync = _ensure_bixi_keymint_rc_block()
+        rc_note = "已同步恢复容器 BL 锁定与禁 RKP 块" if rc_sync else "容器 BL 锁定块已对齐"
+        return (
+            f"已切换至 keybox 模式（宿主机 AOSP KeyMint V5，{rc_note}），探活通过：{out2.strip()}。"
+            "请在桌面终端执行 droidloomctl restart 生效。"
+        )
+    elif mode == "qcom":
+        bixi_was_enabled = _unit_enabled("bixi-keymint.socket") == "enabled"
+        bixi_was_active = _unit_state("bixi-keymint.socket") == "active"
+        run_cmd(["systemctl", "stop", "bixi-keymint.service", "bixi-keymint.socket"], timeout=15)
+        run_cmd(["systemctl", "disable", "bixi-keymint.socket"], timeout=10)
+        rc, _, err = run_cmd(["systemctl", "enable", "--now", "qcom-keymint.socket"], timeout=15)
+        if rc != 0:
+            if bixi_was_enabled or bixi_was_active:
+                run_cmd(["systemctl", "enable", "--now", "bixi-keymint.socket"], timeout=15)
+            raise RuntimeError(f"启用 qcom-keymint.socket 失败（已自动回滚 bixi-keymint）: {err.strip()}")
+        stripped = _strip_bixi_keymint_rc_block()
+        rc_note = "已清理容器内禁 RKP 与伪造 vbmeta 属性块，恢复原厂 RKP 签发" if stripped else "容器 framework.rc 已处于干净态"
+        return (
+            f"已切换回 qcom 模式（原厂高通硬件 TEE 直通，{rc_note}）。"
+            "请在桌面终端执行 droidloomctl restart 生效。"
+        )
+    else:
+        raise ValueError(f"不支持的模式: {mode}")
+
+
+def clear_gms_cache(wipe_gms: bool = False) -> list[str]:
+    msgs = []
+    if wipe_gms:
+        rc, out, err = nsenter_run(["/system/bin/cmd", "package", "clear", "com.google.android.gms"], timeout=15)
+        if rc == 0:
+            msgs.append(f"[OK] 已彻底清空 com.google.android.gms 数据（需重登账号）: {out.strip() or 'Success'}")
+        else:
+            msgs.append(f"[提示] 清空 com.google.android.gms 失败 ({rc}): {(err or out).strip()}")
+    else:
+        rc, out, err = nsenter_run(["/system/bin/am", "force-stop", "com.google.android.gms"], timeout=15)
+        if rc == 0:
+            msgs.append("[OK] 已安全强停 com.google.android.gms（保留账号与 FCM 推送数据）")
+        else:
+            msgs.append(f"[提示] 强停 com.google.android.gms 失败 ({rc}): {(err or out).strip()}")
+    rc2, out2, err2 = nsenter_run(["/system/bin/cmd", "package", "clear", "com.android.vending"], timeout=15)
+    if rc2 == 0:
+        msgs.append(f"[OK] 已清空 com.android.vending 缓存: {out2.strip() or 'Success'}")
+    else:
+        msgs.append(f"[提示] 清空 com.android.vending 失败 ({rc2}): {(err2 or out2).strip()}")
+    return msgs
+
+
+def collect_status() -> dict:
+    bixi_sock = _unit_state("bixi-keymint.socket")
+    bixi_svc = _unit_state("bixi-keymint.service")
+    qcom_sock = _unit_state("qcom-keymint.socket")
+    qcom_svc = _unit_state("qcom-keymint.service")
+
+    if bixi_sock == "active" or bixi_svc == "active":
+        active_mode = "keybox"
+    elif qcom_sock == "active" or qcom_svc == "active":
+        active_mode = "qcom"
+    else:
+        active_mode = "inactive"
+
+    probe_ok = False
+    probe_msg = "未安装守护进程或 socket 不存在"
+    if DAEMON_BIN.is_file() and SOCKET_PATH.exists():
+        rc, out, err = run_cmd([str(DAEMON_BIN), "--probe", str(SOCKET_PATH)], timeout=8)
+        probe_ok = rc == 0
+        probe_msg = (out or err).strip()
+
+    cfg_data = {}
+    if CONFIG_TOML.is_file():
+        try:
+            cfg_data = tomllib.loads(CONFIG_TOML.read_text(encoding="utf-8"))
+        except Exception as exc:
+            cfg_data = {"parse_error": str(exc)}
+
+    init_pid = find_container_init_pid()
+    props = {}
+    if init_pid:
+        rc, out, _ = nsenter_run(["/system/bin/getprop"], timeout=8)
+        if rc == 0:
+            for line in out.splitlines():
+                m = re.match(r"^\[([^\]]+)\]: \[(.*)\]$", line)
+                if m and any(
+                    k in m.group(1)
+                    for k in (
+                        "verifiedboot",
+                        "vbmeta",
+                        "flash.locked",
+                        "oem_unlock",
+                        "veritymode",
+                        "warranty_bit",
+                        "remote_provisioning",
+                        "security_patch",
+                        "ro.build.fingerprint",
+                        "ro.product.model",
+                    )
+                ):
+                    props[m.group(1)] = m.group(2)
+
+    return {
+        "mode": active_mode,
+        "units": {
+            "bixi-keymint.socket": bixi_sock,
+            "bixi-keymint.service": bixi_svc,
+            "qcom-keymint.socket": qcom_sock,
+            "qcom-keymint.service": qcom_svc,
+        },
+        "socket_exists": SOCKET_PATH.exists(),
+        "probe_ok": probe_ok,
+        "probe_msg": probe_msg,
+        "config": cfg_data,
+        "keybox": check_keybox_details(offline=True),
+        "container_running": bool(init_pid),
+        "container_init_pid": init_pid,
+        "container_props": props,
+    }
+
+
+WEBUI_HTML_TEMPLATE = """<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Bixi KeyMint V5 宿主机控制台</title>
+<style>
+  :root { color-scheme: dark; --bg:#0f1218; --card:#171c26; --bd:#273042; --fg:#e6edf7; --mut:#8fa0b8; --acc:#4f9cf9; --ok:#3ecf8e; --warn:#f5a623; --err:#f25f5c; }
+  body { margin:0; font-family: system-ui, -apple-system, sans-serif; background:var(--bg); color:var(--fg); padding:16px; max-width:860px; margin-inline:auto; }
+  h1 { font-size:1.25rem; margin:0 0 12px; }
+  .card { background:var(--card); border:1px solid var(--bd); border-radius:12px; padding:14px 16px; margin-bottom:14px; }
+  .card h2 { font-size:1rem; margin:0 0 10px; color:#cfe0ff; }
+  .row { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-bottom:8px; }
+  .badge { display:inline-block; padding:3px 9px; border-radius:999px; font-size:0.82rem; font-weight:600; background:#232b3a; }
+  .ok { background:rgba(62,207,142,.18); color:var(--ok); }
+  .warn { background:rgba(245,166,35,.18); color:var(--warn); }
+  .err { background:rgba(242,95,92,.18); color:var(--err); }
+  button { background:var(--acc); color:#fff; border:none; border-radius:8px; padding:8px 14px; font-size:0.9rem; cursor:pointer; }
+  button.sec { background:#2a3447; }
+  button.danger { background:#7c2d2d; }
+  input[type=text] { background:#0d1016; color:var(--fg); border:1px solid var(--bd); border-radius:8px; padding:7px 10px; font-family:monospace; flex:1; min-width:220px; }
+  pre { background:#0d1016; border:1px solid var(--bd); border-radius:8px; padding:10px; overflow:auto; font-size:0.82rem; margin:8px 0 0; max-height:260px; }
+  .mut { color:var(--mut); font-size:0.85rem; }
+  #toast { position:fixed; bottom:16px; right:16px; background:#1e2636; border:1px solid var(--acc); padding:10px 14px; border-radius:10px; display:none; max-width:360px; }
+</style>
+</head>
+<body>
+<h1>Xiaomi MIX Flip 2 · 宿主机原生 KeyMint V5 控制台</h1>
+<div class="card">
+  <h2>1. 运行模式与实时 CBOR 探活</h2>
+  <div class="row" id="badges"></div>
+  <div class="row">
+    <button onclick="loadAll()">刷新状态</button>
+    <button class="sec" onclick="switchMode('keybox')">切到 Keybox 锁定模式</button>
+    <button class="sec" onclick="switchMode('qcom')">切回高通 TEE 直通模式</button>
+    <button class="sec" onclick="doPost('/api/reload',{})">SIGHUP 热重载</button>
+    <button class="sec" onclick="doPost('/api/clear-gms',{wipe_gms:false})">刷新 GMS / 清空 Play 缓存</button>
+    <button class="danger" onclick="wipeGmsConfirm()">彻底清空 GMS 数据</button>
+  </div>
+  <pre id="probeBox">加载中...</pre>
+</div>
+<div class="card">
+  <h2>2. 导入有效 keybox.xml（免重启容器热生效）</h2>
+  <div class="row">
+    <input type="file" id="kbFile" accept=".xml,text/xml,application/xml">
+    <button onclick="uploadKeybox()">校验并热加载</button>
+    <button class="sec" onclick="checkOnline()">在线查 Google 吊销</button>
+  </div>
+  <pre id="kbBox">加载中...</pre>
+</div>
+<div class="card">
+  <h2>3. 同步 vbmeta digest 与安全补丁日期</h2>
+  <div class="row">
+    <input type="text" id="vbInput" placeholder="64 位小写十六进制 vbmeta digest">
+    <button onclick="saveVbHash()">同步 vb_hash</button>
+  </div>
+  <div class="row">
+    <input type="text" id="patchInput" placeholder="YYYY-MM-DD 或 auto">
+    <button onclick="savePatch()">保存补丁日期</button>
+  </div>
+  <div class="mut">注：修改 vbmeta digest 或切换模式后，请在手机桌面终端执行 droidloomctl restart 使容器同步。</div>
+</div>
+<div class="card">
+  <h2>4. 容器 BL 属性实时核对</h2>
+  <pre id="propsBox">加载中...</pre>
+</div>
+<div id="toast"></div>
+<script>
+const CSRF_TOKEN = "__BIXI_CSRF_TOKEN__";
+function toast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.style.display = 'block';
+  clearTimeout(window.__tt);
+  window.__tt = setTimeout(() => { el.style.display = 'none'; }, 4000);
+}
+async function api(path, opts = {}) {
+  const headers = Object.assign({}, opts.headers || {}, {'X-Bixi-Token': CSRF_TOKEN});
+  const r = await fetch(path, Object.assign({}, opts, {headers}));
+  const data = await r.json();
+  if (!r.ok) throw new Error(data.error || ('HTTP ' + r.status));
+  return data;
+}
+function mkBadge(text, cls) {
+  const s = document.createElement('span');
+  s.className = 'badge ' + (cls || '');
+  s.textContent = text;
+  return s;
+}
+async function loadAll() {
+  try {
+    const st = await api('/api/status');
+    const b = document.getElementById('badges');
+    b.replaceChildren();
+    b.appendChild(mkBadge('模式: ' + st.mode, st.mode === 'keybox' ? 'ok' : 'warn'));
+    b.appendChild(mkBadge('CBOR 探活: ' + (st.probe_ok ? '通过' : '异常'), st.probe_ok ? 'ok' : 'err'));
+    b.appendChild(mkBadge('容器: ' + (st.container_running ? ('运行中 PID ' + st.container_init_pid) : '未运行'), st.container_running ? 'ok' : 'warn'));
+    if (st.keybox.using_placeholder) {
+      b.appendChild(mkBadge('Keybox: 占位链（待导入）', 'warn'));
+    } else if (st.keybox.any_revoked) {
+      b.appendChild(mkBadge('Keybox: 已吊销', 'err'));
+    } else if (st.keybox.is_aosp_test) {
+      b.appendChild(mkBadge('Keybox: 测试软根', 'warn'));
+    } else if (st.keybox.any_unknown) {
+      b.appendChild(mkBadge('Keybox: 吊销状态未知（请在线核验）', 'warn'));
+    } else if (st.keybox.valid) {
+      b.appendChild(mkBadge('Keybox: 有效未吊销', 'ok'));
+    } else {
+      b.appendChild(mkBadge('Keybox: 无效', 'err'));
+    }
+    document.getElementById('probeBox').textContent = JSON.stringify({units: st.units, probe: st.probe_msg}, null, 2);
+    document.getElementById('kbBox').textContent = JSON.stringify(st.keybox, null, 2);
+    document.getElementById('propsBox').textContent = JSON.stringify(st.container_props, null, 2);
+    if (st.config && st.config.trust) {
+      document.getElementById('vbInput').value = st.config.trust.vb_hash || '';
+      document.getElementById('patchInput').value = st.config.trust.security_patch || 'auto';
+    }
+  } catch (e) {
+    toast(e.message);
+  }
+}
+async function doPost(path, obj) {
+  try {
+    const res = await api(path, {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(obj)});
+    toast(res.message || JSON.stringify(res));
+    loadAll();
+  } catch (e) { toast(e.message); }
+}
+async function switchMode(m) { await doPost('/api/mode', {mode: m}); }
+async function saveVbHash() { await doPost('/api/vbhash', {digest: document.getElementById('vbInput').value.trim()}); }
+async function savePatch() { await doPost('/api/patch', {value: document.getElementById('patchInput').value.trim()}); }
+async function wipeGmsConfirm() {
+  if (!window.confirm('警告：彻底清空 GMS 数据会退出 Google 账号并重置 FCM 推送与 Play 游戏数据，确定继续吗？')) {
+    return;
+  }
+  await doPost('/api/clear-gms', {wipe_gms: true});
+}
+async function checkOnline() {
+  try {
+    const res = await api('/api/check-keybox');
+    document.getElementById('kbBox').textContent = JSON.stringify(res, null, 2);
+    toast('已完成在线吊销核验');
+    loadAll();
+  } catch (e) { toast(e.message); }
+}
+async function uploadKeybox() {
+  const f = document.getElementById('kbFile').files[0];
+  if (!f) { toast('请先选择本地 keybox.xml 文件'); return; }
+  if (f.size > 512 * 1024) { toast('keybox.xml 体积超过 512 KiB 上限'); return; }
+  try {
+    const txt = await f.text();
+    const res = await api('/api/import-keybox', {method:'POST', headers:{'Content-Type':'application/xml'}, body: txt});
+    document.getElementById('kbBox').textContent = JSON.stringify(res, null, 2);
+    toast('keybox.xml 已校验并热加载！');
+    loadAll();
+  } catch (e) { toast(e.message); }
+}
+loadAll();
+</script>
+</body>
+</html>
+"""
+
+
+def run_webui(port: int) -> None:
+    if not (1 <= port <= 65535):
+        raise ValueError(f"端口越界（必须在 1..=65535 之间）: {port}")
+    csrf_token = secrets.token_hex(24)
+    allowed_hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
+    allowed_origins = {f"http://127.0.0.1:{port}", f"http://localhost:{port}"}
+    page_bytes = WEBUI_HTML_TEMPLATE.replace("__BIXI_CSRF_TOKEN__", csrf_token).encode("utf-8")
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def _send_json(self, code: int, obj: dict) -> None:
+            raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _check_access(self, require_token: bool) -> bool:
+            host = (self.headers.get("Host") or "").strip().lower()
+            if host not in allowed_hosts:
+                self._send_json(403, {"error": "禁止非本机 Host 访问"})
+                return False
+            origin = (self.headers.get("Origin") or "").strip().lower()
+            if origin and origin not in allowed_origins:
+                self._send_json(403, {"error": "禁止跨源请求"})
+                return False
+            if require_token:
+                tok = (self.headers.get("X-Bixi-Token") or "").strip()
+                if not hmac.compare_digest(tok, csrf_token):
+                    self._send_json(403, {"error": "缺少或无效的会话令牌"})
+                    return False
+            return True
+
+        def do_GET(self):
+            if self.path == "/" or self.path.startswith("/?"):
+                if not self._check_access(require_token=False):
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(page_bytes)))
+                self.end_headers()
+                self.wfile.write(page_bytes)
+                return
+
+            if not self._check_access(require_token=True):
+                return
+            if self.path == "/api/status":
+                self._send_json(200, collect_status())
+            elif self.path == "/api/check-keybox":
+                self._send_json(200, check_keybox_details(offline=False))
+            else:
+                self._send_json(404, {"error": "not found"})
+
+        def do_POST(self):
+            if not self._check_access(require_token=True):
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                self._send_json(400, {"error": "无效的 Content-Length"})
+                return
+            if length < 0 or length > 512 * 1024:
+                self._send_json(413, {"error": "请求体大小超出限制"})
+                return
+            body = self.rfile.read(length) if length > 0 else b""
+            try:
+                if self.path == "/api/import-keybox":
+                    self._send_json(200, install_keybox_bytes(body, "WebUI 上传"))
+                elif self.path == "/api/vbhash":
+                    data = json.loads(body.decode("utf-8"))
+                    targets, rmsg = set_vbmeta_hash(str(data.get("digest", "")))
+                    self._send_json(200, {"message": f"已同步 {', '.join(targets)}；{rmsg}"})
+                elif self.path == "/api/patch":
+                    data = json.loads(body.decode("utf-8"))
+                    val, rmsg = set_security_patch(str(data.get("value", "")))
+                    self._send_json(200, {"message": f"安全补丁已设为 {val}；{rmsg}"})
+                elif self.path == "/api/mode":
+                    data = json.loads(body.decode("utf-8"))
+                    msg = switch_mode(str(data.get("mode", "")).strip())
+                    self._send_json(200, {"message": msg})
+                elif self.path == "/api/reload":
+                    self._send_json(200, {"message": reload_daemon()})
+                elif self.path == "/api/clear-gms":
+                    data = json.loads(body.decode("utf-8")) if body else {}
+                    wipe = bool(data.get("wipe_gms", False)) if isinstance(data, dict) else False
+                    self._send_json(200, {"message": "；".join(clear_gms_cache(wipe_gms=wipe))})
+                else:
+                    self._send_json(404, {"error": "not found"})
+            except Exception as exc:
+                self._send_json(400, {"error": str(exc)})
+
+    class ThreadedServer(http.server.ThreadingHTTPServer):
+        allow_reuse_address = True
+        daemon_threads = True
+
+    with ThreadedServer(("127.0.0.1", port), Handler) as httpd:
+        print(f"Bixi KeyMint V5 宿主机 WebUI 已启动：http://127.0.0.1:{port}（仅本机回环访问，按 Ctrl+C 退出）")
+        try:
+            httpd.serve_forever()
+        except KeyboardInterrupt:
+            print("\n已停止本地 WebUI。")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        prog="bixi-keymint-ctl",
+        description="Xiaomi MIX Flip 2 (bixi) 宿主机原生 AOSP KeyMint V5 管理工具",
+    )
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("status", help="查看宿主机 KeyMint 模式、CBOR 探活、keybox 与容器 BL 属性")
+
+    p_imp = sub.add_parser("import-keybox", help="校验并热加载本地 keybox.xml（免重启容器）")
+    p_imp.add_argument("file", help="本地 keybox.xml 文件路径")
+
+    p_chk = sub.add_parser("check-keybox", help="检查当前 keybox.xml 证书链与 Google 官方吊销状态")
+    p_chk.add_argument("--offline", action="store_true", help="仅使用本地吊销缓存离线检查")
+
+    p_vb = sub.add_parser("set-vbhash", help="同步设置 64 位 vbmeta digest 到宿主机与容器配置")
+    p_vb.add_argument("digest", help="64 位十六进制 SHA-256 哈希")
+
+    p_pat = sub.add_parser("patch", help="设置安全补丁日期 (YYYY-MM-DD 或 auto) 并热重载")
+    p_pat.add_argument("value", help="日期如 2026-06-05 或 auto")
+
+    p_mode = sub.add_parser("mode", help="在 keybox (本地 KeyMint V5) 与 qcom (硬件 TEE 直通) 模式间切换")
+    p_mode.add_argument("target", choices=["keybox", "qcom"], help="目标模式")
+
+    sub.add_parser("reload", help="向 bixi-keymint.service 发送 SIGHUP 热重载配置与 keybox.xml")
+
+    p_gms = sub.add_parser("clear-gms", help="安全强停 GMS 并清空 Play 商店缓存（不删账号数据）")
+    p_gms.add_argument(
+        "--wipe-gms",
+        action="store_true",
+        help="危险：彻底清空 com.google.android.gms 全部数据（会退出账号并重置推送）",
+    )
+
+    p_web = sub.add_parser("webui", help="按需启动本机 127.0.0.1 WebUI 控制台")
+    p_web.add_argument("--port", type=int, default=18765)
+
+    args = parser.parse_args()
+    require_root()
+
+    if args.cmd == "status":
+        st = collect_status()
+        print(f"宿主机 KeyMint 模式 : {st['mode']}")
+        print(f"  bixi-keymint      : socket={st['units']['bixi-keymint.socket']}  service={st['units']['bixi-keymint.service']}")
+        print(f"  qcom-keymint      : socket={st['units']['qcom-keymint.socket']}  service={st['units']['qcom-keymint.service']}")
+        print(f"Socket 实时 CBOR 探活: {'PASS' if st['probe_ok'] else 'FAIL'}  ({st['probe_msg']})")
+        trust = st["config"].get("trust", {}) if isinstance(st["config"], dict) else {}
+        if trust:
+            vh = str(trust.get("vb_hash", ""))
+            vh_disp = f"{vh[:16]}...{vh[-16:]}" if len(vh) == 64 else vh
+            print(f"宿主机配置          : vb_hash={vh_disp}  security_patch={trust.get('security_patch', 'auto')}")
+        kb = st["keybox"]
+        if kb.get("using_placeholder"):
+            print("Keybox 状态         : 本地自签锁定占位链（请执行 sudo bixi-keymint-ctl import-keybox <路径>）")
+        elif kb.get("valid"):
+            if kb.get("any_revoked"):
+                flag = "已吊销!"
+            elif kb.get("is_aosp_test"):
+                flag = "测试软根"
+            elif kb.get("any_unknown"):
+                flag = "吊销状态未知（请联网执行 check-keybox 核验）"
+            else:
+                flag = "有效未吊销"
+            print(f"Keybox 状态         : {flag} ({kb['revocation_source']})")
+        else:
+            print(f"Keybox 状态         : 无效 ({kb.get('error', '')})")
+        print(f"Droidloom 容器      : {'运行中 (PID ' + st['container_init_pid'] + ')' if st['container_running'] else '未运行'}")
+        if st["container_props"]:
+            print("容器关键属性:")
+            for k in sorted(st["container_props"]):
+                print(f"  {k} = {st['container_props'][k]}")
+
+    elif args.cmd == "import-keybox":
+        p = Path(args.file)
+        if not p.is_file():
+            die(f"文件不存在: {p}")
+        try:
+            res = install_keybox_bytes(p.read_bytes(), str(p))
+        except Exception as exc:
+            die(str(exc))
+        print(f"[OK] 已导入并校验 keybox.xml（含 {res['parsed_keys']} 组密钥）")
+        print(f"  热重载状态: {res['reload']}")
+        if res.get("any_revoked"):
+            print("  [警告] Google 吊销名单显示该 keybox 含已吊销证书，可能无法通过 STRONG/DEVICE。")
+        elif res.get("is_aosp_test"):
+            print("  [提示] 检测到测试软根证书。")
+        elif res.get("any_unknown"):
+            print(
+                f"  [提示] 吊销状态未知（{res.get('revocation_source', '无可用吊销名单')}），"
+                "请联网后执行 sudo bixi-keymint-ctl check-keybox 复核。"
+            )
+        else:
+            print("  [OK] 所有证书均未命中 Google 官方吊销名单！")
+
+    elif args.cmd == "check-keybox":
+        res = check_keybox_details(offline=args.offline)
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        if res.get("any_revoked") or (res.get("present") and not res.get("valid")):
+            sys.exit(2)
+
+    elif args.cmd == "set-vbhash":
+        try:
+            targets, rmsg = set_vbmeta_hash(args.digest)
+        except Exception as exc:
+            die(str(exc))
+        print(f"[OK] 已同步 vbmeta digest 到: {', '.join(targets)}")
+        print(f"  {rmsg}（同步容器内 ro.boot.vbmeta.digest 需在桌面终端执行 droidloomctl restart）")
+
+    elif args.cmd == "patch":
+        try:
+            val, rmsg = set_security_patch(args.value)
+        except Exception as exc:
+            die(str(exc))
+        print(f"[OK] 安全补丁已设置为 {val}；{rmsg}")
+
+    elif args.cmd == "mode":
+        try:
+            print(f"[OK] {switch_mode(args.target)}")
+        except Exception as exc:
+            die(str(exc))
+
+    elif args.cmd == "reload":
+        print(f"[OK] {reload_daemon()}")
+
+    elif args.cmd == "clear-gms":
+        for m in clear_gms_cache(wipe_gms=args.wipe_gms):
+            print(" ", m)
+
+    elif args.cmd == "webui":
+        if not (1 <= args.port <= 65535):
+            die(f"端口越界（必须在 1..=65535 之间）: {args.port}", code=2)
+        run_webui(args.port)
+
+
+if __name__ == "__main__":
+    main()
