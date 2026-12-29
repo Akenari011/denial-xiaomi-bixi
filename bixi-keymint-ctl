@@ -77,12 +77,11 @@ STOCK_BIXI_IDS = {
     "model": "2505APX7BC",
 }
 
-ANDROID_NSENTER_ENV = [
-    "env",
-    "PATH=/system/bin:/vendor/bin:/apex/com.android.runtime/bin",
-    "ANDROID_ROOT=/system",
-    "ANDROID_DATA=/data",
-]
+ANDROID_NSENTER_ENV = {
+    "PATH": "/system/bin:/vendor/bin:/apex/com.android.runtime/bin",
+    "ANDROID_ROOT": "/system",
+    "ANDROID_DATA": "/data",
+}
 
 
 def die(msg: str, code: int = 1) -> None:
@@ -158,7 +157,12 @@ def read_history(limit: int = 40) -> list[dict]:
     return list(reversed(items[-limit:]))
 
 
-def run_cmd(cmd: list[str], timeout: int = 15, input_bytes: bytes | None = None) -> tuple[int, str, str]:
+def run_cmd(
+    cmd: list[str],
+    timeout: int = 15,
+    input_bytes: bytes | None = None,
+    env: dict[str, str] | None = None,
+) -> tuple[int, str, str]:
     try:
         p = subprocess.run(
             cmd,
@@ -166,6 +170,7 @@ def run_cmd(cmd: list[str], timeout: int = 15, input_bytes: bytes | None = None)
             capture_output=True,
             timeout=timeout,
             check=False,
+            env=env,
         )
         return (
             p.returncode,
@@ -214,8 +219,9 @@ def nsenter_run(cmd: list[str], timeout: int = 10) -> tuple[int, str, str]:
     pid = find_container_init_pid()
     if not pid:
         return 1, "", "容器未运行"
-    full = ["nsenter", "-t", pid, "-m", "-u", "-i", "-n", "-p", "--"] + ANDROID_NSENTER_ENV + cmd
-    return run_cmd(full, timeout=timeout)
+    nsenter_bin = shutil.which("nsenter") or "/usr/bin/nsenter"
+    full = [nsenter_bin, "-t", pid, "-m", "-u", "-i", "-n", "-p", "--"] + cmd
+    return run_cmd(full, timeout=timeout, env=dict(ANDROID_NSENTER_ENV))
 
 
 def _normalize_pem(raw: str) -> str:
@@ -333,7 +339,10 @@ def parse_keybox_xml(xml_bytes: bytes, require_openssl: bool = False) -> dict:
     return {"entries": entries}
 
 
-def _is_public_ip(ip_str: str) -> bool:
+_FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
+
+
+def _is_public_ip(ip_str: str, allow_fake_ip: bool = False) -> bool:
     clean = ip_str.split("%", 1)[0].strip()
     try:
         addr = ipaddress.ip_address(clean)
@@ -341,6 +350,8 @@ def _is_public_ip(ip_str: str) -> bool:
         return False
     if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
         addr = addr.ipv4_mapped
+    if allow_fake_ip and isinstance(addr, ipaddress.IPv4Address) and addr in _FAKE_IP_NET:
+        return True
     if (
         addr.is_private
         or addr.is_loopback
@@ -388,14 +399,14 @@ def _validate_https_url(
     ):
         raise ValueError(f"拒绝访问本机或内网域名: {host}")
 
-    # 字面量 IP 必须为公网 IP
+    # 字面量 IP 必须为公网 IP（绝不允许字面量 198.18.0.0/15 或私网/回环）
     is_literal_ip = False
     try:
         ipaddress.ip_address(host.split("%", 1)[0])
         is_literal_ip = True
     except ValueError:
         is_literal_ip = False
-    if is_literal_ip and not _is_public_ip(host):
+    if is_literal_ip and not _is_public_ip(host, allow_fake_ip=False):
         raise ValueError(f"拒绝访问私网、回环或保留 IP 地址: {host}")
 
     if resolve_dns:
@@ -407,7 +418,7 @@ def _validate_https_url(
             raise ValueError(f"目标主机 {host} 未解析到任何地址")
         for item in infos:
             ip_s = item[4][0]
-            if not _is_public_ip(ip_s):
+            if not _is_public_ip(ip_s, allow_fake_ip=(not is_literal_ip)):
                 raise ValueError(f"目标主机 {host} 解析到非公网地址 ({ip_s})，已拦截 SSRF")
     return parsed
 

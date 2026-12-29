@@ -13,7 +13,7 @@ BASE_URL="https://raw.githubusercontent.com/Akenari011/denial-xiaomi-bixi/power-
 DAEMON_URL="${BASE_URL}/bixi-keybox-keymintd"
 DAEMON_SHA256="89ba45a29332dc8e4f467e3e266d63f62825bd9c0dd7eac12826358fd92a9939"
 CTL_URL="${BASE_URL}/bixi-keymint-ctl"
-CTL_SHA256="d93000f39fc1b29512a42a95da0c0ede38e52a779a9e5057ddec33924cf0f836"
+CTL_SHA256="761a11f117d8838ea666adc13d66cd75b59aba6a55a5fe74b922a723b89e4e3e"
 
 DAEMON_BIN="/usr/local/bin/bixi-keybox-keymintd"
 CTL_BIN="/usr/local/bin/bixi-keymint-ctl"
