@@ -1,0 +1,317 @@
+diff --git a/drivers/power/supply/sc8541_charger.c b/drivers/power/supply/sc8541_charger.c
+index 9f6c36810..ed54b9b6c 100644
+--- a/drivers/power/supply/sc8541_charger.c
++++ b/drivers/power/supply/sc8541_charger.c
+@@ -108,15 +108,18 @@
+ #define SC8541_FAULT_19_MASK		0xa0
+ 
+ #define SC8541_POLL_INTERVAL_MS		1000U
++#define SC8541_FAST_POLL_INTERVAL_MS	700U
++#define SC8541_FIRST_TICK_MS		150U
+ #define SC8541_IDLE_POLL_INTERVAL_MS	30000U
+ #define SC8541_TELEMETRY_TICKS		5U
+-#define SC8541_ADC_SETTLE_MS		300U
++#define SC8541_FAST_TELEMETRY_TICKS	7U
++#define SC8541_ADC_SETTLE_MS		250U
+ #define SC8541_OPEN_PATH_SETTLE_MS	100U
+ #define SC8541_RESTART_COOLDOWN_TICKS	5U
+-#define SC8541_SLAVE_RETRY_TICKS	5U
++#define SC8541_SLAVE_RETRY_TICKS	7U
+ #define SC8541_BUSUCP_ENABLE_IBUS_MA	600U
+ #define SC8541_DUAL_MIN_TARGET_MA	2500U
+-#define SC8541_DUAL_MASTER_MIN_IBUS_MA	1800U
++#define SC8541_DUAL_MASTER_MIN_IBUS_MA	1400U
+ #define SC8541_SLAVE_ENABLE_WAIT_MS	150U
+ #define SC8541_OPEN_PATH_CURRENT_MA	2000U
+ #define SC8541_VBUS_TUNE_STEP_MV	40U
+@@ -125,11 +128,11 @@
+ #define SC8541_VBUS_TUNE_SETTLE_MS	200U
+ #define SC8541_OPEN_PATH_ATTEMPTS	10U
+ #define SC8541_OPEN_PATH_BUSUCP_RETRY	5U
+-#define SC8541_OPEN_PATH_WAIT_MS	300U
++#define SC8541_OPEN_PATH_WAIT_MS	200U
+ #define SC8541_OPEN_PATH_STEP_MV	40U
+ #define SC8541_OPEN_PATH_RETRY_MS	200U
+ #define SC8541_VBUS_WINDOW_LOW_MV	120U
+-#define SC8541_VBUS_WINDOW_HIGH_MV	280U
++#define SC8541_VBUS_WINDOW_HIGH_MV	360U
+ 
+ #define SC8541_TARGET_IBUS_MIN_MA	1500U
+ #define SC8541_TARGET_IBUS_MAX_MA	6200U
+@@ -140,10 +143,9 @@
+ #define SC8541_PPS_LOOP_FLOOR_MV	7000U
+ #define SC8541_PPS_CEIL_MV		10800U
+ #define SC8541_PPS_STEP_MV		20U
+-#define SC8541_PPS_START_OFFSET_MV	200U
++#define SC8541_PPS_START_OFFSET_MV	280U
+ #define SC8541_PPS_LOOP_STEP_MV		40U
+-#define SC8541_PPS_LOOP_FAST_STEP_MV	60U
+-#define SC8541_PPS_LOOP_FAST_ERR_MA	800U
++#define SC8541_PPS_SINGLE_MAX_STEP_MV	120U
+ 
+ /* Cell voltage (mV), weighted SOC (%), and temperature (0.1 C) limits. */
+ #define SC8541_CELL_VBAT_MIN_MV		3300U
+@@ -176,7 +178,7 @@
+ #define SC8541_TAPER_MIN_IBUS_MA	220U
+ #define SC8541_TAPER_LOW_IBUS_TICKS	5U
+ #define SC8541_ZERO_IBUS_MA		100U
+-#define SC8541_ZERO_IBUS_TICKS		5U
++#define SC8541_ZERO_IBUS_TICKS		7U
+ 
+ #define SC8541_VBUS_MIN_MV		6500U
+ #define SC8541_VBUS_MAX_MV		11500U
+@@ -857,7 +859,7 @@ static void sc8541_stop_cp(struct sc8541_data *data, const char *reason)
+ 		dev_warn(dev, "SC8541: failed to release main buck: %d\n", ret);
+ 
+ 	was_active = data->active;
+-	data->active = false;
++	WRITE_ONCE(data->active, false);
+ 	data->slave_cooldown_ticks = 0;
+ 	data->taper_low_ibus_ticks = 0;
+ 	data->zero_ibus_ticks = 0;
+@@ -930,6 +932,14 @@ static const char *sc8541_start_cp(struct sc8541_data *data,
+ 	}
+ 	msleep(SC8541_ADC_SETTLE_MS);
+ 
++	ret = sc8541_read_telemetry(client, &tel);
++	if (ret) {
++		dev_warn(dev, "SC8541: ADC read failed after initial PPS select: %d\n",
++			 ret);
++		sc8541_stop_cp(data, "ADC read failed after initial PPS select");
++		return "ADC read failed after initial PPS select";
++	}
++
+ 	ret = sc8541_read_u8(client, SC8541_REG_FAULT_17, &f17);
+ 	if (ret) {
+ 		dev_warn(dev, "SC8541: 0x17 read failed during start: %d\n", ret);
+@@ -1134,7 +1144,7 @@ static const char *sc8541_start_cp(struct sc8541_data *data,
+ 	target_ma = min(data->target_ibus_ma,
+ 			min(adm->pps.max_ma, SC8541_PPS_REQ_SINGLE_MAX_MA));
+ 
+-	data->active = true;
++	WRITE_ONCE(data->active, true);
+ 	data->taper_low_ibus_ticks = 0;
+ 	data->zero_ibus_ticks = 0;
+ 	data->ovp_guard_ticks = 0;
+@@ -1156,7 +1166,71 @@ static const char *sc8541_start_cp(struct sc8541_data *data,
+ 	return NULL;
+ }
+ 
+-static const char *sc8541_active_tick(struct sc8541_data *data)
++/*
++ * Align 2:1 CC voltage stepping with the stock bixi MCA vstep_para table
++ * (IBAT gap ~= 2 * IBUS gap -> up to +200 mV/step in dual-pump CC) while
++ * applying stock vstep_para_ex progressive braking as either the fuel gauge
++ * or the zero-latency SC8541 ADC approaches cv_hold_mv.
++ */
++static u32 sc8541_cc_ramp_step_mv(u32 err_ma, u32 vbat_max_mv,
++				  u32 adc_vbat_mv, u32 cv_hold_mv,
++				  bool dual_active, bool slave_just_joined)
++{
++	u32 step, cell_margin, adc_margin, margin_mv;
++
++	if (vbat_max_mv >= SC8541_CELL_VBAT_SLOW_RAMP_MV ||
++	    adc_vbat_mv >= SC8541_ADC_VBAT_SLOW_RAMP_MV)
++		return SC8541_PPS_STEP_MV;
++
++	if (err_ma >= 2000U)
++		step = 200U;
++	else if (err_ma >= 1500U)
++		step = 160U;
++	else if (err_ma >= 1000U)
++		step = 140U;
++	else if (err_ma >= 500U)
++		step = 80U;
++	else if (err_ma >= 300U)
++		step = 40U;
++	else
++		step = SC8541_PPS_STEP_MV;
++
++	if (!dual_active || slave_just_joined)
++		step = min(step, SC8541_PPS_SINGLE_MAX_STEP_MV);
++
++	cell_margin = sc8541_sat_sub(cv_hold_mv, vbat_max_mv);
++	adc_margin = sc8541_sat_sub(SC8541_ADC_VBAT_CV_HOLD_MV, adc_vbat_mv);
++	margin_mv = min(cell_margin, adc_margin);
++
++	if (margin_mv <= 10U)
++		step = min(step, 20U);
++	else if (margin_mv <= 20U)
++		step = min(step, 40U);
++	else if (margin_mv <= 30U)
++		step = min(step, 60U);
++	else if (margin_mv <= 60U)
++		step = min(step, 80U);
++	else if (margin_mv <= 100U)
++		step = min(step, 100U);
++
++	return step;
++}
++
++static u32 sc8541_cc_drop_step_mv(u32 err_ma)
++{
++	if (err_ma >= 1500U)
++		return 160U;
++	if (err_ma >= 1000U)
++		return 120U;
++	if (err_ma >= 500U)
++		return 80U;
++	if (err_ma >= 300U)
++		return 40U;
++	return SC8541_PPS_STEP_MV;
++}
++
++static const char *sc8541_active_tick(struct sc8541_data *data,
++				      unsigned int *next_ms_out)
+ {
+ 	struct i2c_client *client = data->client;
+ 	struct device *dev = &client->dev;
+@@ -1164,11 +1238,15 @@ static const char *sc8541_active_tick(struct sc8541_data *data)
+ 	struct sc8541_pps_status pps;
+ 	struct sc8541_cells cells;
+ 	struct sc8541_telemetry tel, s_tel = {};
+-	bool have_s_tel = false, in_cv_low_ibus;
++	bool have_s_tel = false, in_cv_low_ibus, slave_just_joined = false;
++	bool fast_cc_loop;
+ 	u8 r0f, f18, f19, slave_f18 = 0, slave_f19 = 0;
+ 	u32 pre_stage_cap, stage_cap_ma, pps_ma, target_ma, total_ibus;
+ 	u32 slave_ibus_ma, cv_hold_mv, cv_taper_mv, v_req, pps_hi, step;
+ 	u16 slave_tdie_c, max_tdie_c;
++	unsigned int tel_period;
++
++	*next_ms_out = SC8541_POLL_INTERVAL_MS;
+ 
+ 	if (xiamca_pps_get_status(&pps.min_mv, &pps.max_mv, &pps.max_ma,
+ 				  &pps.vbus_uv, &pps.t_min, &pps.t_max))
+@@ -1338,9 +1416,15 @@ static const char *sc8541_active_tick(struct sc8541_data *data)
+ 
+ 		if (desired > SC8541_DUAL_MIN_TARGET_MA && slave) {
+ 			sc8541_try_enable_slave(data, slave);
+-			if (data->slave_active &&
+-			    !sc8541_read_telemetry(slave, &s_tel))
+-				have_s_tel = true;
++			if (data->slave_active) {
++				struct sc8541_telemetry m_fresh;
++
++				slave_just_joined = true;
++				if (!sc8541_read_telemetry(client, &m_fresh))
++					tel = m_fresh;
++				if (!sc8541_read_telemetry(slave, &s_tel))
++					have_s_tel = true;
++			}
+ 		}
+ 	}
+ 
+@@ -1386,10 +1470,18 @@ static const char *sc8541_active_tick(struct sc8541_data *data)
+ 		data->taper_low_ibus_ticks = 0;
+ 	}
+ 
++	fast_cc_loop = cells.vbat_max_mv < SC8541_CELL_VBAT_SLOW_RAMP_MV &&
++		       cells.vbat_max_mv < cv_hold_mv &&
++		       tel.vbat_mv < SC8541_ADC_VBAT_SLOW_RAMP_MV &&
++		       tel.vbat_mv < SC8541_ADC_VBAT_CV_HOLD_MV;
++	if (fast_cc_loop)
++		*next_ms_out = SC8541_FAST_POLL_INTERVAL_MS;
++
+ 	v_req = data->v_req_mv;
+ 	/*
+ 	 * Lead-compensated CV control: combine zero-latency SC8541 VBAT(adc)
+-	 * with fuel-gauge cell voltage and pace final approach to +20 mV/s.
++	 * with fuel-gauge cell voltage, using stock-aligned vstep_para fast CC
++	 * ramp and vstep_para_ex progressive braking near CV.
+ 	 */
+ 	if (cells.vbat_max_mv >= SC8541_CELL_VBAT_CV_FAST_MV ||
+ 	    tel.vbat_mv >= SC8541_ADC_VBAT_CV_FAST_MV) {
+@@ -1402,19 +1494,13 @@ static const char *sc8541_active_tick(struct sc8541_data *data)
+ 		if (total_ibus > target_ma)
+ 			v_req = sc8541_sat_sub(v_req, SC8541_PPS_STEP_MV);
+ 	} else if (total_ibus < target_ma) {
+-		if (cells.vbat_max_mv >= SC8541_CELL_VBAT_SLOW_RAMP_MV ||
+-		    tel.vbat_mv >= SC8541_ADC_VBAT_SLOW_RAMP_MV) {
+-			v_req += SC8541_PPS_STEP_MV;
+-		} else {
+-			step = (target_ma - total_ibus > SC8541_PPS_LOOP_FAST_ERR_MA) ?
+-			       SC8541_PPS_LOOP_FAST_STEP_MV :
+-			       SC8541_PPS_LOOP_STEP_MV;
+-			v_req += step;
+-		}
++		step = sc8541_cc_ramp_step_mv(target_ma - total_ibus,
++					      cells.vbat_max_mv, tel.vbat_mv,
++					      cv_hold_mv, data->slave_active,
++					      slave_just_joined);
++		v_req += step;
+ 	} else if (total_ibus > target_ma) {
+-		step = (total_ibus - target_ma > SC8541_PPS_LOOP_FAST_ERR_MA) ?
+-		       SC8541_PPS_LOOP_FAST_STEP_MV :
+-		       SC8541_PPS_LOOP_STEP_MV;
++		step = sc8541_cc_drop_step_mv(total_ibus - target_ma);
+ 		v_req = sc8541_sat_sub(v_req, step);
+ 	}
+ 
+@@ -1426,14 +1512,16 @@ static const char *sc8541_active_tick(struct sc8541_data *data)
+ 	if (xiamca_pps_select(v_req, pps_ma))
+ 		return "xiamca_pps_select failed";
+ 
+-	if (data->ticks % SC8541_TELEMETRY_TICKS == 0) {
++	tel_period = fast_cc_loop ? SC8541_FAST_TELEMETRY_TICKS
++				  : SC8541_TELEMETRY_TICKS;
++	if (data->ticks % tel_period == 0) {
+ 		dev_info(dev,
+-			 "SC8541: CP telemetry: PPS %u mV/%u mA (range %u..%u mV, max %u mA), VBUS=%u mV (ADSP %u uV), IBUS=%u mA (M=%u + S=%u, target %u, stage_cap %u, dual=%d), VBAT(adc)=%u mV, IBAT=%u mA, M_TDIE=%u C / S_TDIE=%u C, cells %u..%u mV, weighted_SOC=%d%%, temp %d..%d (0.1C), faults M 0x18=0x%02x 0x19=0x%02x S 0x18=0x%02x 0x19=0x%02x\n",
++			 "SC8541: CP telemetry: PPS %u mV/%u mA (range %u..%u mV, max %u mA, poll %ums), VBUS=%u mV (ADSP %u uV), IBUS=%u mA (M=%u + S=%u, target %u, stage_cap %u, dual=%d), VBAT(adc)=%u mV, IBAT=%u mA, M_TDIE=%u C / S_TDIE=%u C, cells %u..%u mV, weighted_SOC=%d%%, temp %d..%d (0.1C), faults M 0x18=0x%02x 0x19=0x%02x S 0x18=0x%02x 0x19=0x%02x\n",
+ 			 v_req, pps_ma, pps.min_mv, pps.max_mv, pps.max_ma,
+-			 tel.vbus_mv, pps.vbus_uv, total_ibus, tel.ibus_ma,
+-			 data->slave_active ? slave_ibus_ma : 0, target_ma,
+-			 stage_cap_ma, data->slave_active, tel.vbat_mv,
+-			 tel.ibat_ma, tel.tdie_c, slave_tdie_c,
++			 *next_ms_out, tel.vbus_mv, pps.vbus_uv, total_ibus,
++			 tel.ibus_ma, data->slave_active ? slave_ibus_ma : 0,
++			 target_ma, stage_cap_ma, data->slave_active,
++			 tel.vbat_mv, tel.ibat_ma, tel.tdie_c, slave_tdie_c,
+ 			 cells.vbat_min_mv, cells.vbat_max_mv, cells.soc_max,
+ 			 pps.t_min, pps.t_max, f18, f19, slave_f18, slave_f19);
+ 	}
+@@ -1453,10 +1541,12 @@ static void sc8541_cp_work(struct work_struct *work)
+ 		goto out_unlock;
+ 
+ 	if (data->active) {
+-		const char *reason = sc8541_active_tick(data);
++		const char *reason = sc8541_active_tick(data, &next_ms);
+ 
+-		if (reason)
++		if (reason) {
+ 			sc8541_stop_cp(data, reason);
++			next_ms = SC8541_POLL_INTERVAL_MS;
++		}
+ 	} else if (data->cooldown_ticks > 0) {
+ 		data->cooldown_ticks--;
+ 	} else {
+@@ -1502,6 +1592,8 @@ static void sc8541_cp_work(struct work_struct *work)
+ 				reason = sc8541_start_cp(data, &adm);
+ 				if (reason)
+ 					data->last_idle_reason = reason;
++				else
++					next_ms = SC8541_FIRST_TICK_MS;
+ 			} else {
+ 				if (strcmp(data->last_idle_reason, reason) != 0) {
+ 					dev_info(dev,
+@@ -1518,7 +1610,8 @@ static void sc8541_cp_work(struct work_struct *work)
+ 	data->ticks++;
+ 
+ 	if (!READ_ONCE(data->stopped) && !READ_ONCE(data->suspended))
+-		schedule_delayed_work(&data->work, msecs_to_jiffies(next_ms));
++		mod_delayed_work(system_wq, &data->work,
++				 msecs_to_jiffies(next_ms));
+ 
+ out_unlock:
+ 	mutex_unlock(&data->lock);
+@@ -1532,7 +1625,8 @@ static int sc8541_psy_notifier_cb(struct notifier_block *nb,
+ 
+ 	if (action == PSY_EVENT_PROP_CHANGED && psy && psy->desc &&
+ 	    psy->desc->name && !strcmp(psy->desc->name, "xiaomi-mca-usb") &&
+-	    !READ_ONCE(data->stopped) && !READ_ONCE(data->suspended))
++	    !READ_ONCE(data->stopped) && !READ_ONCE(data->suspended) &&
++	    !READ_ONCE(data->active))
+ 		mod_delayed_work(system_wq, &data->work, msecs_to_jiffies(200));
+ 
+ 	return NOTIFY_OK;
