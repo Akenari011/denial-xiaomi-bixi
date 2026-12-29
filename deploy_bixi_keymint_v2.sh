@@ -13,15 +13,30 @@ BASE_URL="https://raw.githubusercontent.com/Akenari011/denial-xiaomi-bixi/power-
 DAEMON_URL="${BASE_URL}/bixi-keybox-keymintd"
 DAEMON_SHA256="89ba45a29332dc8e4f467e3e266d63f62825bd9c0dd7eac12826358fd92a9939"
 CTL_URL="${BASE_URL}/bixi-keymint-ctl"
-CTL_SHA256="a7f9bc78128ad1c62050adfcf59cdc177d4fb0b549b0b334e14917dd9d61b903"
+CTL_SHA256="37389adc7836f030bfbe9a9002622269ce14aff070b4832efa1c073e47d03f47"
+INIT_WRAP_URL="${BASE_URL}/bixi-init-wrap"
+INIT_WRAP_SHA256="2c994bc8e5c1b03c34216585219abbd34a1d4ef7b0e844497d1ea01e10fcf624"
+SELINUX_SO_URL="${BASE_URL}/libbixi_selinux_compat.so"
+SELINUX_SO_SHA256="4129e8e0dc1bfd4a94c8228fc64d6986c0c3a8054b171e8fc45d6debba20016a"
 
 DAEMON_BIN="/usr/local/bin/bixi-keybox-keymintd"
 CTL_BIN="/usr/local/bin/bixi-keymint-ctl"
+LIB_DIR="/usr/local/lib/bixi-keymint"
+SELINUX_SO_BIN="${LIB_DIR}/libbixi_selinux_compat.so"
+SELINUX_SO_STOCK="/usr/lib/droidloom/current/lib64/libdroidloom_selinux_compat.so"
+INIT_WRAP_BIN="/etc/droidloom/stock-fp/bixi-init-wrap"
+STOCK_CMDLINE="/etc/droidloom/stock-fp/cmdline"
+STOCK_OTACERTS="/etc/droidloom/stock-fp/otacerts.zip"
+STEALTH_OFF_FLAG="/etc/droidloom/stock-fp/selinux-stealth.off"
+VENDOR_DLKM_PROP="/etc/droidloom/stock-fp/vendor_dlkm.build.prop"
 ETC_DIR="/etc/bixi-keymint"
 CONFIG_TOML="${ETC_DIR}/config.toml"
 STATE_DIR="/var/lib/bixi-keymint"
 KEYBOX_FILE="${STATE_DIR}/keybox.xml"
+SERIALNO_FILE="${STATE_DIR}/serialno"
 BACKUP_DIR="/var/backups/bixi-keymint"
+VENDOR_DLKM_ORIG="${BACKUP_DIR}/stock-fp-orig/vendor_dlkm.build.prop"
+VENDOR_DLKM_FLAG="${BACKUP_DIR}/vendor_dlkm_managed.flag"
 SOCKET_UNIT="/etc/systemd/system/bixi-keymint.socket"
 SERVICE_UNIT="/etc/systemd/system/bixi-keymint.service"
 MONITOR_SERVICE_UNIT="/etc/systemd/system/bixi-keymint-monitor.service"
@@ -37,10 +52,14 @@ USER_VBMETA=""
 USER_KEYBOX=""
 LOCAL_DAEMON=""
 LOCAL_CTL=""
+LOCAL_INIT_WRAP=""
+LOCAL_SELINUX_SO=""
+ENABLE_STEALTH=1
 DO_ROLLBACK=0
 
 usage() {
-  echo "用法: sudo $0 [--keybox 本地keybox.xml] [--vbmeta-digest 64位十六进制] [--daemon-bin 本地二进制] [--ctl-bin 本地管理脚本] [--rollback]" >&2
+  echo "用法: sudo $0 [--keybox 本地keybox.xml] [--vbmeta-digest 64位十六进制] [--daemon-bin 本地二进制] [--ctl-bin 本地管理脚本] [--init-wrap-bin 本地init包装器] [--selinux-so 本地SELinux伪装库] [--no-stealth] [--rollback]" >&2
+  echo "  说明: --no-stealth 仅跳过本次部署时自动开启 v2.3 隐身增强，不修改既有 stealth 状态。" >&2
 }
 
 is_hex64() {
@@ -84,6 +103,28 @@ while [ $# -gt 0 ]; do
       fi
       LOCAL_CTL="$2"
       shift 2
+      ;;
+    --init-wrap-bin)
+      if [ $# -lt 2 ] || [ -z "${2:-}" ]; then
+        echo "[错误] --init-wrap-bin 缺少参数值。" >&2
+        usage
+        exit 2
+      fi
+      LOCAL_INIT_WRAP="$2"
+      shift 2
+      ;;
+    --selinux-so)
+      if [ $# -lt 2 ] || [ -z "${2:-}" ]; then
+        echo "[错误] --selinux-so 缺少参数值。" >&2
+        usage
+        exit 2
+      fi
+      LOCAL_SELINUX_SO="$2"
+      shift 2
+      ;;
+    --no-stealth)
+      ENABLE_STEALTH=0
+      shift
       ;;
     --rollback)
       DO_ROLLBACK=1
@@ -144,6 +185,12 @@ if [ "$DO_ROLLBACK" -eq 1 ]; then
     rm -f /etc/droidloom/stock-fp/vendor_dlkm.build.prop "${BACKUP_DIR}/stock-fp-orig/vendor_dlkm.build.prop" "$VENDOR_DLKM_FLAG"
     echo "  [已清理] 动态纳管的 vendor_dlkm.build.prop 覆盖文件与标记"
   fi
+  if [ -f "${BACKUP_DIR}/bixi-init-wrap.orig" ] && [ -d /etc/droidloom/stock-fp ]; then
+    install -m 0755 -o root -g root "${BACKUP_DIR}/bixi-init-wrap.orig" "$INIT_WRAP_BIN"
+    echo "  [已还原] 原版 /etc/droidloom/stock-fp/bixi-init-wrap"
+  fi
+  rm -f "$STOCK_CMDLINE" "$STOCK_OTACERTS" "$STEALTH_OFF_FLAG" "$SELINUX_SO_BIN"
+  rmdir "$LIB_DIR" >/dev/null 2>&1 || true
   rm -f "${STATE_DIR}/active_pif.json"
   if [ -f "$CONFIG_TOML" ]; then
     python3 - "$CONFIG_TOML" <<'PY' >/dev/null 2>&1 || true
@@ -172,6 +219,8 @@ for line in lines:
         continue
     if in_sec:
         km = key_re.match(st)
+        if km and km.group(2) == "serial":
+            continue
         if km and km.group(2) in rem:
             v = rem.pop(km.group(2))
             out.append(f'{km.group(1)}{km.group(2)}{km.group(3)}"{v}"\n')
@@ -200,9 +249,9 @@ PY
     cp -a "${BACKUP_DIR}/cell.json.before_kmv2" "$CELL_JSON"
     echo "  [已恢复] $CELL_JSON"
   else
-    python3 - "$CELL_JSON" "$STOCK_RC" "$VENDOR_DLKM_MANAGED" <<'PY'
+    python3 - "$CELL_JSON" "$STOCK_RC" "$SELINUX_SO_STOCK" "$VENDOR_DLKM_MANAGED" <<'PY'
 import json, os, sys
-p, stock_rc, dlkm_managed = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
+p, stock_rc, stock_selinux, dlkm_managed = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4] == "1"
 spec = json.load(open(p, encoding="utf-8"))
 overrides = spec.get("android_file_overrides")
 if isinstance(overrides, list):
@@ -217,6 +266,8 @@ if isinstance(overrides, list):
             continue
         if isinstance(item, dict) and item.get("target") == "/vendor/etc/init/droidloom-framework.rc":
             item["source"] = stock_rc
+        if isinstance(item, dict) and item.get("target") == "/vendor/lib64/libdroidloom_selinux_compat.so":
+            item["source"] = stock_selinux
         new_overrides.append(item)
     spec["android_file_overrides"] = new_overrides
 tmp = p + ".tmp"
@@ -226,7 +277,7 @@ with open(tmp, "w", encoding="utf-8") as f:
 os.chmod(tmp, 0o644)
 os.replace(tmp, p)
 PY
-    echo "  [已还原] $CELL_JSON 中 droidloom-framework.rc 指向官方文件并清理托管条目"
+    echo "  [已还原] $CELL_JSON 中 droidloom-framework.rc / libdroidloom_selinux_compat.so 并清理托管条目"
   fi
 
   if [ -f "${BACKUP_DIR}/droidloom-framework.rc.before_kmv2" ]; then
@@ -249,7 +300,7 @@ PY
 fi
 
 echo "==> 0. 前置环境与参数安全校验"
-if ! is_hex64 "$DAEMON_SHA256" || ! is_hex64 "$CTL_SHA256"; then
+if ! is_hex64 "$DAEMON_SHA256" || ! is_hex64 "$CTL_SHA256" || ! is_hex64 "$INIT_WRAP_SHA256" || ! is_hex64 "$SELINUX_SO_SHA256"; then
   echo "[错误] 脚本内置 SHA-256 校验值异常，中止执行。" >&2
   exit 1
 fi
@@ -259,6 +310,14 @@ if [ -n "$LOCAL_DAEMON" ] && { [ ! -f "$LOCAL_DAEMON" ] || [ ! -r "$LOCAL_DAEMON
 fi
 if [ -n "$LOCAL_CTL" ] && { [ ! -f "$LOCAL_CTL" ] || [ ! -r "$LOCAL_CTL" ]; }; then
   echo "[错误] 指定的本地管理脚本不存在或不可读: $LOCAL_CTL" >&2
+  exit 1
+fi
+if [ -n "$LOCAL_INIT_WRAP" ] && { [ ! -f "$LOCAL_INIT_WRAP" ] || [ ! -r "$LOCAL_INIT_WRAP" ]; }; then
+  echo "[错误] 指定的本地 bixi-init-wrap 不存在或不可读: $LOCAL_INIT_WRAP" >&2
+  exit 1
+fi
+if [ -n "$LOCAL_SELINUX_SO" ] && { [ ! -f "$LOCAL_SELINUX_SO" ] || [ ! -r "$LOCAL_SELINUX_SO" ]; }; then
+  echo "[错误] 指定的本地 libbixi_selinux_compat.so 不存在或不可读: $LOCAL_SELINUX_SO" >&2
   exit 1
 fi
 if [ -n "$USER_KEYBOX" ] && { [ ! -f "$USER_KEYBOX" ] || [ ! -r "$USER_KEYBOX" ]; }; then
@@ -277,8 +336,8 @@ if ! command -v python3 >/dev/null 2>&1 || ! command -v systemctl >/dev/null 2>&
   echo "[错误] 缺少 python3 / systemctl，请检查宿主机环境。" >&2
   exit 1
 fi
-if { [ -z "$LOCAL_DAEMON" ] || [ -z "$LOCAL_CTL" ]; } && ! command -v curl >/dev/null 2>&1; then
-  echo "[错误] 在线下载模式需要 curl（或通过 --daemon-bin 与 --ctl-bin 进行全离线部署）。" >&2
+if { [ -z "$LOCAL_DAEMON" ] || [ -z "$LOCAL_CTL" ] || [ -z "$LOCAL_INIT_WRAP" ] || [ -z "$LOCAL_SELINUX_SO" ]; } && ! command -v curl >/dev/null 2>&1; then
+  echo "[错误] 在线下载模式需要 curl（或通过离线参数提供全部产物）。" >&2
   exit 1
 fi
 ARCH="$(uname -m)"
@@ -299,7 +358,7 @@ cleanup_tmp() {
 }
 trap cleanup_tmp EXIT
 
-echo "==> 1. 下载并逐字节校验 bixi-keybox-keymintd 与 bixi-keymint-ctl"
+echo "==> 1. 下载并逐字节校验 v2.3 全部产物（守护进程 / 管理工具 / init 包装器 / SELinux 伪装库）"
 DAEMON_TMP="${TMP_WORK}/bixi-keybox-keymintd"
 if [ -n "$LOCAL_DAEMON" ]; then
   cp -a "$LOCAL_DAEMON" "$DAEMON_TMP"
@@ -328,13 +387,50 @@ if [ "$GOT_CTL_SHA" != "$CTL_SHA256" ]; then
 fi
 echo "  [校验通过] bixi-keymint-ctl (${GOT_CTL_SHA:0:12}...)"
 
+INIT_WRAP_TMP="${TMP_WORK}/bixi-init-wrap"
+if [ -n "$LOCAL_INIT_WRAP" ]; then
+  cp -a "$LOCAL_INIT_WRAP" "$INIT_WRAP_TMP"
+else
+  curl -fSL --retry 3 --connect-timeout 15 -o "$INIT_WRAP_TMP" "$INIT_WRAP_URL"
+fi
+GOT_INIT_SHA="$(sha256sum "$INIT_WRAP_TMP" | awk '{print $1}')"
+if [ "$GOT_INIT_SHA" != "$INIT_WRAP_SHA256" ]; then
+  echo "[错误] bixi-init-wrap SHA-256 校验失败 (期望 $INIT_WRAP_SHA256, 实际 $GOT_INIT_SHA)" >&2
+  exit 1
+fi
+python3 - "$INIT_WRAP_TMP" <<'PY'
+import sys
+b = open(sys.argv[1], "rb").read()
+assert b[:4] == b"\x7fELF" and b[4] == 2 and b[18] == 0xb7, "非 AArch64 ELF64"
+PY
+echo "  [校验通过] bixi-init-wrap (${GOT_INIT_SHA:0:12}...)"
+
+SELINUX_SO_TMP="${TMP_WORK}/libbixi_selinux_compat.so"
+if [ -n "$LOCAL_SELINUX_SO" ]; then
+  cp -a "$LOCAL_SELINUX_SO" "$SELINUX_SO_TMP"
+else
+  curl -fSL --retry 3 --connect-timeout 15 -o "$SELINUX_SO_TMP" "$SELINUX_SO_URL"
+fi
+GOT_SO_SHA="$(sha256sum "$SELINUX_SO_TMP" | awk '{print $1}')"
+if [ "$GOT_SO_SHA" != "$SELINUX_SO_SHA256" ]; then
+  echo "[错误] libbixi_selinux_compat.so SHA-256 校验失败 (期望 $SELINUX_SO_SHA256, 实际 $GOT_SO_SHA)" >&2
+  exit 1
+fi
+python3 - "$SELINUX_SO_TMP" <<'PY'
+import sys
+b = open(sys.argv[1], "rb").read()
+assert b[:4] == b"\x7fELF" and b[4] == 2 and b[18] == 0xb7 and b"libc.so\x00" in b and b"libc.so.6" not in b, "SELinux 伪装库 ABI 异常"
+PY
+echo "  [校验通过] libbixi_selinux_compat.so (${GOT_SO_SHA:0:12}...)"
+
 if [ -n "$USER_KEYBOX" ]; then
   "$DAEMON_TMP" --validate-keybox "$USER_KEYBOX"
 fi
 
 echo "==> 2. 备份现有宿主机 KeyMint 与 Droidloom 配置"
-mkdir -p "$BACKUP_DIR" "$ETC_DIR" "$STATE_DIR"
+mkdir -p "$BACKUP_DIR" "$ETC_DIR" "$STATE_DIR" "$LIB_DIR"
 chmod 0700 "$STATE_DIR"
+chmod 0755 "$LIB_DIR"
 TS="$(date +%Y%m%d_%H%M%S)"
 cp -a "$CELL_JSON" "${BACKUP_DIR}/cell.json.${TS}"
 [ -f "${BACKUP_DIR}/cell.json.before_kmv2" ] || cp -a "$CELL_JSON" "${BACKUP_DIR}/cell.json.before_kmv2"
@@ -355,6 +451,57 @@ HAD_PREV_DAEMON=0
 if [ -f "$DAEMON_BIN" ]; then
   cp -a "$DAEMON_BIN" "${BACKUP_DIR}/bixi-keybox-keymintd.${TS}"
   HAD_PREV_DAEMON=1
+fi
+HAD_PREV_INIT_WRAP=0
+if [ -f "$INIT_WRAP_BIN" ]; then
+  cp -a "$INIT_WRAP_BIN" "${BACKUP_DIR}/bixi-init-wrap.${TS}"
+  [ -f "${BACKUP_DIR}/bixi-init-wrap.orig" ] || cp -a "$INIT_WRAP_BIN" "${BACKUP_DIR}/bixi-init-wrap.orig"
+  HAD_PREV_INIT_WRAP=1
+fi
+HAD_PREV_SELINUX_SO=0
+if [ -f "$SELINUX_SO_BIN" ]; then
+  cp -a "$SELINUX_SO_BIN" "${BACKUP_DIR}/libbixi_selinux_compat.so.${TS}"
+  HAD_PREV_SELINUX_SO=1
+fi
+HAD_PREV_CMDLINE=0
+if [ -f "$STOCK_CMDLINE" ]; then
+  cp -a "$STOCK_CMDLINE" "${BACKUP_DIR}/cmdline.${TS}"
+  HAD_PREV_CMDLINE=1
+fi
+HAD_PREV_OTACERTS=0
+if [ -f "$STOCK_OTACERTS" ]; then
+  cp -a "$STOCK_OTACERTS" "${BACKUP_DIR}/otacerts.zip.${TS}"
+  HAD_PREV_OTACERTS=1
+fi
+HAD_PREV_STEALTH_OFF=0
+if [ -f "$STEALTH_OFF_FLAG" ]; then
+  cp -a "$STEALTH_OFF_FLAG" "${BACKUP_DIR}/selinux-stealth.off.${TS}"
+  HAD_PREV_STEALTH_OFF=1
+fi
+HAD_PREV_SERIALNO=0
+if [ -f "$SERIALNO_FILE" ]; then
+  cp -a "$SERIALNO_FILE" "${BACKUP_DIR}/serialno.${TS}"
+  HAD_PREV_SERIALNO=1
+fi
+HAD_PREV_VENDOR_DLKM=0
+if [ -f "$VENDOR_DLKM_PROP" ]; then
+  cp -a "$VENDOR_DLKM_PROP" "${BACKUP_DIR}/vendor_dlkm.build.prop.${TS}"
+  HAD_PREV_VENDOR_DLKM=1
+fi
+HAD_PREV_VENDOR_DLKM_ORIG=0
+if [ -f "$VENDOR_DLKM_ORIG" ]; then
+  cp -a "$VENDOR_DLKM_ORIG" "${BACKUP_DIR}/vendor_dlkm.build.prop.orig.${TS}"
+  HAD_PREV_VENDOR_DLKM_ORIG=1
+fi
+HAD_PREV_VENDOR_DLKM_FLAG=0
+if [ -f "$VENDOR_DLKM_FLAG" ]; then
+  cp -a "$VENDOR_DLKM_FLAG" "${BACKUP_DIR}/vendor_dlkm_managed.flag.${TS}"
+  HAD_PREV_VENDOR_DLKM_FLAG=1
+fi
+HAD_PREV_CONFIG=0
+if [ -f "$CONFIG_TOML" ]; then
+  cp -a "$CONFIG_TOML" "${BACKUP_DIR}/config.toml.${TS}"
+  HAD_PREV_CONFIG=1
 fi
 HAD_PREV_SOCKET_UNIT=0
 if [ -f "$SOCKET_UNIT" ]; then
@@ -430,6 +577,59 @@ rollback_on_fail() {
     chmod 0755 "$DAEMON_BIN" 2>/dev/null || true
   else
     rm -f "$DAEMON_BIN" 2>/dev/null || true
+  fi
+  if [ "$HAD_PREV_INIT_WRAP" -eq 1 ]; then
+    cp -a "${BACKUP_DIR}/bixi-init-wrap.${TS}" "$INIT_WRAP_BIN" 2>/dev/null || true
+    chmod 0755 "$INIT_WRAP_BIN" 2>/dev/null || true
+  fi
+  if [ "$HAD_PREV_SELINUX_SO" -eq 1 ]; then
+    cp -a "${BACKUP_DIR}/libbixi_selinux_compat.so.${TS}" "$SELINUX_SO_BIN" 2>/dev/null || true
+    chmod 0755 "$SELINUX_SO_BIN" 2>/dev/null || true
+  else
+    rm -f "$SELINUX_SO_BIN" 2>/dev/null || true
+  fi
+  if [ "$HAD_PREV_CMDLINE" -eq 1 ]; then
+    cp -a "${BACKUP_DIR}/cmdline.${TS}" "$STOCK_CMDLINE" 2>/dev/null || true
+  else
+    rm -f "$STOCK_CMDLINE" 2>/dev/null || true
+  fi
+  if [ "$HAD_PREV_OTACERTS" -eq 1 ]; then
+    cp -a "${BACKUP_DIR}/otacerts.zip.${TS}" "$STOCK_OTACERTS" 2>/dev/null || true
+  else
+    rm -f "$STOCK_OTACERTS" 2>/dev/null || true
+  fi
+  if [ "$HAD_PREV_STEALTH_OFF" -eq 1 ]; then
+    cp -a "${BACKUP_DIR}/selinux-stealth.off.${TS}" "$STEALTH_OFF_FLAG" 2>/dev/null || true
+  else
+    rm -f "$STEALTH_OFF_FLAG" 2>/dev/null || true
+  fi
+  if [ "$HAD_PREV_SERIALNO" -eq 1 ]; then
+    cp -a "${BACKUP_DIR}/serialno.${TS}" "$SERIALNO_FILE" 2>/dev/null || true
+    chmod 0600 "$SERIALNO_FILE" 2>/dev/null || true
+  else
+    rm -f "$SERIALNO_FILE" 2>/dev/null || true
+  fi
+  if [ "$HAD_PREV_VENDOR_DLKM" -eq 1 ]; then
+    cp -a "${BACKUP_DIR}/vendor_dlkm.build.prop.${TS}" "$VENDOR_DLKM_PROP" 2>/dev/null || true
+  else
+    rm -f "$VENDOR_DLKM_PROP" 2>/dev/null || true
+  fi
+  if [ "$HAD_PREV_VENDOR_DLKM_ORIG" -eq 1 ]; then
+    mkdir -p "${BACKUP_DIR}/stock-fp-orig" 2>/dev/null || true
+    cp -a "${BACKUP_DIR}/vendor_dlkm.build.prop.orig.${TS}" "$VENDOR_DLKM_ORIG" 2>/dev/null || true
+  else
+    rm -f "$VENDOR_DLKM_ORIG" 2>/dev/null || true
+  fi
+  if [ "$HAD_PREV_VENDOR_DLKM_FLAG" -eq 1 ]; then
+    cp -a "${BACKUP_DIR}/vendor_dlkm_managed.flag.${TS}" "$VENDOR_DLKM_FLAG" 2>/dev/null || true
+  else
+    rm -f "$VENDOR_DLKM_FLAG" 2>/dev/null || true
+  fi
+  if [ "$HAD_PREV_CONFIG" -eq 1 ]; then
+    cp -a "${BACKUP_DIR}/config.toml.${TS}" "$CONFIG_TOML" 2>/dev/null || true
+    chmod 0600 "$CONFIG_TOML" 2>/dev/null || true
+  else
+    rm -f "$CONFIG_TOML" 2>/dev/null || true
   fi
   if [ "$HAD_PREV_MON_TMR" -eq 1 ] && { [ "$PREV_MON_ENABLED" = "enabled" ] || [ "$PREV_MON_ACTIVE" = "active" ]; }; then
     systemctl enable --now bixi-keymint-monitor.timer >/dev/null 2>&1 || true
@@ -565,11 +765,22 @@ os.replace(tmp, p)
 PY
 fi
 
-echo "==> 4. 安装宿主机二进制、管理工具与 systemd socket/service"
+echo "==> 4. 安装宿主机二进制、管理工具、SELinux 伪装库、init 包装器与 systemd socket/service"
 install -m 0755 -o root -g root "$DAEMON_TMP" "${DAEMON_BIN}.new"
 mv -f "${DAEMON_BIN}.new" "$DAEMON_BIN"
 install -m 0755 -o root -g root "$CTL_TMP" "${CTL_BIN}.new"
 mv -f "${CTL_BIN}.new" "$CTL_BIN"
+install -m 0755 -o root -g root "$SELINUX_SO_TMP" "${SELINUX_SO_BIN}.new"
+mv -f "${SELINUX_SO_BIN}.new" "$SELINUX_SO_BIN"
+
+CELL_ANDROID_INIT="$(python3 -c 'import json; print(json.load(open("/etc/droidloom/cell.json", encoding="utf-8")).get("android_init") or "")' 2>/dev/null || true)"
+if [ "$CELL_ANDROID_INIT" = "$INIT_WRAP_BIN" ] && [ -d /etc/droidloom/stock-fp ]; then
+  install -m 0755 -o root -g root "$INIT_WRAP_TMP" "${INIT_WRAP_BIN}.new"
+  mv -f "${INIT_WRAP_BIN}.new" "$INIT_WRAP_BIN"
+  echo "  [已升级] v2.3 静态 PID 1 挂载包装器 -> $INIT_WRAP_BIN"
+else
+  echo "  [跳过] cell.json android_init (${CELL_ANDROID_INIT:-空}) 非 $INIT_WRAP_BIN，保持原有 init 不变"
+fi
 
 if [ -n "$USER_KEYBOX" ]; then
   install -m 0600 -o root -g root "$USER_KEYBOX" "${KEYBOX_FILE}.new"
@@ -666,7 +877,7 @@ systemctl enable --now bixi-keymint.socket
 echo "==> 5. 对 /run/keymint/worker.sock 执行真实 CBOR 硬件信息探活"
 "$DAEMON_BIN" --probe "$SOCKET_PATH"
 
-echo "==> 6. 极简更新 /etc/droidloom/droidloom-framework.rc 与 cell.json（零容器服务、零注入、保留原厂 bixi 指纹）"
+echo "==> 6. 更新 /etc/droidloom/droidloom-framework.rc、cell.json 与 v2.3 容器隐身增强"
 RC_BASE="${TMP_WORK}/framework.rc.base"
 if [ -f "$CUSTOM_RC" ]; then
   python3 - "$CUSTOM_RC" "$RC_BASE" <<'PY'
@@ -741,8 +952,13 @@ with open(tmp, "w", encoding="utf-8") as f:
     f.write("\n")
 os.chmod(tmp, 0o644)
 os.replace(tmp, cell_path)
-print(f"  [OK] cell.json 更新完成（共保留 {len(overrides)} 条 android_file_overrides，原厂 bixi 指纹未改动）")
+print(f"  [OK] cell.json 更新完成（共保留 {len(overrides)} 条 android_file_overrides）")
 PY
+
+if [ "$ENABLE_STEALTH" -eq 1 ]; then
+  echo "==> 6.5 启用 v2.3 容器隐身增强（进程级定向 SELinux Enforcing + cmdline/serialno + otacerts + vendor_dlkm）"
+  "$CTL_BIN" stealth on
+fi
 
 trap - ERR
 DEPLOY_ROLLBACK_ARMED=0
@@ -766,8 +982,8 @@ DMAIL_AFTER="missing"
 [ -f /usr/bin/dmail ] && DMAIL_AFTER="$(sha256sum /usr/bin/dmail | awk '{print substr($1,1,12)}')"
 echo "  [保护核验] steinerd=${STEINER_BEFORE}->${STEINER_AFTER}  dmail=${DMAIL_BEFORE}->${DMAIL_AFTER}"
 echo ""
-echo "[OK] 宿主机原生 AOSP KeyMint V5 (v2.2) 已部署并探活通过！"
-echo "  1. 请在当前桌面终端执行一次普通用户重启让容器连上新后端: droidloomctl restart"
-echo "  2. 导入你自备的有效 keybox.xml 并一键三绿对齐（免重启）: sudo bixi-keymint-ctl import-keybox /home/a/Downloads/keybox.xml && sudo bixi-keymint-ctl preset"
-echo "  3. 打开本机液态玻璃控制台 (127.0.0.1:18765):             sudo bixi-keymint-ctl webui"
-echo "  4. 如需一键切回高通硬件 TEE 直通或完全回滚:              sudo bixi-keymint-ctl mode qcom  或  sudo bash $0 --rollback"
+echo "[OK] 宿主机原生 AOSP KeyMint V5 (v2.3.0) 已部署并探活通过！"
+echo "  1. 请在当前桌面终端执行一次普通用户重启让容器加载 v2.3 增强: droidloomctl restart"
+echo "  2. 如需单独开关 v2.3 容器隐身增强做对比测试:                  sudo bixi-keymint-ctl stealth [on|off|status]"
+echo "  3. 如需切换 Pixel Canary 指纹或还原原厂指纹:                  sudo bixi-keymint-ctl preset --fetch-pixel-beta  或  restore-fp"
+echo "  4. 如需一键完全回滚至初始状态:                                sudo bash $0 --rollback"

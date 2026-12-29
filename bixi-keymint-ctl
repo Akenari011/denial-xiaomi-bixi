@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Xiaomi MIX Flip 2 (bixi) 宿主机原生 AOSP KeyMint V5 管理工具 (bixi-keymint-ctl v2.2)
+"""Xiaomi MIX Flip 2 (bixi) 宿主机原生 AOSP KeyMint V5 管理工具 (bixi-keymint-ctl v2.3)
 
 零容器侵入、零 ptrace、零内核 SELinux 依赖，直接通过 Droidloom 官方
 `/run/keymint/worker.sock` 通道管理宿主机 KeyMint V5 守护进程：
-- status           查看运行模式、CBOR 探活、Keybox 剩余天数/吊销状态、巡检状态与容器属性
-- preset           一键三绿预设（保留原厂 bixi 指纹或应用本地 PIF / Google 官方 Pixel Beta + 对齐补丁 + 刷新缓存）
+- status           查看运行模式、CBOR 探活、Keybox 剩余天数/吊销状态、容器隐身增强与容器属性
+- stealth          管理 v2.3 容器隐身增强（进程级定向 SELinux Enforcing、cmdline/serialno 净化与 otacerts 替换）
+- preset           一键三绿预设（保留原厂 bixi 指纹或应用本地 PIF / Google 官方 Pixel Canary + 对齐补丁 + 刷新缓存）
 - align-patch      一键对齐宿主机 KeyMint 安全补丁日期与容器当前系统补丁日期
 - restore-fp       一键无损还原原厂 Xiaomi MIX Flip 2 (bixi) 容器指纹与宿主机 Attestation IDs
 - import-keybox    严格校验私钥配对、有效期与 Google 吊销名单并免重启热加载 keybox.xml
@@ -42,6 +43,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+import zipfile
 from pathlib import Path
 
 CELL_JSON = Path("/etc/droidloom/cell.json")
@@ -55,11 +57,20 @@ STATUS_JSON_PATH = STATE_DIR / "google_attestation_status.json"
 MONITOR_STATE_PATH = STATE_DIR / "monitor_state.json"
 HISTORY_LOG_PATH = STATE_DIR / "history.log"
 ACTIVE_PIF_PATH = STATE_DIR / "active_pif.json"
+SERIALNO_PATH = STATE_DIR / "serialno"
 BACKUP_DIR = Path("/var/backups/bixi-keymint")
 KEYBOX_BACKUP_DIR = BACKUP_DIR / "keyboxes"
 STOCK_FP_ORIG_DIR = BACKUP_DIR / "stock-fp-orig"
 VENDOR_DLKM_FLAG = BACKUP_DIR / "vendor_dlkm_managed.flag"
 VENDOR_DLKM_TARGET = "/vendor/vendor_dlkm/etc/build.prop"
+SELINUX_COMPAT_TARGET = "/vendor/lib64/libdroidloom_selinux_compat.so"
+SELINUX_COMPAT_STOCK = Path("/usr/lib/droidloom/current/lib64/libdroidloom_selinux_compat.so")
+SELINUX_COMPAT_CUSTOM = Path("/usr/local/lib/bixi-keymint/libbixi_selinux_compat.so")
+INIT_WRAP_PATH = STOCK_FP_DIR / "bixi-init-wrap"
+INIT_WRAP_BACKUP = BACKUP_DIR / "bixi-init-wrap.orig"
+STOCK_CMDLINE_PATH = STOCK_FP_DIR / "cmdline"
+STOCK_OTACERTS_PATH = STOCK_FP_DIR / "otacerts.zip"
+STEALTH_OFF_FLAG = STOCK_FP_DIR / "selinux-stealth.off"
 DAEMON_BIN = Path("/usr/local/bin/bixi-keybox-keymintd")
 SOCKET_PATH = Path("/run/keymint/worker.sock")
 
@@ -971,6 +982,30 @@ def update_toml_section_keys(text: str, section: str, updates: dict[str, str]) -
     return result
 
 
+def remove_toml_section_keys(text: str, section: str, keys: set[str]) -> str:
+    lines = text.splitlines(keepends=True)
+    header_re = re.compile(r"^[ \t]*(\[\[?)([A-Za-z0-9_.-]+)(\]\]?)[ \t]*(?:#.*)?$")
+    key_re = re.compile(r"^([ \t]*)([A-Za-z0-9_-]+)([ \t]*=[ \t]*)(.*)$")
+    out: list[str] = []
+    in_sec = False
+    for line in lines:
+        stripped = line.rstrip("\r\n")
+        hm = header_re.match(stripped)
+        if hm:
+            is_table = hm.group(1) == "[" and hm.group(3) == "]"
+            in_sec = is_table and (hm.group(2) == section)
+            out.append(line)
+            continue
+        if in_sec:
+            km = key_re.match(stripped)
+            if km and km.group(2) in keys:
+                continue
+        out.append(line)
+    result = "".join(out)
+    tomllib.loads(result)
+    return result
+
+
 def validate_patch_date(value: str, allow_auto: bool = True) -> str:
     value = value.strip()
     if value == "auto":
@@ -1626,38 +1661,80 @@ def _remove_managed_vendor_dlkm_override() -> bool:
     return changed
 
 
-def _ensure_vendor_dlkm_stock_fp() -> bool:
-    """若容器存在常规文件 /vendor/vendor_dlkm/etc/build.prop 且未纳入 stock-fp，安全纳管以消除 droidloom_bixi 残留；若已托管但磁盘缺失则自愈。"""
-    if not STOCK_FP_DIR.is_dir() or not CELL_JSON.is_file():
+def _is_init_wrap_v23() -> bool:
+    if not INIT_WRAP_PATH.is_file():
         return False
     try:
-        spec = json.loads(CELL_JSON.read_text(encoding="utf-8"))
-    except Exception:
+        raw = INIT_WRAP_PATH.read_bytes()
+    except OSError:
         return False
-    overrides = spec.get("android_file_overrides")
-    if not isinstance(overrides, list):
+    return (
+        raw[:4] == b"\x7fELF"
+        and b"/droidloom/stock-fp/vendor_dlkm.build.prop" in raw
+        and b"/droidloom/stock-fp/cmdline" in raw
+    )
+
+
+def _remove_cell_vendor_dlkm_entry() -> bool:
+    """仅从 cell.json 移除由旧版写入的 vendor_dlkm 覆盖条目（保留磁盘文件供 bixi-init-wrap 直接挂载）。"""
+    if not CELL_JSON.is_file():
+        return False
+    live_dst = STOCK_FP_DIR / "vendor_dlkm.build.prop"
+    try:
+        spec = json.loads(CELL_JSON.read_text(encoding="utf-8"))
+        overrides = spec.get("android_file_overrides")
+        if isinstance(overrides, list):
+            new_overrides = [
+                item
+                for item in overrides
+                if not (
+                    isinstance(item, dict)
+                    and item.get("target") == VENDOR_DLKM_TARGET
+                    and item.get("source") == str(live_dst)
+                )
+            ]
+            if len(new_overrides) != len(overrides):
+                spec["android_file_overrides"] = new_overrides
+                atomic_write(
+                    CELL_JSON,
+                    (json.dumps(spec, indent=2, ensure_ascii=False) + "\n").encode("utf-8"),
+                    0o644,
+                    0,
+                    0,
+                )
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def _ensure_vendor_dlkm_stock_fp() -> bool:
+    """准备 /etc/droidloom/stock-fp/vendor_dlkm.build.prop 供 v2.3 bixi-init-wrap 在 app_properties 之后强盖。"""
+    if not STOCK_FP_DIR.is_dir():
         return False
     live_dst = STOCK_FP_DIR / "vendor_dlkm.build.prop"
     orig_dst = STOCK_FP_ORIG_DIR / "vendor_dlkm.build.prop"
-    existing = [x for x in overrides if isinstance(x, dict) and x.get("target") == VENDOR_DLKM_TARGET]
-    if existing:
-        # 防止 cell.json 中指向 live_dst 的托管条目出现悬空 source 导致容器启动失败
-        if any(x.get("source") == str(live_dst) for x in existing) and not live_dst.is_file():
-            if orig_dst.is_file():
-                atomic_write(live_dst, orig_dst.read_bytes(), 0o644, 0, 0)
-                return True
-            raw_heal = _read_container_vendor_dlkm_prop()
-            if raw_heal:
-                STOCK_FP_ORIG_DIR.mkdir(parents=True, exist_ok=True)
-                os.chmod(STOCK_FP_ORIG_DIR, 0o700)
-                atomic_write(orig_dst, raw_heal, 0o644, 0, 0)
-                atomic_write(live_dst, raw_heal, 0o644, 0, 0)
-                return True
-            # 既无备份又无法从容器读取，则原子剔除悬空条目防止容器无法启动
-            _remove_managed_vendor_dlkm_override()
-        return False
+    wrap_v23 = _is_init_wrap_v23()
+    if wrap_v23:
+        # v2.3 bixi-init-wrap 在 PID 1 挂载 vendor_dlkm，清理旧版 cell.json 冗余条目避免重复挂载或悬空
+        _remove_cell_vendor_dlkm_entry()
+
+    if live_dst.is_file():
+        if not VENDOR_DLKM_FLAG.is_file():
+            BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+            atomic_write(VENDOR_DLKM_FLAG, b"managed_by=bixi-keymint-ctl\n", 0o600, 0, 0)
+        return True
+
+    if orig_dst.is_file():
+        atomic_write(live_dst, orig_dst.read_bytes(), 0o644, 0, 0)
+        BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+        atomic_write(VENDOR_DLKM_FLAG, b"managed_by=bixi-keymint-ctl\n", 0o600, 0, 0)
+        return True
+
     raw = _read_container_vendor_dlkm_prop()
     if not raw:
+        if not wrap_v23:
+            _remove_managed_vendor_dlkm_override()
         return False
     STOCK_FP_ORIG_DIR.mkdir(parents=True, exist_ok=True)
     os.chmod(STOCK_FP_ORIG_DIR, 0o700)
@@ -1665,15 +1742,336 @@ def _ensure_vendor_dlkm_stock_fp() -> bool:
         atomic_write(orig_dst, raw, 0o644, 0, 0)
     atomic_write(live_dst, raw, 0o644, 0, 0)
     atomic_write(VENDOR_DLKM_FLAG, b"managed_by=bixi-keymint-ctl\n", 0o600, 0, 0)
-    overrides.append({"source": str(live_dst), "target": VENDOR_DLKM_TARGET})
-    atomic_write(
-        CELL_JSON,
-        (json.dumps(spec, indent=2, ensure_ascii=False) + "\n").encode("utf-8"),
-        0o644,
-        0,
-        0,
-    )
+    if not wrap_v23 and CELL_JSON.is_file():
+        try:
+            spec = json.loads(CELL_JSON.read_text(encoding="utf-8"))
+            overrides = spec.get("android_file_overrides")
+            if isinstance(overrides, list) and not any(
+                isinstance(x, dict) and x.get("target") == VENDOR_DLKM_TARGET for x in overrides
+            ):
+                overrides.append({"source": str(live_dst), "target": VENDOR_DLKM_TARGET})
+                atomic_write(
+                    CELL_JSON,
+                    (json.dumps(spec, indent=2, ensure_ascii=False) + "\n").encode("utf-8"),
+                    0o644,
+                    0,
+                    0,
+                )
+        except Exception:
+            pass
     return True
+
+
+def _ensure_stable_serialno() -> str:
+    """获取或派生稳定 8 位小写十六进制序列号（消除容器默认 androidboot.serialno=droidloom）。"""
+    if SERIALNO_PATH.is_file():
+        try:
+            val = SERIALNO_PATH.read_text(encoding="utf-8").strip().lower()
+            if re.fullmatch(r"[0-9a-f]{8,16}", val):
+                return val
+        except OSError:
+            pass
+    seed = ""
+    mid = Path("/etc/machine-id")
+    if mid.is_file():
+        try:
+            seed = mid.read_text(encoding="utf-8").strip()
+        except OSError:
+            seed = ""
+    if seed:
+        serial = hashlib.sha256(f"bixi-droidloom-serialno:{seed}".encode("utf-8")).hexdigest()[:8]
+    else:
+        serial = secrets.token_hex(4)
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(STATE_DIR, 0o700)
+    atomic_write(SERIALNO_PATH, (serial + "\n").encode("utf-8"), 0o600, 0, 0)
+    return serial
+
+
+def _write_clean_cmdline(serialno: str) -> Path:
+    """写入供 bixi-init-wrap bind-mount 到 /proc/cmdline 的净化启动参数（绝不写入 vbmeta/flash.locked）。"""
+    if not re.fullmatch(r"[0-9a-f]{8,16}", serialno):
+        raise ValueError(f"非法序列号格式: {serialno}")
+    STOCK_FP_DIR.mkdir(parents=True, exist_ok=True)
+    content = (
+        f"androidboot.hardware=droidloom "
+        f"androidboot.serialno={serialno} "
+        f"androidboot.selinux=enforcing "
+        f"androidboot.debuggable=0 "
+        f"androidboot.veritymode=enforcing "
+        f"androidboot.verifiedbootstate=green\n"
+    )
+    atomic_write(STOCK_CMDLINE_PATH, content.encode("utf-8"), 0o644, 0, 0)
+    return STOCK_CMDLINE_PATH
+
+
+def _is_valid_private_otacerts(path: Path) -> bool:
+    if not path.is_file():
+        return False
+    try:
+        with zipfile.ZipFile(path, "r") as zf:
+            names = zf.namelist()
+            if not names or any("testkey" in n.lower() for n in names):
+                return False
+            data = zf.read(names[0])
+            return b"BEGIN CERTIFICATE" in data and b"android@android.com" not in data
+    except Exception:
+        return False
+
+
+def _ensure_private_otacerts_zip() -> bool:
+    """生成不含 AOSP testkey 的私有自签证书 otacerts.zip（私钥直接输出到 /dev/null，全程零落盘）。"""
+    if _is_valid_private_otacerts(STOCK_OTACERTS_PATH):
+        return False
+    STOCK_FP_DIR.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="bixi-otacert-") as td:
+        crt_p = Path(td) / "releasekey.x509.pem"
+        zip_p = Path(td) / "otacerts.zip"
+        try:
+            rc = subprocess.run(
+                [
+                    "openssl",
+                    "req",
+                    "-x509",
+                    "-newkey",
+                    "rsa:2048",
+                    "-nodes",
+                    "-keyout",
+                    "/dev/null",
+                    "-out",
+                    str(crt_p),
+                    "-days",
+                    "3650",
+                    "-subj",
+                    "/C=US/ST=California/L=Mountain View/O=Google LLC/OU=Android/CN=Android Release",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+        except FileNotFoundError as exc:
+            raise RuntimeError("宿主机未安装 openssl，无法生成私有 otacerts.zip 证书") from exc
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError("调用 openssl 生成私有 otacerts.zip 证书超时") from exc
+        if rc.returncode != 0 or not crt_p.is_file():
+            raise RuntimeError(f"生成私有 otacerts.zip 证书失败: {(rc.stderr or rc.stdout).strip()}")
+        cert_bytes = crt_p.read_bytes()
+        with zipfile.ZipFile(zip_p, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("releasekey.x509.pem", cert_bytes)
+        atomic_write(STOCK_OTACERTS_PATH, zip_p.read_bytes(), 0o644, 0, 0)
+    return True
+
+
+def _read_cell_selinux_compat_source() -> str:
+    if not CELL_JSON.is_file():
+        return ""
+    try:
+        spec = json.loads(CELL_JSON.read_text(encoding="utf-8"))
+        for item in spec.get("android_file_overrides") or []:
+            if isinstance(item, dict) and item.get("target") == SELINUX_COMPAT_TARGET:
+                return str(item.get("source", ""))
+    except Exception:
+        pass
+    return ""
+
+
+def _is_stealth_enabled() -> bool:
+    """判断 cell.json 当前是否指向进程级定向 SELinux 伪装库且未设置关闭标记。"""
+    return (
+        _read_cell_selinux_compat_source() == str(SELINUX_COMPAT_CUSTOM)
+        and SELINUX_COMPAT_CUSTOM.is_file()
+        and not STEALTH_OFF_FLAG.exists()
+    )
+
+
+def _read_prop_kv(path: Path) -> dict[str, str]:
+    kv: dict[str, str] = {}
+    if not path.is_file():
+        return kv
+    try:
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            st = line.strip()
+            if not st or st.startswith("#") or "=" not in st:
+                continue
+            k, v = st.split("=", 1)
+            kv[k.strip()] = v.strip()
+    except OSError:
+        pass
+    return kv
+
+
+def _clean_vendor_dlkm_for_stock_bixi() -> bool:
+    """在原厂 bixi 模式下将 vendor_dlkm.build.prop 中的 droidloom_bixi 清洗对齐回原厂 Xiaomi/bixi/bixi。"""
+    live_dst = STOCK_FP_DIR / "vendor_dlkm.build.prop"
+    if not live_dst.is_file():
+        return False
+
+    sys_props = _read_prop_kv(STOCK_FP_ORIG_DIR / "system.build.prop")
+    if not sys_props:
+        sys_props = _read_prop_kv(STOCK_FP_DIR / "system.build.prop")
+
+    stock_fp = sys_props.get("ro.system.build.fingerprint") or sys_props.get("ro.build.fingerprint") or ""
+    stock_prod = sys_props.get("ro.product.system.name") or sys_props.get("ro.product.name") or STOCK_BIXI_IDS["product"]
+    stock_brand = sys_props.get("ro.product.system.brand") or sys_props.get("ro.product.brand") or STOCK_BIXI_IDS["brand"]
+    stock_dev = sys_props.get("ro.product.system.device") or sys_props.get("ro.product.device") or STOCK_BIXI_IDS["device"]
+    stock_model = sys_props.get("ro.product.system.model") or sys_props.get("ro.product.model") or STOCK_BIXI_IDS["model"]
+    stock_mfr = sys_props.get("ro.product.system.manufacturer") or sys_props.get("ro.product.manufacturer") or STOCK_BIXI_IDS["manufacturer"]
+
+    if not stock_fp:
+        cur_dlkm = _read_prop_kv(live_dst)
+        cur_fp = cur_dlkm.get("ro.vendor_dlkm.build.fingerprint") or cur_dlkm.get("ro.build.fingerprint") or ""
+        if "droidloom_bixi" in cur_fp:
+            stock_fp = cur_fp.replace("droidloom_bixi", stock_prod)
+
+    rep: dict[str, str] = {
+        "ro.product.vendor_dlkm.name": stock_prod,
+        "ro.product.vendor_dlkm.brand": stock_brand,
+        "ro.product.vendor_dlkm.device": stock_dev,
+        "ro.product.vendor_dlkm.model": stock_model,
+        "ro.product.vendor_dlkm.manufacturer": stock_mfr,
+        "ro.vendor_dlkm.build.type": "user",
+        "ro.vendor_dlkm.build.tags": "release-keys",
+    }
+    if stock_fp:
+        rep["ro.vendor_dlkm.build.fingerprint"] = stock_fp
+        rep["ro.build.fingerprint"] = stock_fp
+        m_fp = re.match(r"^([^/]+)/([^/]+)/([^:]+):([^/]+)/([^/]+)/([^:]+):([^/]+)/(.+)$", stock_fp)
+        if m_fp:
+            _, _, _, _, fp_id, fp_inc, _, _ = m_fp.groups()
+            rep["ro.vendor_dlkm.build.id"] = fp_id
+            rep["ro.vendor_dlkm.build.version.incremental"] = fp_inc
+
+    return _rewrite_prop_file(live_dst, rep)
+
+
+def _set_cell_selinux_compat(use_custom: bool) -> bool:
+    if not CELL_JSON.is_file():
+        raise FileNotFoundError(f"未找到 {CELL_JSON}")
+    if use_custom:
+        if not SELINUX_COMPAT_CUSTOM.is_file():
+            raise FileNotFoundError(f"未找到定制 SELinux 伪装库: {SELINUX_COMPAT_CUSTOM}")
+        if SELINUX_COMPAT_CUSTOM.read_bytes()[:4] != b"\x7fELF":
+            raise ValueError(f"SELinux 伪装库格式无效（非 ELF）: {SELINUX_COMPAT_CUSTOM}")
+        target_src = str(SELINUX_COMPAT_CUSTOM)
+    else:
+        target_src = str(SELINUX_COMPAT_STOCK)
+
+    spec = json.loads(CELL_JSON.read_text(encoding="utf-8"))
+    overrides = spec.get("android_file_overrides")
+    if not isinstance(overrides, list):
+        overrides = []
+        spec["android_file_overrides"] = overrides
+    changed = False
+    found = False
+    for item in overrides:
+        if isinstance(item, dict) and item.get("target") == SELINUX_COMPAT_TARGET:
+            found = True
+            if item.get("source") != target_src:
+                item["source"] = target_src
+                changed = True
+            break
+    if not found and use_custom:
+        overrides.append({"source": target_src, "target": SELINUX_COMPAT_TARGET})
+        changed = True
+    if changed:
+        atomic_write(
+            CELL_JSON,
+            (json.dumps(spec, indent=2, ensure_ascii=False) + "\n").encode("utf-8"),
+            0o644,
+            0,
+            0,
+        )
+    return changed
+
+
+def collect_stealth_status() -> dict:
+    selinux_src = _read_cell_selinux_compat_source()
+    serial = ""
+    if SERIALNO_PATH.is_file():
+        try:
+            serial = SERIALNO_PATH.read_text(encoding="utf-8").strip()
+        except OSError:
+            pass
+    selinux_custom_enabled = _is_stealth_enabled()
+    wrap_v23 = _is_init_wrap_v23()
+    return {
+        "enabled": selinux_custom_enabled and STOCK_CMDLINE_PATH.is_file() and wrap_v23,
+        "init_wrap_v23": wrap_v23,
+        "selinux_compat_active": selinux_custom_enabled,
+        "selinux_compat_source": selinux_src,
+        "cmdline_managed": STOCK_CMDLINE_PATH.is_file(),
+        "otacerts_managed": _is_valid_private_otacerts(STOCK_OTACERTS_PATH),
+        "vendor_dlkm_ready": (STOCK_FP_DIR / "vendor_dlkm.build.prop").is_file(),
+        "serialno": serial,
+    }
+
+
+def set_stealth_state(enable: bool) -> dict:
+    """一键开启或关闭 v2.3 容器隐身增强（进程级定向 SELinux Enforcing + cmdline/serialno + otacerts + vendor_dlkm）。"""
+    steps: list[str] = []
+    if enable:
+        if STEALTH_OFF_FLAG.exists() or STEALTH_OFF_FLAG.is_symlink():
+            STEALTH_OFF_FLAG.unlink(missing_ok=True)
+        if _set_cell_selinux_compat(True):
+            steps.append(f"1. SELinux 兼容库：已切换至进程级定向伪装版 ({SELINUX_COMPAT_CUSTOM})")
+        else:
+            steps.append(f"1. SELinux 兼容库：已处于定向伪装版 ({SELINUX_COMPAT_CUSTOM})")
+
+        wrap_v23 = _is_init_wrap_v23()
+        if wrap_v23:
+            serial = _ensure_stable_serialno()
+            _write_clean_cmdline(serial)
+            steps.append(f"2. 启动参数净化：已生成 {STOCK_CMDLINE_PATH} (selinux=enforcing, serialno={serial})")
+            if CONFIG_TOML.is_file():
+                cfg_txt = CONFIG_TOML.read_text(encoding="utf-8")
+                cfg_txt = update_toml_section_keys(cfg_txt, "attestation_ids", {"serial": serial})
+                atomic_write(CONFIG_TOML, cfg_txt.encode("utf-8"), 0o600, 0, 0)
+                rmsg = reload_daemon()
+                steps.append(f"3. 宿主机 Attestation Serial 同步：{serial}（{rmsg}）")
+            if _ensure_private_otacerts_zip():
+                steps.append(f"4. OTA 信任证书：已生成私有非 testkey 证书包 ({STOCK_OTACERTS_PATH})")
+            else:
+                steps.append(f"4. OTA 信任证书：私有证书包已就绪 ({STOCK_OTACERTS_PATH})")
+            if _ensure_vendor_dlkm_stock_fp():
+                if not ACTIVE_PIF_PATH.is_file():
+                    _clean_vendor_dlkm_for_stock_bixi()
+                    steps.append("5. vendor_dlkm 覆盖：已清洗对齐原厂 Xiaomi/bixi/bixi 并交由 bixi-init-wrap 在 PID 1 强覆盖")
+                else:
+                    steps.append("5. vendor_dlkm 覆盖：已就绪（保持当前 PIF 配置）并交由 bixi-init-wrap 在 PID 1 强覆盖")
+            append_history("stealth", True, f"enabled serial={serial}")
+        else:
+            # 未升级 v2.3 bixi-init-wrap 时绝不向 config.toml 写入随机 serial，防止容器仍为 droidloom 导致 CannotAttestIds
+            if CONFIG_TOML.is_file():
+                cfg_txt = CONFIG_TOML.read_text(encoding="utf-8")
+                cleaned_txt = remove_toml_section_keys(cfg_txt, "attestation_ids", {"serial"})
+                if cleaned_txt != cfg_txt:
+                    atomic_write(CONFIG_TOML, cleaned_txt.encode("utf-8"), 0o600, 0, 0)
+                    reload_daemon()
+            steps.append(
+                "[提示] 当前 /etc/droidloom/stock-fp/bixi-init-wrap 尚未升级至 v2.3，"
+                "已跳过 cmdline / serial / otacerts / vendor_dlkm 注入（避免与容器默认 ro.serialno 失配）；"
+                "请先运行 v2.3 部署脚本升级 init 包装器。"
+            )
+            append_history("stealth", True, "enabled_partial (init_wrap_v23 missing)")
+    else:
+        _set_cell_selinux_compat(False)
+        for p in (STOCK_CMDLINE_PATH, STOCK_OTACERTS_PATH, STEALTH_OFF_FLAG):
+            if p.exists() or p.is_symlink():
+                p.unlink(missing_ok=True)
+        dlkm_cleaned = False
+        if not ACTIVE_PIF_PATH.is_file() and VENDOR_DLKM_FLAG.is_file():
+            dlkm_cleaned = _remove_managed_vendor_dlkm_override()
+        dlkm_note = "、清理托管 vendor_dlkm.build.prop" if dlkm_cleaned else ""
+        if CONFIG_TOML.is_file():
+            cfg_txt = CONFIG_TOML.read_text(encoding="utf-8")
+            cfg_txt = remove_toml_section_keys(cfg_txt, "attestation_ids", {"serial"})
+            atomic_write(CONFIG_TOML, cfg_txt.encode("utf-8"), 0o600, 0, 0)
+            rmsg = reload_daemon()
+            steps.append(f"已切回原版 libdroidloom_selinux_compat.so，清理 cmdline/otacerts{dlkm_note} 并移除 config.toml serial（{rmsg}）")
+        else:
+            steps.append(f"已切回原版 libdroidloom_selinux_compat.so 并清理 cmdline/otacerts{dlkm_note}")
+        append_history("stealth", True, "disabled")
+    return {"enabled": enable, "steps": steps, "status": collect_stealth_status(), "need_restart": True}
 
 
 def _rewrite_prop_file(path: Path, replacements: dict[str, str]) -> bool:
@@ -1799,10 +2197,12 @@ def read_container_security_patch() -> str:
 
 
 def _is_pif_modified_from_stock() -> bool:
-    if ACTIVE_PIF_PATH.is_file() or VENDOR_DLKM_FLAG.is_file():
+    if ACTIVE_PIF_PATH.is_file():
         return True
     if STOCK_FP_ORIG_DIR.is_dir() and STOCK_FP_DIR.is_dir():
         for orig_f in sorted(STOCK_FP_ORIG_DIR.glob("*.prop")):
+            if orig_f.name == "vendor_dlkm.build.prop":
+                continue
             dst = STOCK_FP_DIR / orig_f.name
             try:
                 if not dst.is_file() or dst.read_bytes() != orig_f.read_bytes():
@@ -1814,17 +2214,40 @@ def _is_pif_modified_from_stock() -> bool:
 
 def _restore_stock_fp_props_from_backup() -> list[str]:
     restored_props: list[str] = []
-    if VENDOR_DLKM_FLAG.is_file():
-        if _remove_managed_vendor_dlkm_override():
-            restored_props.append(str(STOCK_FP_DIR / "vendor_dlkm.build.prop"))
+    keep_stealth_dlkm = _is_stealth_enabled() and _is_init_wrap_v23()
     if STOCK_FP_ORIG_DIR.is_dir() and STOCK_FP_DIR.is_dir():
         for orig_f in sorted(STOCK_FP_ORIG_DIR.glob("*.prop")):
+            if orig_f.name == "vendor_dlkm.build.prop":
+                continue
             dst = STOCK_FP_DIR / orig_f.name
             orig_bytes = orig_f.read_bytes()
             changed = (not dst.is_file()) or (dst.read_bytes() != orig_bytes)
             atomic_write(dst, orig_bytes, 0o644, 0, 0)
             if changed:
                 restored_props.append(str(dst))
+
+    dlkm_live = STOCK_FP_DIR / "vendor_dlkm.build.prop"
+    dlkm_orig = STOCK_FP_ORIG_DIR / "vendor_dlkm.build.prop"
+    if keep_stealth_dlkm:
+        prev_bytes = dlkm_live.read_bytes() if dlkm_live.is_file() else None
+        if dlkm_orig.is_file():
+            atomic_write(dlkm_live, dlkm_orig.read_bytes(), 0o644, 0, 0)
+        if dlkm_live.is_file():
+            _clean_vendor_dlkm_for_stock_bixi()
+            new_bytes = dlkm_live.read_bytes()
+            if prev_bytes != new_bytes:
+                restored_props.append(str(dlkm_live))
+    else:
+        if VENDOR_DLKM_FLAG.is_file():
+            if _remove_managed_vendor_dlkm_override():
+                restored_props.append(str(dlkm_live))
+        elif dlkm_orig.is_file() and STOCK_FP_DIR.is_dir():
+            orig_bytes = dlkm_orig.read_bytes()
+            changed = (not dlkm_live.is_file()) or (dlkm_live.read_bytes() != orig_bytes)
+            atomic_write(dlkm_live, orig_bytes, 0o644, 0, 0)
+            if changed:
+                restored_props.append(str(dlkm_live))
+
     if ACTIVE_PIF_PATH.is_file():
         ACTIVE_PIF_PATH.unlink(missing_ok=True)
     return restored_props
@@ -2155,6 +2578,7 @@ def collect_status() -> dict:
                         "security_patch",
                         "ro.build.fingerprint",
                         "ro.vendor_dlkm.build.fingerprint",
+                        "ro.product.vendor_dlkm.name",
                         "ro.build.flavor",
                         "ro.build.version.release",
                         "ro.build.version.sdk",
@@ -2163,6 +2587,8 @@ def collect_status() -> dict:
                         "ro.product.brand",
                         "ro.crypto.state",
                         "ro.boot.selinux",
+                        "ro.boot.serialno",
+                        "ro.serialno",
                     )
                 ):
                     props[m.group(1)] = m.group(2)
@@ -2192,6 +2618,7 @@ def collect_status() -> dict:
         "monitor_config": load_monitor_config(),
         "monitor_state": load_monitor_state(),
         "active_pif": active_pif,
+        "stealth": collect_stealth_status(),
         "has_stock_fp_backup": STOCK_FP_ORIG_DIR.is_dir() and any(STOCK_FP_ORIG_DIR.glob("*.prop")),
         "container_running": bool(init_pid),
         "container_init_pid": init_pid,
@@ -2277,6 +2704,8 @@ WEBUI_HTML_TEMPLATE = """<!doctype html>
       <button class="okbtn" onclick="openPresetModal()">一键三绿预设</button>
       <button class="sec" onclick="doPost('/api/align-patch',{})">一键对齐补丁</button>
       <button class="sec" onclick="doPost('/api/monitor/run',{force_sync:false})">重新检测到期/吊销</button>
+      <button class="sec" onclick="doPost('/api/stealth',{enable:true})">开启 v2.3 隐身增强</button>
+      <button class="sec" onclick="doPost('/api/stealth',{enable:false})">关闭 v2.3 隐身增强</button>
     </div>
     <div class="row">
       <button class="sec" onclick="doPost('/api/mode',{mode:'keybox'})">切到 Keybox 模式</button>
@@ -2462,6 +2891,8 @@ async function loadAll() {
     b.appendChild(mkBadge('模式: ' + st.mode, st.mode === 'keybox' ? 'ok' : 'warn'));
     b.appendChild(mkBadge('CBOR 探活: ' + (st.probe_ok ? '通过' : '异常'), st.probe_ok ? 'ok' : 'err'));
     b.appendChild(mkBadge('容器: ' + (st.container_running ? ('PID ' + st.container_init_pid) : '未运行'), st.container_running ? 'ok' : 'warn'));
+    const stl = st.stealth || {};
+    b.appendChild(mkBadge('隐身增强: ' + (stl.enabled ? '已启用' : '未完全启用'), stl.enabled ? 'ok' : 'warn'));
     const kb = st.keybox || {};
     if (kb.using_placeholder) {
       b.appendChild(mkBadge('Keybox: 占位链（待导入）', 'warn'));
@@ -2486,6 +2917,14 @@ async function loadAll() {
     const rel = (st.container_props && st.container_props['ro.build.version.release']) || '17';
     const sdk = (st.container_props && st.container_props['ro.build.version.sdk']) || '37';
     addKv(kv, '当前机型', model + ' · Android ' + rel + ' (SDK ' + sdk + ')');
+    const stlDesc = (stl.enabled ? '已启用' : '未完全启用')
+      + ' · init_wrap=' + (stl.init_wrap_v23 ? 'v2.3' : '旧版')
+      + ' · selinux=' + (stl.selinux_compat_active ? '定制' : '原版')
+      + ' · cmdline=' + (stl.cmdline_managed ? '已净化' : '默认')
+      + ' · otacerts=' + (stl.otacerts_managed ? '私有' : '默认')
+      + ' · vendor_dlkm=' + (stl.vendor_dlkm_ready ? '就绪' : '未就绪')
+      + ' · serial=' + (stl.serialno || '未设');
+    addKv(kv, 'v2.3 隐身增强', stlDesc);
     let kbDesc = '本地自签占位链（请导入 keybox.xml）';
     if (!kb.using_placeholder && kb.valid) {
       const algos = (kb.algorithms || []).join(' / ') || 'KEY';
@@ -2729,6 +3168,15 @@ def run_webui(port: int) -> None:
                     data = json.loads(body.decode("utf-8")) if body else {}
                     wipe = bool(data.get("wipe_gms", False)) if isinstance(data, dict) else False
                     self._send_json(200, {"message": "；".join(clear_gms_cache(wipe_gms=wipe))})
+                elif self.path == "/api/stealth":
+                    data = json.loads(body.decode("utf-8")) if body else {}
+                    if not isinstance(data, dict) or not isinstance(data.get("enable"), bool):
+                        raise ValueError("请求体必须包含布尔字段 enable")
+                    res = set_stealth_state(data["enable"])
+                    msg = "；".join(res["steps"])
+                    if res.get("need_restart"):
+                        msg += "（请在桌面终端执行 droidloomctl restart 生效）"
+                    self._send_json(200, {"message": msg, "detail": res})
                 elif self.path == "/api/monitor/config":
                     data = json.loads(body.decode("utf-8"))
                     if not isinstance(data, dict):
@@ -2774,10 +3222,13 @@ def run_webui(port: int) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(
         prog="bixi-keymint-ctl",
-        description="Xiaomi MIX Flip 2 (bixi) 宿主机原生 AOSP KeyMint V5 管理工具 (v2.2.3)",
+        description="Xiaomi MIX Flip 2 (bixi) 宿主机原生 AOSP KeyMint V5 管理工具 (v2.3.0)",
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
     sub.add_parser("status", help="查看宿主机 KeyMint 模式、CBOR 探活、Keybox 剩余天数与容器属性")
+
+    p_stl = sub.add_parser("stealth", help="管理 v2.3 容器隐身增强（进程级定向 SELinux Enforcing、cmdline/serialno、otacerts 与 vendor_dlkm）")
+    p_stl.add_argument("action", choices=["on", "off", "status"], help="操作类型：on 开启 / off 关闭 / status 查看状态")
 
     p_pre = sub.add_parser("preset", help="一键三绿预设（默认保留原厂 bixi 指纹 + 自动对齐补丁 + 刷新缓存）")
     p_pre.add_argument("--pif", help="可选：导入本地 pif.json 或 pif.prop 文件并同步对齐")
@@ -2846,6 +3297,17 @@ def main() -> None:
             vh = str(trust.get("vb_hash", ""))
             vh_disp = f"{vh[:16]}...{vh[-16:]}" if len(vh) == 64 else vh
             print(f"宿主机配置          : vb_hash={vh_disp}  security_patch={trust.get('security_patch', 'auto')}")
+        stl = st.get("stealth") or {}
+        print(
+            "容器隐身增强 (v2.3) : "
+            f"{'已启用' if stl.get('enabled') else '未完全启用'} "
+            f"(init_wrap={'v2.3' if stl.get('init_wrap_v23') else '旧版'}, "
+            f"selinux_compat={'定制' if stl.get('selinux_compat_active') else '原版'}, "
+            f"cmdline={'已净化' if stl.get('cmdline_managed') else '默认'}, "
+            f"otacerts={'私有' if stl.get('otacerts_managed') else '默认'}, "
+            f"vendor_dlkm={'就绪' if stl.get('vendor_dlkm_ready') else '未就绪'}, "
+            f"serial={stl.get('serialno') or '未设'})"
+        )
         kb = st["keybox"]
         if kb.get("using_placeholder"):
             print("Keybox 状态         : 本地自签锁定占位链（请执行 sudo bixi-keymint-ctl import-keybox <路径>）")
@@ -2871,6 +3333,20 @@ def main() -> None:
             print("容器关键属性:")
             for k in sorted(st["container_props"]):
                 print(f"  {k} = {st['container_props'][k]}")
+
+    elif args.cmd == "stealth":
+        if args.action == "status":
+            print(json.dumps(collect_stealth_status(), indent=2, ensure_ascii=False))
+        else:
+            try:
+                res = set_stealth_state(args.action == "on")
+            except Exception as exc:
+                die(str(exc))
+            print(f"[OK] 容器隐身增强 (v2.3) 已{'开启' if res['enabled'] else '关闭'}：")
+            for s in res["steps"]:
+                print(" ", s)
+            if res.get("need_restart"):
+                print("  [下一步] 请在桌面终端执行: droidloomctl restart")
 
     elif args.cmd == "preset":
         try:
