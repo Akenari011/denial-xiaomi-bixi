@@ -11,13 +11,13 @@ set -euo pipefail
 
 BASE_URL="https://raw.githubusercontent.com/Akenari011/denial-xiaomi-bixi/power-opt-v2"
 DAEMON_URL="${BASE_URL}/bixi-keybox-keymintd"
-DAEMON_SHA256="89ba45a29332dc8e4f467e3e266d63f62825bd9c0dd7eac12826358fd92a9939"
+DAEMON_SHA256="5f572d03f359e146af8e6226280f825849dd52e33f3b164af9bf5c79c5ca1f3a"
 CTL_URL="${BASE_URL}/bixi-keymint-ctl"
-CTL_SHA256="37389adc7836f030bfbe9a9002622269ce14aff070b4832efa1c073e47d03f47"
+CTL_SHA256="626b2c1434b16b9812c298a945571ceecc61d6360d23936e624846736cff303b"
 INIT_WRAP_URL="${BASE_URL}/bixi-init-wrap"
 INIT_WRAP_SHA256="2c994bc8e5c1b03c34216585219abbd34a1d4ef7b0e844497d1ea01e10fcf624"
 SELINUX_SO_URL="${BASE_URL}/libbixi_selinux_compat.so"
-SELINUX_SO_SHA256="4129e8e0dc1bfd4a94c8228fc64d6986c0c3a8054b171e8fc45d6debba20016a"
+SELINUX_SO_SHA256="0eaee8c0c7cf9a23ef43cf02a1b83c7cd8ca43c783911cfd2180b8e357dcd734"
 
 DAEMON_BIN="/usr/local/bin/bixi-keybox-keymintd"
 CTL_BIN="/usr/local/bin/bixi-keymint-ctl"
@@ -29,6 +29,7 @@ STOCK_CMDLINE="/etc/droidloom/stock-fp/cmdline"
 STOCK_OTACERTS="/etc/droidloom/stock-fp/otacerts.zip"
 STEALTH_OFF_FLAG="/etc/droidloom/stock-fp/selinux-stealth.off"
 VENDOR_DLKM_PROP="/etc/droidloom/stock-fp/vendor_dlkm.build.prop"
+VENDOR_PROP="/etc/droidloom/stock-fp/vendor.build.prop"
 ETC_DIR="/etc/bixi-keymint"
 CONFIG_TOML="${ETC_DIR}/config.toml"
 STATE_DIR="/var/lib/bixi-keymint"
@@ -36,6 +37,7 @@ KEYBOX_FILE="${STATE_DIR}/keybox.xml"
 SERIALNO_FILE="${STATE_DIR}/serialno"
 BACKUP_DIR="/var/backups/bixi-keymint"
 VENDOR_DLKM_ORIG="${BACKUP_DIR}/stock-fp-orig/vendor_dlkm.build.prop"
+VENDOR_PROP_ORIG="${BACKUP_DIR}/stock-fp-orig/vendor.build.prop"
 VENDOR_DLKM_FLAG="${BACKUP_DIR}/vendor_dlkm_managed.flag"
 SOCKET_UNIT="/etc/systemd/system/bixi-keymint.socket"
 SERVICE_UNIT="/etc/systemd/system/bixi-keymint.service"
@@ -59,7 +61,7 @@ DO_ROLLBACK=0
 
 usage() {
   echo "用法: sudo $0 [--keybox 本地keybox.xml] [--vbmeta-digest 64位十六进制] [--daemon-bin 本地二进制] [--ctl-bin 本地管理脚本] [--init-wrap-bin 本地init包装器] [--selinux-so 本地SELinux伪装库] [--no-stealth] [--rollback]" >&2
-  echo "  说明: --no-stealth 仅跳过本次部署时自动开启 v2.3 隐身增强，不修改既有 stealth 状态。" >&2
+  echo "  说明: --no-stealth 仅跳过本次部署时自动开启 v2.4 隐身增强，不修改既有 stealth 状态。" >&2
 }
 
 is_hex64() {
@@ -358,7 +360,7 @@ cleanup_tmp() {
 }
 trap cleanup_tmp EXIT
 
-echo "==> 1. 下载并逐字节校验 v2.3 全部产物（守护进程 / 管理工具 / init 包装器 / SELinux 伪装库）"
+echo "==> 1. 下载并逐字节校验 v2.4 全部产物（守护进程 / 管理工具 / init 包装器 / SELinux 伪装库）"
 DAEMON_TMP="${TMP_WORK}/bixi-keybox-keymintd"
 if [ -n "$LOCAL_DAEMON" ]; then
   cp -a "$LOCAL_DAEMON" "$DAEMON_TMP"
@@ -498,6 +500,16 @@ if [ -f "$VENDOR_DLKM_FLAG" ]; then
   cp -a "$VENDOR_DLKM_FLAG" "${BACKUP_DIR}/vendor_dlkm_managed.flag.${TS}"
   HAD_PREV_VENDOR_DLKM_FLAG=1
 fi
+HAD_PREV_VENDOR_PROP=0
+if [ -f "$VENDOR_PROP" ]; then
+  cp -a "$VENDOR_PROP" "${BACKUP_DIR}/vendor.build.prop.${TS}"
+  HAD_PREV_VENDOR_PROP=1
+fi
+HAD_PREV_VENDOR_PROP_ORIG=0
+if [ -f "$VENDOR_PROP_ORIG" ]; then
+  cp -a "$VENDOR_PROP_ORIG" "${BACKUP_DIR}/vendor.build.prop.orig.${TS}"
+  HAD_PREV_VENDOR_PROP_ORIG=1
+fi
 HAD_PREV_CONFIG=0
 if [ -f "$CONFIG_TOML" ]; then
   cp -a "$CONFIG_TOML" "${BACKUP_DIR}/config.toml.${TS}"
@@ -625,6 +637,15 @@ rollback_on_fail() {
   else
     rm -f "$VENDOR_DLKM_FLAG" 2>/dev/null || true
   fi
+  if [ "$HAD_PREV_VENDOR_PROP" -eq 1 ]; then
+    cp -a "${BACKUP_DIR}/vendor.build.prop.${TS}" "$VENDOR_PROP" 2>/dev/null || true
+  fi
+  if [ "$HAD_PREV_VENDOR_PROP_ORIG" -eq 1 ]; then
+    mkdir -p "${BACKUP_DIR}/stock-fp-orig" 2>/dev/null || true
+    cp -a "${BACKUP_DIR}/vendor.build.prop.orig.${TS}" "$VENDOR_PROP_ORIG" 2>/dev/null || true
+  else
+    rm -f "$VENDOR_PROP_ORIG" 2>/dev/null || true
+  fi
   if [ "$HAD_PREV_CONFIG" -eq 1 ]; then
     cp -a "${BACKUP_DIR}/config.toml.${TS}" "$CONFIG_TOML" 2>/dev/null || true
     chmod 0600 "$CONFIG_TOML" 2>/dev/null || true
@@ -672,10 +693,12 @@ echo "  使用 vbmeta digest: ${VBMETA_DIGEST:0:16}...${VBMETA_DIGEST:48:16}"
 
 if [ ! -f "$CONFIG_TOML" ]; then
   cat > "${TMP_WORK}/config.toml" <<EOF
-# Xiaomi MIX Flip 2 (bixi) 宿主机原生 AOSP KeyMint V5 配置
+# Xiaomi MIX Flip 2 (bixi) 宿主机原生 AOSP KeyMint 配置 (v2.4)
 [trust]
 vb_hash = "${VBMETA_DIGEST}"
 security_patch = "auto"
+attestation_version = 300
+include_module_hash = false
 
 [attestation_ids]
 brand = "Xiaomi"
@@ -686,16 +709,30 @@ model = "2505APX7BC"
 EOF
   install -m 0600 -o root -g root "${TMP_WORK}/config.toml" "${CONFIG_TOML}.new"
   mv -f "${CONFIG_TOML}.new" "$CONFIG_TOML"
-elif [ -n "$USER_VBMETA" ]; then
-  python3 - "$CONFIG_TOML" "$VBMETA_DIGEST" <<'PY'
+else
+  python3 - "$CONFIG_TOML" "${USER_VBMETA:+${VBMETA_DIGEST}}" <<'PY'
 import os, re, sys, tomllib
-p, digest = sys.argv[1], sys.argv[2]
+p, opt_digest = sys.argv[1], sys.argv[2]
 txt = open(p, encoding="utf-8").read()
+parsed = tomllib.loads(txt)
+trust_tbl = parsed.get("trust") if isinstance(parsed.get("trust"), dict) else {}
+
+updates: dict[str, str] = {}
+if opt_digest:
+    updates["vb_hash"] = f'"{opt_digest}"'
+if "attestation_version" not in trust_tbl:
+    updates["attestation_version"] = "300"
+if "include_module_hash" not in trust_tbl:
+    updates["include_module_hash"] = "false"
+
+if not updates:
+    sys.exit(0)
+
 lines = txt.splitlines(keepends=True)
 if lines and not lines[-1].endswith("\n"):
     lines[-1] += "\n"
 header_re = re.compile(r"^[ \t]*(\[\[?)([A-Za-z0-9_.-]+)(\]\]?)[ \t]*(?:#.*)?$")
-key_re = re.compile(r"^([ \t]*)(vb_hash)([ \t]*=[ \t]*)(.*)$")
+key_re = re.compile(r"^([ \t]*)([A-Za-z0-9_-]+)([ \t]*=[ \t]*)(.*)$")
 
 def split_comment(s: str) -> str:
     in_str = None
@@ -725,35 +762,39 @@ def split_comment(s: str) -> str:
 out = []
 in_trust = False
 seen_trust = False
-written = False
+rem = dict(updates)
 for line in lines:
     stripped = line.rstrip("\r\n")
     hm = header_re.match(stripped)
     if hm:
-        if in_trust and not written:
-            out.append(f'vb_hash = "{digest}"\n')
-            written = True
+        if in_trust and rem:
+            for k, v in rem.items():
+                out.append(f"{k} = {v}\n")
+            rem.clear()
         in_trust = (hm.group(1) == "[" and hm.group(3) == "]" and hm.group(2) == "trust")
         if in_trust:
             seen_trust = True
         out.append(line)
         continue
-    if in_trust and not written:
+    if in_trust and rem:
         km = key_re.match(stripped)
-        if km:
+        if km and km.group(2) in rem:
+            k = km.group(2)
+            v = rem.pop(k)
             c = split_comment(km.group(4))
-            out.append(f'{km.group(1)}vb_hash{km.group(3)}"{digest}"{c}\n')
-            written = True
+            out.append(f"{km.group(1)}{k}{km.group(3)}{v}{c}\n")
             continue
     out.append(line)
 
-if in_trust and not written:
-    out.append(f'vb_hash = "{digest}"\n')
-    written = True
-elif not seen_trust and not written:
+if in_trust and rem:
+    for k, v in rem.items():
+        out.append(f"{k} = {v}\n")
+elif not seen_trust and rem:
     if out and out[-1].strip():
         out.append("\n")
-    out.append(f'[trust]\nvb_hash = "{digest}"\n')
+    out.append("[trust]\n")
+    for k, v in rem.items():
+        out.append(f"{k} = {v}\n")
 
 new_txt = "".join(out)
 tomllib.loads(new_txt)
@@ -777,7 +818,7 @@ CELL_ANDROID_INIT="$(python3 -c 'import json; print(json.load(open("/etc/droidlo
 if [ "$CELL_ANDROID_INIT" = "$INIT_WRAP_BIN" ] && [ -d /etc/droidloom/stock-fp ]; then
   install -m 0755 -o root -g root "$INIT_WRAP_TMP" "${INIT_WRAP_BIN}.new"
   mv -f "${INIT_WRAP_BIN}.new" "$INIT_WRAP_BIN"
-  echo "  [已升级] v2.3 静态 PID 1 挂载包装器 -> $INIT_WRAP_BIN"
+  echo "  [已升级] v2.3+ 静态 PID 1 挂载包装器 -> $INIT_WRAP_BIN"
 else
   echo "  [跳过] cell.json android_init (${CELL_ANDROID_INIT:-空}) 非 $INIT_WRAP_BIN，保持原有 init 不变"
 fi
@@ -877,7 +918,7 @@ systemctl enable --now bixi-keymint.socket
 echo "==> 5. 对 /run/keymint/worker.sock 执行真实 CBOR 硬件信息探活"
 "$DAEMON_BIN" --probe "$SOCKET_PATH"
 
-echo "==> 6. 更新 /etc/droidloom/droidloom-framework.rc、cell.json 与 v2.3 容器隐身增强"
+echo "==> 6. 更新 /etc/droidloom/droidloom-framework.rc、cell.json 与 v2.4 容器隐身增强"
 RC_BASE="${TMP_WORK}/framework.rc.base"
 if [ -f "$CUSTOM_RC" ]; then
   python3 - "$CUSTOM_RC" "$RC_BASE" <<'PY'
@@ -956,7 +997,7 @@ print(f"  [OK] cell.json 更新完成（共保留 {len(overrides)} 条 android_f
 PY
 
 if [ "$ENABLE_STEALTH" -eq 1 ]; then
-  echo "==> 6.5 启用 v2.3 容器隐身增强（进程级定向 SELinux Enforcing + cmdline/serialno + otacerts + vendor_dlkm）"
+  echo "==> 6.5 启用 v2.4 容器隐身增强（进程级定向 SELinux Enforcing + /proc 过滤 + uname 伪装 + cmdline/serialno + otacerts + vendor_dlkm + board_first_api_level）"
   "$CTL_BIN" stealth on
 fi
 
@@ -982,8 +1023,8 @@ DMAIL_AFTER="missing"
 [ -f /usr/bin/dmail ] && DMAIL_AFTER="$(sha256sum /usr/bin/dmail | awk '{print substr($1,1,12)}')"
 echo "  [保护核验] steinerd=${STEINER_BEFORE}->${STEINER_AFTER}  dmail=${DMAIL_BEFORE}->${DMAIL_AFTER}"
 echo ""
-echo "[OK] 宿主机原生 AOSP KeyMint V5 (v2.3.0) 已部署并探活通过！"
-echo "  1. 请在当前桌面终端执行一次普通用户重启让容器加载 v2.3 增强: droidloomctl restart"
-echo "  2. 如需单独开关 v2.3 容器隐身增强做对比测试:                  sudo bixi-keymint-ctl stealth [on|off|status]"
+echo "[OK] 宿主机原生 AOSP KeyMint (v2.4.0，默认 KeyMint V3 300 + 屏蔽自编 moduleHash + 深度 /proc 隐身) 已部署并探活通过！"
+echo "  1. 请在当前桌面终端执行一次普通用户重启让容器加载 v2.4 增强: droidloomctl restart"
+echo "  2. 免重启热切证明版本 / moduleHash 对照测试:                  sudo bixi-keymint-ctl keymint-ver 300|400|500  /  module-hash off|on"
 echo "  3. 如需切换 Pixel Canary 指纹或还原原厂指纹:                  sudo bixi-keymint-ctl preset --fetch-pixel-beta  或  restore-fp"
 echo "  4. 如需一键完全回滚至初始状态:                                sudo bash $0 --rollback"

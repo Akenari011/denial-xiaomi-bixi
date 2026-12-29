@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Xiaomi MIX Flip 2 (bixi) 宿主机原生 AOSP KeyMint V5 管理工具 (bixi-keymint-ctl v2.3)
+"""Xiaomi MIX Flip 2 (bixi) 宿主机原生 AOSP KeyMint 管理工具 (bixi-keymint-ctl v2.4)
 
 零容器侵入、零 ptrace、零内核 SELinux 依赖，直接通过 Droidloom 官方
-`/run/keymint/worker.sock` 通道管理宿主机 KeyMint V5 守护进程：
-- status           查看运行模式、CBOR 探活、Keybox 剩余天数/吊销状态、容器隐身增强与容器属性
-- stealth          管理 v2.3 容器隐身增强（进程级定向 SELinux Enforcing、cmdline/serialno 净化与 otacerts 替换）
+`/run/keymint/worker.sock` 通道管理宿主机 KeyMint 守护进程：
+- status           查看运行模式、CBOR 探活、Keybox 剩余天数/吊销状态、证明版本、容器隐身增强与容器属性
+- stealth          管理 v2.4 容器隐身增强（进程级定向 SELinux Enforcing、/proc 过滤、uname 伪装、cmdline/serialno、otacerts 与 vendor_dlkm）
+- keymint-ver      免重启热切宿主机 KeyMint 证明版本 (300=V3 推荐 / 400=V4 / 500=V5)
+- module-hash      免重启控制是否透传容器 APEX moduleHash (off 推荐 / on)
 - preset           一键三绿预设（保留原厂 bixi 指纹或应用本地 PIF / Google 官方 Pixel Canary + 对齐补丁 + 刷新缓存）
 - align-patch      一键对齐宿主机 KeyMint 安全补丁日期与容器当前系统补丁日期
 - restore-fp       一键无损还原原厂 Xiaomi MIX Flip 2 (bixi) 容器指纹与宿主机 Attestation IDs
@@ -14,7 +16,7 @@
 - monitor          后台自动巡检到期/吊销提醒与用户自定义 HTTPS 同步源（零内置第三方泄露源）
 - set-vbhash       支持 auto / random / 64 位十六进制同步 vbmeta digest
 - patch            设置安全补丁日期 (YYYY-MM-DD 或 auto) 并热重载
-- mode             一键在 keybox (本地 KeyMint V5) 与 qcom (原厂硬件 TEE 直通) 间无损切换
+- mode             一键在 keybox (本地 KeyMint) 与 qcom (原厂硬件 TEE 直通) 间无损切换
 - clear-gms        安全强停 GMS（不删账号）并清空 Play 商店缓存（--wipe-gms 显式彻底清空）
 - history          查看操作与巡检历史记录
 - reload           向 bixi-keymint.service 发送 SIGHUP 立即热重载
@@ -930,18 +932,26 @@ def _toml_escape(val: str) -> str:
     return val.replace("\\", "\\\\").replace('"', '\\"')
 
 
-def update_toml_section_keys(text: str, section: str, updates: dict[str, str]) -> str:
+def _toml_format_value(val: str | int | bool) -> str:
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, int):
+        return str(val)
+    return f'"{_toml_escape(str(val))}"'
+
+
+def update_toml_section_keys(text: str, section: str, updates: dict[str, str | int | bool]) -> str:
     lines = text.splitlines(keepends=True)
     if lines and not lines[-1].endswith("\n"):
         lines[-1] += "\n"
     header_re = re.compile(r"^[ \t]*(\[\[?)([A-Za-z0-9_.-]+)(\]\]?)[ \t]*(?:#.*)?$")
     key_re = re.compile(r"^([ \t]*)([A-Za-z0-9_-]+)([ \t]*=[ \t]*)(.*)$")
 
-    escaped_updates = {k: _toml_escape(v) for k, v in updates.items()}
+    formatted_updates = {k: _toml_format_value(v) for k, v in updates.items()}
     out: list[str] = []
     in_sec = False
     seen_sec = False
-    remaining = dict(escaped_updates)
+    remaining = dict(formatted_updates)
 
     for line in lines:
         stripped = line.rstrip("\r\n")
@@ -949,7 +959,7 @@ def update_toml_section_keys(text: str, section: str, updates: dict[str, str]) -
         if hm:
             if in_sec and remaining:
                 for k, v in remaining.items():
-                    out.append(f'{k} = "{v}"\n')
+                    out.append(f"{k} = {v}\n")
                 remaining.clear()
             is_table = hm.group(1) == "[" and hm.group(3) == "]"
             in_sec = is_table and (hm.group(2) == section)
@@ -963,19 +973,19 @@ def update_toml_section_keys(text: str, section: str, updates: dict[str, str]) -
                 k = km.group(2)
                 val = remaining.pop(k)
                 comment = _split_toml_comment(km.group(4))
-                out.append(f'{km.group(1)}{k}{km.group(3)}"{val}"{comment}\n')
+                out.append(f"{km.group(1)}{k}{km.group(3)}{val}{comment}\n")
                 continue
         out.append(line)
 
     if in_sec and remaining:
         for k, v in remaining.items():
-            out.append(f'{k} = "{v}"\n')
+            out.append(f"{k} = {v}\n")
     elif not seen_sec and remaining:
         if out and out[-1].strip():
             out.append("\n")
         out.append(f"[{section}]\n")
         for k, v in remaining.items():
-            out.append(f'{k} = "{v}"\n')
+            out.append(f"{k} = {v}\n")
 
     result = "".join(out)
     tomllib.loads(result)
@@ -1034,6 +1044,36 @@ def set_security_patch(value: str) -> tuple[str, str]:
     rmsg = reload_daemon()
     append_history("patch", True, f"security_patch={value}")
     return value, rmsg
+
+
+def set_attestation_version(version: int) -> tuple[int, str]:
+    if isinstance(version, bool) or not isinstance(version, int) or version not in (300, 400, 500):
+        raise ValueError("attestation_version 仅支持整数 300 (KeyMint V3)、400 (V4) 或 500 (V5)")
+    if not CONFIG_TOML.is_file():
+        raise FileNotFoundError(f"未找到 {CONFIG_TOML}，请先运行部署脚本。")
+    new_text = update_toml_section_keys(
+        CONFIG_TOML.read_text(encoding="utf-8"),
+        "trust",
+        {"attestation_version": version},
+    )
+    atomic_write(CONFIG_TOML, new_text.encode("utf-8"), 0o600, 0, 0)
+    rmsg = reload_daemon()
+    append_history("keymint-ver", True, f"attestation_version={version}")
+    return version, rmsg
+
+
+def set_include_module_hash(enabled: bool) -> tuple[bool, str]:
+    if not CONFIG_TOML.is_file():
+        raise FileNotFoundError(f"未找到 {CONFIG_TOML}，请先运行部署脚本。")
+    new_text = update_toml_section_keys(
+        CONFIG_TOML.read_text(encoding="utf-8"),
+        "trust",
+        {"include_module_hash": bool(enabled)},
+    )
+    atomic_write(CONFIG_TOML, new_text.encode("utf-8"), 0o600, 0, 0)
+    rmsg = reload_daemon()
+    append_history("module-hash", True, f"include_module_hash={enabled}")
+    return bool(enabled), rmsg
 
 
 def resolve_vbhash_input(spec: str) -> str:
@@ -2006,8 +2046,84 @@ def collect_stealth_status() -> dict:
     }
 
 
+def _render_prop_with_replacements(
+    orig: str,
+    replacements: dict[str, str],
+    append_if_missing: dict[str, str] | None = None,
+) -> tuple[str, bool]:
+    out_lines: list[str] = []
+    seen_keys: set[str] = set()
+    changed = False
+    for line in orig.splitlines(keepends=True):
+        stripped = line.rstrip("\r\n")
+        if "=" in stripped and not stripped.lstrip().startswith("#"):
+            k, v = stripped.split("=", 1)
+            key = k.strip()
+            seen_keys.add(key)
+            if key in replacements and v != replacements[key]:
+                out_lines.append(f"{key}={replacements[key]}\n")
+                changed = True
+                continue
+        out_lines.append(line)
+    if append_if_missing:
+        missing_items = [(k, v) for k, v in append_if_missing.items() if k not in seen_keys]
+        if missing_items:
+            if out_lines and not out_lines[-1].endswith("\n"):
+                out_lines[-1] += "\n"
+            for k, v in missing_items:
+                out_lines.append(f"{k}={v}\n")
+            changed = True
+    return "".join(out_lines), changed
+
+
+def _expected_stealth_vendor_prop_bytes(orig_vendor_path: Path) -> bytes | None:
+    """返回原厂 vendor.build.prop 仅经 stealth 补齐原厂 ro.board.first_api_level 后的预期字节。"""
+    if not orig_vendor_path.is_file():
+        return None
+    vkv = _read_prop_kv(orig_vendor_path)
+    cand = vkv.get("ro.product.first_api_level", "").strip()
+    if not (cand.isdigit() and 21 <= int(cand) <= 45):
+        return None
+    orig_txt = orig_vendor_path.read_text(encoding="utf-8", errors="replace")
+    rendered, _ = _render_prop_with_replacements(
+        orig_txt,
+        {"ro.board.first_api_level": cand},
+        append_if_missing={"ro.board.first_api_level": cand},
+    )
+    return rendered.encode("utf-8")
+
+
+def _apply_stealth_board_first_api(vendor_prop: Path, use_active_pif: bool = True) -> str | None:
+    if not vendor_prop.is_file():
+        return None
+    target_api = ""
+    if use_active_pif and ACTIVE_PIF_PATH.is_file():
+        try:
+            pif_obj = json.loads(ACTIVE_PIF_PATH.read_text(encoding="utf-8"))
+            cand = str(pif_obj.get("FIRST_API_LEVEL", "")).strip()
+            if cand.isdigit() and 21 <= int(cand) <= 45:
+                target_api = cand
+        except Exception:
+            pass
+    if not target_api:
+        vkv = _read_prop_kv(vendor_prop)
+        cand = vkv.get("ro.product.first_api_level", "").strip()
+        if cand.isdigit() and 21 <= int(cand) <= 45:
+            target_api = cand
+    if not target_api:
+        return None
+    _backup_stock_fp_once()
+    if _rewrite_prop_file(
+        vendor_prop,
+        {"ro.board.first_api_level": target_api},
+        append_if_missing={"ro.board.first_api_level": target_api},
+    ):
+        return target_api
+    return None
+
+
 def set_stealth_state(enable: bool) -> dict:
-    """一键开启或关闭 v2.3 容器隐身增强（进程级定向 SELinux Enforcing + cmdline/serialno + otacerts + vendor_dlkm）。"""
+    """一键开启或关闭 v2.4 容器隐身增强（进程级定向 SELinux Enforcing + /proc 过滤 + uname 伪装 + cmdline/serialno + otacerts + vendor_dlkm + board_first_api_level）。"""
     steps: list[str] = []
     if enable:
         if STEALTH_OFF_FLAG.exists() or STEALTH_OFF_FLAG.is_symlink():
@@ -2038,9 +2154,13 @@ def set_stealth_state(enable: bool) -> dict:
                     steps.append("5. vendor_dlkm 覆盖：已清洗对齐原厂 Xiaomi/bixi/bixi 并交由 bixi-init-wrap 在 PID 1 强覆盖")
                 else:
                     steps.append("5. vendor_dlkm 覆盖：已就绪（保持当前 PIF 配置）并交由 bixi-init-wrap 在 PID 1 强覆盖")
+            vendor_prop = STOCK_FP_DIR / "vendor.build.prop"
+            applied_api = _apply_stealth_board_first_api(vendor_prop, use_active_pif=True)
+            if applied_api:
+                steps.append(f"6. 首发 API 属性补齐：已将 ro.board.first_api_level={applied_api} 写入 vendor.build.prop")
             append_history("stealth", True, f"enabled serial={serial}")
         else:
-            # 未升级 v2.3 bixi-init-wrap 时绝不向 config.toml 写入随机 serial，防止容器仍为 droidloom 导致 CannotAttestIds
+            # 未升级 v2.3+ bixi-init-wrap 时绝不向 config.toml 写入随机 serial，防止容器仍为 droidloom 导致 CannotAttestIds
             if CONFIG_TOML.is_file():
                 cfg_txt = CONFIG_TOML.read_text(encoding="utf-8")
                 cleaned_txt = remove_toml_section_keys(cfg_txt, "attestation_ids", {"serial"})
@@ -2048,9 +2168,9 @@ def set_stealth_state(enable: bool) -> dict:
                     atomic_write(CONFIG_TOML, cleaned_txt.encode("utf-8"), 0o600, 0, 0)
                     reload_daemon()
             steps.append(
-                "[提示] 当前 /etc/droidloom/stock-fp/bixi-init-wrap 尚未升级至 v2.3，"
+                "[提示] 当前 /etc/droidloom/stock-fp/bixi-init-wrap 尚未升级至 v2.3+，"
                 "已跳过 cmdline / serial / otacerts / vendor_dlkm 注入（避免与容器默认 ro.serialno 失配）；"
-                "请先运行 v2.3 部署脚本升级 init 包装器。"
+                "请先运行 v2.4 部署脚本升级 init 包装器。"
             )
             append_history("stealth", True, "enabled_partial (init_wrap_v23 missing)")
     else:
@@ -2059,37 +2179,54 @@ def set_stealth_state(enable: bool) -> dict:
             if p.exists() or p.is_symlink():
                 p.unlink(missing_ok=True)
         dlkm_cleaned = False
-        if not ACTIVE_PIF_PATH.is_file() and VENDOR_DLKM_FLAG.is_file():
-            dlkm_cleaned = _remove_managed_vendor_dlkm_override()
-        dlkm_note = "、清理托管 vendor_dlkm.build.prop" if dlkm_cleaned else ""
+        vendor_restored = False
+        if not ACTIVE_PIF_PATH.is_file():
+            if VENDOR_DLKM_FLAG.is_file():
+                dlkm_cleaned = _remove_managed_vendor_dlkm_override()
+            # 对称还原 stealth on 补写进原厂 vendor.build.prop 的 ro.board.first_api_level
+            vendor_live = STOCK_FP_DIR / "vendor.build.prop"
+            vendor_orig = STOCK_FP_ORIG_DIR / "vendor.build.prop"
+            if vendor_live.is_file() and vendor_orig.is_file():
+                try:
+                    live_bytes = vendor_live.read_bytes()
+                    orig_bytes = vendor_orig.read_bytes()
+                    expected_stealth = _expected_stealth_vendor_prop_bytes(vendor_orig)
+                    if live_bytes != orig_bytes and expected_stealth is not None and live_bytes == expected_stealth:
+                        atomic_write(vendor_live, orig_bytes, 0o644, 0, 0)
+                        vendor_restored = True
+                except OSError:
+                    pass
+        extra_notes: list[str] = []
+        if dlkm_cleaned:
+            extra_notes.append("清理托管 vendor_dlkm.build.prop")
+        if vendor_restored:
+            extra_notes.append("还原原厂 vendor.build.prop")
+        extra_str = ("、" + "、".join(extra_notes)) if extra_notes else ""
         if CONFIG_TOML.is_file():
             cfg_txt = CONFIG_TOML.read_text(encoding="utf-8")
             cfg_txt = remove_toml_section_keys(cfg_txt, "attestation_ids", {"serial"})
             atomic_write(CONFIG_TOML, cfg_txt.encode("utf-8"), 0o600, 0, 0)
             rmsg = reload_daemon()
-            steps.append(f"已切回原版 libdroidloom_selinux_compat.so，清理 cmdline/otacerts{dlkm_note} 并移除 config.toml serial（{rmsg}）")
+            steps.append(f"已切回原版 libdroidloom_selinux_compat.so，清理 cmdline/otacerts{extra_str} 并移除 config.toml serial（{rmsg}）")
         else:
-            steps.append(f"已切回原版 libdroidloom_selinux_compat.so 并清理 cmdline/otacerts{dlkm_note}")
+            steps.append(f"已切回原版 libdroidloom_selinux_compat.so 并清理 cmdline/otacerts{extra_str}")
         append_history("stealth", True, "disabled")
     return {"enabled": enable, "steps": steps, "status": collect_stealth_status(), "need_restart": True}
 
 
-def _rewrite_prop_file(path: Path, replacements: dict[str, str]) -> bool:
+def _rewrite_prop_file(
+    path: Path,
+    replacements: dict[str, str],
+    append_if_missing: dict[str, str] | None = None,
+) -> bool:
     orig = path.read_text(encoding="utf-8", errors="replace")
-    out_lines: list[str] = []
-    changed = False
-    for line in orig.splitlines(keepends=True):
-        stripped = line.rstrip("\r\n")
-        if "=" in stripped and not stripped.lstrip().startswith("#"):
-            k, v = stripped.split("=", 1)
-            key = k.strip()
-            if key in replacements and v != replacements[key]:
-                out_lines.append(f"{key}={replacements[key]}\n")
-                changed = True
-                continue
-        out_lines.append(line)
+    rendered, changed = _render_prop_with_replacements(
+        orig,
+        replacements,
+        append_if_missing=append_if_missing,
+    )
     if changed:
-        atomic_write(path, "".join(out_lines).encode("utf-8"), 0o644, 0, 0)
+        atomic_write(path, rendered.encode("utf-8"), 0o644, 0, 0)
     return changed
 
 
@@ -2162,7 +2299,10 @@ def _apply_pif_to_stock_fp_dir(profile: dict[str, str]) -> list[str]:
 
     modified: list[str] = []
     for pf in sorted(STOCK_FP_DIR.glob("*.prop")):
-        if _rewrite_prop_file(pf, rep):
+        extra_append: dict[str, str] | None = None
+        if pf.name == "vendor.build.prop" and profile.get("FIRST_API_LEVEL"):
+            extra_append = {"ro.board.first_api_level": profile["FIRST_API_LEVEL"]}
+        if _rewrite_prop_file(pf, rep, append_if_missing=extra_append):
             modified.append(str(pf))
     return modified
 
@@ -2205,7 +2345,15 @@ def _is_pif_modified_from_stock() -> bool:
                 continue
             dst = STOCK_FP_DIR / orig_f.name
             try:
-                if not dst.is_file() or dst.read_bytes() != orig_f.read_bytes():
+                if not dst.is_file():
+                    return True
+                dst_bytes = dst.read_bytes()
+                orig_bytes = orig_f.read_bytes()
+                if dst_bytes != orig_bytes:
+                    if orig_f.name == "vendor.build.prop":
+                        expected_stealth = _expected_stealth_vendor_prop_bytes(orig_f)
+                        if expected_stealth is not None and dst_bytes == expected_stealth:
+                            continue
                     return True
             except OSError:
                 return True
@@ -2220,9 +2368,14 @@ def _restore_stock_fp_props_from_backup() -> list[str]:
             if orig_f.name == "vendor_dlkm.build.prop":
                 continue
             dst = STOCK_FP_DIR / orig_f.name
-            orig_bytes = orig_f.read_bytes()
-            changed = (not dst.is_file()) or (dst.read_bytes() != orig_bytes)
-            atomic_write(dst, orig_bytes, 0o644, 0, 0)
+            prev_bytes = dst.read_bytes() if dst.is_file() else None
+            target_bytes = orig_f.read_bytes()
+            if orig_f.name == "vendor.build.prop" and keep_stealth_dlkm:
+                expected_stealth = _expected_stealth_vendor_prop_bytes(orig_f)
+                if expected_stealth is not None:
+                    target_bytes = expected_stealth
+            changed = prev_bytes != target_bytes
+            atomic_write(dst, target_bytes, 0o644, 0, 0)
             if changed:
                 restored_props.append(str(dst))
 
@@ -2583,6 +2736,7 @@ def collect_status() -> dict:
                         "ro.build.version.release",
                         "ro.build.version.sdk",
                         "ro.product.first_api_level",
+                        "ro.board.first_api_level",
                         "ro.product.model",
                         "ro.product.brand",
                         "ro.crypto.state",
@@ -2704,8 +2858,15 @@ WEBUI_HTML_TEMPLATE = """<!doctype html>
       <button class="okbtn" onclick="openPresetModal()">一键三绿预设</button>
       <button class="sec" onclick="doPost('/api/align-patch',{})">一键对齐补丁</button>
       <button class="sec" onclick="doPost('/api/monitor/run',{force_sync:false})">重新检测到期/吊销</button>
-      <button class="sec" onclick="doPost('/api/stealth',{enable:true})">开启 v2.3 隐身增强</button>
-      <button class="sec" onclick="doPost('/api/stealth',{enable:false})">关闭 v2.3 隐身增强</button>
+      <button class="sec" onclick="doPost('/api/stealth',{enable:true})">开启 v2.4 隐身增强</button>
+      <button class="sec" onclick="doPost('/api/stealth',{enable:false})">关闭 v2.4 隐身增强</button>
+    </div>
+    <div class="row">
+      <button class="sec" onclick="doPost('/api/keymint-ver',{version:300})">证明 V3 (300·推荐)</button>
+      <button class="sec" onclick="doPost('/api/keymint-ver',{version:400})">证明 V4 (400)</button>
+      <button class="sec" onclick="doPost('/api/keymint-ver',{version:500})">证明 V5 (500)</button>
+      <button class="sec" onclick="doPost('/api/module-hash',{enabled:false})">屏蔽 moduleHash (推荐)</button>
+      <button class="sec" onclick="doPost('/api/module-hash',{enabled:true})">透传 moduleHash</button>
     </div>
     <div class="row">
       <button class="sec" onclick="doPost('/api/mode',{mode:'keybox'})">切到 Keybox 模式</button>
@@ -2893,6 +3054,11 @@ async function loadAll() {
     b.appendChild(mkBadge('容器: ' + (st.container_running ? ('PID ' + st.container_init_pid) : '未运行'), st.container_running ? 'ok' : 'warn'));
     const stl = st.stealth || {};
     b.appendChild(mkBadge('隐身增强: ' + (stl.enabled ? '已启用' : '未完全启用'), stl.enabled ? 'ok' : 'warn'));
+    const trustCfg = (st.config && st.config.trust) || {};
+    const kmVer = (typeof trustCfg.attestation_version === 'number') ? trustCfg.attestation_version : 300;
+    const mhOn = !!trustCfg.include_module_hash;
+    b.appendChild(mkBadge('证明版本: V' + Math.floor(kmVer / 100) + ' (' + kmVer + ')', kmVer === 300 ? 'ok' : 'warn'));
+    b.appendChild(mkBadge('moduleHash: ' + (mhOn ? '已透传' : '已屏蔽'), mhOn ? 'warn' : 'ok'));
     const kb = st.keybox || {};
     if (kb.using_placeholder) {
       b.appendChild(mkBadge('Keybox: 占位链（待导入）', 'warn'));
@@ -2917,14 +3083,19 @@ async function loadAll() {
     const rel = (st.container_props && st.container_props['ro.build.version.release']) || '17';
     const sdk = (st.container_props && st.container_props['ro.build.version.sdk']) || '37';
     addKv(kv, '当前机型', model + ' · Android ' + rel + ' (SDK ' + sdk + ')');
+    addKv(
+      kv,
+      'KeyMint 证明策略',
+      'attestation_version=' + kmVer + ' (KeyMint V' + Math.floor(kmVer / 100) + ') · include_module_hash=' + (mhOn ? 'true（透传）' : 'false（已屏蔽）')
+    );
     const stlDesc = (stl.enabled ? '已启用' : '未完全启用')
-      + ' · init_wrap=' + (stl.init_wrap_v23 ? 'v2.3' : '旧版')
+      + ' · init_wrap=' + (stl.init_wrap_v23 ? 'v2.3+' : '旧版')
       + ' · selinux=' + (stl.selinux_compat_active ? '定制' : '原版')
       + ' · cmdline=' + (stl.cmdline_managed ? '已净化' : '默认')
       + ' · otacerts=' + (stl.otacerts_managed ? '私有' : '默认')
       + ' · vendor_dlkm=' + (stl.vendor_dlkm_ready ? '就绪' : '未就绪')
       + ' · serial=' + (stl.serialno || '未设');
-    addKv(kv, 'v2.3 隐身增强', stlDesc);
+    addKv(kv, 'v2.4 隐身增强', stlDesc);
     let kbDesc = '本地自签占位链（请导入 keybox.xml）';
     if (!kb.using_placeholder && kb.valid) {
       const algos = (kb.algorithms || []).join(' / ') || 'KEY';
@@ -3177,6 +3348,22 @@ def run_webui(port: int) -> None:
                     if res.get("need_restart"):
                         msg += "（请在桌面终端执行 droidloomctl restart 生效）"
                     self._send_json(200, {"message": msg, "detail": res})
+                elif self.path == "/api/keymint-ver":
+                    data = json.loads(body.decode("utf-8")) if body else {}
+                    if not isinstance(data, dict):
+                        raise ValueError("请求体必须是 JSON 对象")
+                    raw_ver = data.get("version")
+                    if isinstance(raw_ver, bool) or not isinstance(raw_ver, int):
+                        raise ValueError("version 必须为整数 300 / 400 / 500")
+                    ver, rmsg = set_attestation_version(raw_ver)
+                    self._send_json(200, {"message": f"KeyMint 证明版本已热切为 {ver}；{rmsg}", "version": ver})
+                elif self.path == "/api/module-hash":
+                    data = json.loads(body.decode("utf-8")) if body else {}
+                    if not isinstance(data, dict) or not isinstance(data.get("enabled"), bool):
+                        raise ValueError("请求体必须包含布尔字段 enabled")
+                    en, rmsg = set_include_module_hash(data["enabled"])
+                    state_txt = "透传" if en else "屏蔽"
+                    self._send_json(200, {"message": f"APEX moduleHash 已热切为{state_txt}；{rmsg}", "enabled": en})
                 elif self.path == "/api/monitor/config":
                     data = json.loads(body.decode("utf-8"))
                     if not isinstance(data, dict):
@@ -3222,12 +3409,12 @@ def run_webui(port: int) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(
         prog="bixi-keymint-ctl",
-        description="Xiaomi MIX Flip 2 (bixi) 宿主机原生 AOSP KeyMint V5 管理工具 (v2.3.0)",
+        description="Xiaomi MIX Flip 2 (bixi) 宿主机原生 AOSP KeyMint 管理工具 (v2.4.0)",
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
     sub.add_parser("status", help="查看宿主机 KeyMint 模式、CBOR 探活、Keybox 剩余天数与容器属性")
 
-    p_stl = sub.add_parser("stealth", help="管理 v2.3 容器隐身增强（进程级定向 SELinux Enforcing、cmdline/serialno、otacerts 与 vendor_dlkm）")
+    p_stl = sub.add_parser("stealth", help="管理 v2.4 容器隐身增强（进程级定向 SELinux Enforcing、/proc 过滤、uname 伪装、cmdline/serialno、otacerts 与 vendor_dlkm）")
     p_stl.add_argument("action", choices=["on", "off", "status"], help="操作类型：on 开启 / off 关闭 / status 查看状态")
 
     p_pre = sub.add_parser("preset", help="一键三绿预设（默认保留原厂 bixi 指纹 + 自动对齐补丁 + 刷新缓存）")
@@ -3262,7 +3449,13 @@ def main() -> None:
     p_pat = sub.add_parser("patch", help="设置安全补丁日期 (YYYY-MM-DD 或 auto) 并热重载")
     p_pat.add_argument("value", help="日期如 2026-06-05 或 auto")
 
-    p_mode = sub.add_parser("mode", help="在 keybox (本地 KeyMint V5) 与 qcom (硬件 TEE 直通) 模式间切换")
+    p_kver = sub.add_parser("keymint-ver", help="免重启热切换证明证书 KeyMint 版本 (300=V3 对齐原厂 / 400=V4 / 500=V5)")
+    p_kver.add_argument("version", type=int, choices=[300, 400, 500], help="目标 KeyMint 证明版本")
+
+    p_mh = sub.add_parser("module-hash", help="免重启开关证书中的 moduleHash 扩展（默认 off 避免暴露自编 AOSP APEX）")
+    p_mh.add_argument("state", choices=["on", "off"], help="on 开启 / off 关闭")
+
+    p_mode = sub.add_parser("mode", help="在 keybox (本地 KeyMint) 与 qcom (硬件 TEE 直通) 模式间切换")
     p_mode.add_argument("target", choices=["keybox", "qcom"], help="目标模式")
 
     p_mon = sub.add_parser("monitor", help="管理后台到期/吊销自动检测与自定义同步源")
@@ -3296,13 +3489,18 @@ def main() -> None:
         if trust:
             vh = str(trust.get("vb_hash", ""))
             vh_disp = f"{vh[:16]}...{vh[-16:]}" if len(vh) == 64 else vh
-            print(f"宿主机配置          : vb_hash={vh_disp}  security_patch={trust.get('security_patch', 'auto')}")
+            km_ver = trust.get("attestation_version", 300)
+            mh_on = bool(trust.get("include_module_hash", False))
+            print(
+                f"宿主机配置          : vb_hash={vh_disp}  security_patch={trust.get('security_patch', 'auto')}  "
+                f"attestation_version={km_ver}  include_module_hash={str(mh_on).lower()}"
+            )
         stl = st.get("stealth") or {}
         print(
-            "容器隐身增强 (v2.3) : "
+            "容器隐身增强 (v2.4) : "
             f"{'已启用' if stl.get('enabled') else '未完全启用'} "
-            f"(init_wrap={'v2.3' if stl.get('init_wrap_v23') else '旧版'}, "
-            f"selinux_compat={'定制' if stl.get('selinux_compat_active') else '原版'}, "
+            f"(init_wrap={'v2.3+' if stl.get('init_wrap_v23') else '旧版'}, "
+            f"selinux_compat={'定制v2.4' if stl.get('selinux_compat_active') else '原版'}, "
             f"cmdline={'已净化' if stl.get('cmdline_managed') else '默认'}, "
             f"otacerts={'私有' if stl.get('otacerts_managed') else '默认'}, "
             f"vendor_dlkm={'就绪' if stl.get('vendor_dlkm_ready') else '未就绪'}, "
@@ -3342,7 +3540,7 @@ def main() -> None:
                 res = set_stealth_state(args.action == "on")
             except Exception as exc:
                 die(str(exc))
-            print(f"[OK] 容器隐身增强 (v2.3) 已{'开启' if res['enabled'] else '关闭'}：")
+            print(f"[OK] 容器隐身增强 (v2.4) 已{'开启' if res['enabled'] else '关闭'}：")
             for s in res["steps"]:
                 print(" ", s)
             if res.get("need_restart"):
@@ -3470,6 +3668,20 @@ def main() -> None:
         except Exception as exc:
             die(str(exc))
         print(f"[OK] 安全补丁已设置为 {val}；{rmsg}")
+
+    elif args.cmd == "keymint-ver":
+        try:
+            ver, rmsg = set_attestation_version(args.version)
+        except Exception as exc:
+            die(str(exc))
+        print(f"[OK] 宿主机 KeyMint 证明版本已热切换为 {ver}（V{ver // 100}）；{rmsg}")
+
+    elif args.cmd == "module-hash":
+        try:
+            en, rmsg = set_include_module_hash(args.state == "on")
+        except Exception as exc:
+            die(str(exc))
+        print(f"[OK] 证明证书 moduleHash 扩展已{'开启' if en else '关闭'}；{rmsg}")
 
     elif args.cmd == "mode":
         try:
