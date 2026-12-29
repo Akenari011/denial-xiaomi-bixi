@@ -249,8 +249,8 @@ if [ ! -f "$STOCK_RC" ]; then
   echo "[错误] 未找到原版框架启动配置: $STOCK_RC" >&2
   exit 1
 fi
-if ! command -v unzip >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1; then
-  echo "[错误] 缺少 unzip 或 python3，请先确认宿主机工具链。" >&2
+if ! command -v python3 >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1; then
+  echo "[错误] 缺少 python3 或 curl，请先确认宿主机工具链。" >&2
   exit 1
 fi
 PTRACE_SCOPE="$(sysctl -n kernel.yama.ptrace_scope 2>/dev/null || echo 0)"
@@ -371,7 +371,23 @@ stop_droidloom
 
 echo "==> 3. 解压 CustomMyKeymint 1.4.6 到容器可写目录并修复无 awk 环境兼容性"
 mkdir -p "$MOD_DIR" "$STATE_DIR" "$OMK_DIR/logs" "$OMK_DIR/data"
-unzip -oq "$ZIP_PATH" -d "$MOD_DIR"
+python3 - "$ZIP_PATH" "$MOD_DIR" <<'PY'
+import os, stat, sys, zipfile
+zip_path, dest_dir = sys.argv[1], os.path.realpath(sys.argv[2])
+with zipfile.ZipFile(zip_path, "r") as zf:
+    for info in zf.infolist():
+        if stat.S_ISLNK(info.external_attr >> 16):
+            raise SystemExit(f"压缩包包含不支持的符号链接条目: {info.filename}")
+        target = os.path.realpath(os.path.join(dest_dir, info.filename))
+        if target != dest_dir and not target.startswith(dest_dir + os.sep):
+            raise SystemExit(f"检测到非法解压路径: {info.filename}")
+        if info.is_dir():
+            os.makedirs(target, exist_ok=True)
+        else:
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with zf.open(info, "r") as src, open(target, "wb") as dst:
+                dst.write(src.read())
+PY
 
 # 修复 daemon-injector：去除全部 awk 与 toybox awk 依赖，改用 100% 纯 POSIX shell + grep -Fq -e
 python3 - "${MOD_DIR}/daemon-injector" <<'PY'
