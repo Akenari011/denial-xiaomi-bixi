@@ -446,6 +446,7 @@ def _safe_https_fetch(
     max_bytes: int,
     timeout: int = 15,
     allowed_hosts: set[str] | None = None,
+    extra_headers: dict[str, str] | None = None,
 ) -> bytes:
     _validate_https_url(url, allowed_hosts=allowed_hosts, resolve_dns=True)
     opener = urllib.request.OpenerDirector()
@@ -459,7 +460,10 @@ def _safe_https_fetch(
     opener.add_handler(urllib.request.HTTPDefaultErrorHandler())
     opener.add_handler(urllib.request.UnknownHandler())
 
-    req = urllib.request.Request(url, headers={"User-Agent": "bixi-keymint-ctl/2.2"})
+    hdrs = {"User-Agent": "bixi-keymint-ctl/2.2"}
+    if extra_headers:
+        hdrs.update(extra_headers)
+    req = urllib.request.Request(url, headers=hdrs)
     req._bixi_redirects = 0
     with opener.open(req, timeout=timeout) as resp:
         final_url = resp.geturl()
@@ -1245,7 +1249,7 @@ def parse_pif_profile(raw_bytes: bytes) -> dict[str, str]:
             raw_map.setdefault("ID", m.group(5))
             raw_map.setdefault("INCREMENTAL", m.group(6))
 
-    keys = ("FINGERPRINT", "BRAND", "MANUFACTURER", "MODEL", "DEVICE", "PRODUCT", "SECURITY_PATCH", "ID", "INCREMENTAL")
+    keys = ("FINGERPRINT", "BRAND", "MANUFACTURER", "MODEL", "DEVICE", "PRODUCT", "SECURITY_PATCH", "ID", "INCREMENTAL", "FIRST_API_LEVEL")
     profile: dict[str, str] = {}
     for k in keys:
         if k in raw_map and raw_map[k]:
@@ -1256,6 +1260,9 @@ def parse_pif_profile(raw_bytes: bytes) -> dict[str, str]:
 
     if "SECURITY_PATCH" in profile:
         profile["SECURITY_PATCH"] = validate_patch_date(profile["SECURITY_PATCH"], allow_auto=False)
+    if "FIRST_API_LEVEL" in profile:
+        if not profile["FIRST_API_LEVEL"].isdigit() or not (21 <= int(profile["FIRST_API_LEVEL"]) <= 45):
+            raise ValueError(f"FIRST_API_LEVEL 必须为 21..=45 的整数: {profile['FIRST_API_LEVEL']}")
 
     if "BRAND" in profile and "MANUFACTURER" not in profile:
         profile["MANUFACTURER"] = profile["BRAND"]
@@ -1287,19 +1294,122 @@ def _extract_valid_patch_from_html(html: str) -> str:
     return datetime.date.today().replace(day=5).isoformat()
 
 
+def _probe_google_ota_metadata(ota_zip_url: str) -> tuple[str, str]:
+    """仅向 Google 官方 dl.google.com 发送 16 KiB Range 请求，直接读取 OTA 包头真实指纹与安全补丁。"""
+    chunk = _safe_https_fetch(
+        ota_zip_url,
+        max_bytes=32768,
+        timeout=15,
+        allowed_hosts={"dl.google.com"},
+        extra_headers={"Range": "bytes=0-16383"},
+    )
+    m_fp = re.search(rb"post-build=([^\r\n]+)", chunk)
+    if not m_fp:
+        return "", ""
+    fp = m_fp.group(1).decode("utf-8", errors="replace").strip()
+    m_patch = re.search(rb"post-security-patch-level=([^\r\n]+)", chunk)
+    patch = m_patch.group(1).decode("utf-8", errors="replace").strip() if m_patch else ""
+    return fp, patch
+
+
 def fetch_google_pixel_beta_pif() -> dict[str, str]:
-    """仅从 Google 官方公开 Android Developers Beta OTA 页面获取最新公开 Pixel Beta 指纹元数据。"""
+    """优先从 Google 官方公开正式版 OTA（匹配容器 Android 17）提取 100% 真实 Pixel 指纹，失败时回落官方 Beta OTA。"""
+    model_map = {
+        "mustang": ("Pixel 10 Pro XL", "36"),
+        "blazer": ("Pixel 10 Pro", "36"),
+        "frankel": ("Pixel 10", "36"),
+        "tegu": ("Pixel 9a", "35"),
+        "komodo": ("Pixel 9 Pro XL", "34"),
+        "caiman": ("Pixel 9 Pro", "34"),
+        "tokay": ("Pixel 9", "34"),
+        "akita": ("Pixel 8a", "34"),
+        "husky": ("Pixel 8 Pro", "34"),
+        "shiba": ("Pixel 8", "34"),
+    }
+    preferred = ("mustang", "blazer", "frankel", "komodo", "caiman", "tokay", "tegu", "husky", "shiba", "akita")
+
+    def _build_profile_from_real_fp(fp: str, patch: str, src_url: str) -> dict[str, str]:
+        m = re.match(r"^([^/]+)/([^/]+)/([^:]+):([^/]+)/([^/]+)/([^:]+):([^/]+)/(.+)$", fp)
+        if not m:
+            raise ValueError(f"无法解析官方指纹格式: {fp}")
+        brand, product, device, _, build_id, inc, _, _ = m.groups()
+        model, first_api = model_map.get(device.lower(), (f"Pixel ({device})", "34"))
+        payload = {
+            "FINGERPRINT": fp,
+            "BRAND": brand,
+            "MANUFACTURER": "Google",
+            "MODEL": model,
+            "DEVICE": device,
+            "PRODUCT": product,
+            "ID": build_id,
+            "INCREMENTAL": inc,
+            "FIRST_API_LEVEL": first_api,
+            "SOURCE": src_url,
+        }
+        if patch:
+            try:
+                payload["SECURITY_PATCH"] = validate_patch_date(patch, allow_auto=False)
+            except ValueError:
+                pass
+        return parse_pif_profile(json.dumps(payload).encode("utf-8"))
+
+    # 1. 优先抓取 Google 官方正式版 OTA（匹配当前容器 Android 17 且长期有效不过期）
+    try:
+        ota_index = "https://developers.google.com/android/ota"
+        ota_html = _safe_https_fetch(
+            ota_index,
+            max_bytes=4 * 1024 * 1024,
+            timeout=15,
+            allowed_hosts={"developers.google.com"},
+            extra_headers={"Cookie": "devsite_wall_acks=nexus-ota-tos"},
+        ).decode("utf-8", errors="replace")
+        all_links = re.findall(
+            r'https://dl\.google\.com/dl/android/aosp/([a-z0-9_]+)-ota-([a-z0-9.]+)-[0-9a-f]+\.zip',
+            ota_html,
+            flags=re.I,
+        )
+        # 筛选最新 2026+ 构建并优先匹配 Android 17 (:17/)
+        candidates: list[str] = []
+        for dev in preferred:
+            dev_links = [
+                f"https://dl.google.com/dl/android/aosp/{d}-ota-{b}"
+                for d, b in all_links
+                if d.lower() == dev and ".26" in b.lower()
+            ]
+            if dev_links:
+                # 在原 HTML 中取该机型最后一条完整 URL
+                full_m = re.findall(
+                    rf'https://dl\.google\.com/dl/android/aosp/{dev}-ota-[a-z0-9.]+\.26[0-9.]+-[0-9a-f]+\.zip',
+                    ota_html,
+                    flags=re.I,
+                )
+                if full_m:
+                    candidates.append(full_m[-1])
+        fallback_prof = None
+        for lk in candidates[:6]:
+            try:
+                fp, patch = _probe_google_ota_metadata(lk)
+                if not fp:
+                    continue
+                prof = _build_profile_from_real_fp(fp, patch, ota_index)
+                if ":17/" in fp:
+                    return prof
+                if fallback_prof is None:
+                    fallback_prof = prof
+            except Exception:
+                continue
+        if fallback_prof is not None:
+            return fallback_prof
+    except Exception:
+        pass
+
+    # 2. 兜底抓取 Google 官方 Android Developers Beta OTA（优先 Android 17 页面）
     ota_page_url = ""
     ota_html = ""
-    html = _safe_https_fetch(
-        GOOGLE_DEV_VERSIONS_URL,
-        max_bytes=2 * 1024 * 1024,
-        timeout=15,
-        allowed_hosts={"developer.android.com"},
-    ).decode("utf-8", errors="replace")
-    vers = sorted({int(x) for x in re.findall(r"/about/versions/(\d+)", html)}, reverse=True)
-    for v in vers[:3]:
-        cand = f"https://developer.android.com/about/versions/{v}/download-ota"
+    for cand in (
+        "https://developer.android.com/about/versions/17/download-ota",
+        "https://developer.android.com/about/versions/16/download-ota",
+    ):
         try:
             body = _safe_https_fetch(
                 cand,
@@ -1307,65 +1417,40 @@ def fetch_google_pixel_beta_pif() -> dict[str, str]:
                 timeout=15,
                 allowed_hosts={"developer.android.com"},
             ).decode("utf-8", errors="replace")
-            if "_beta-ota-" in body or "dl.google.com/developers/android" in body:
+            if "_beta-ota-" in body:
                 ota_page_url = cand
                 ota_html = body
                 break
         except Exception:
             continue
     if not ota_page_url:
-        raise RuntimeError("无法访问 Google 官方 Pixel Beta 页面或未找到公开 Beta 列表（可改用本地 pif.json）")
+        raise RuntimeError("无法访问 Google 官方 Pixel OTA 页面（请改用本地 pif.json）")
 
-    # 提取首个公开 Pixel Beta 机型代号与 OTA 文件名（如 komodo_beta-ota-bp22.250325.007-xxxx.zip）
-    rows = re.findall(
-        r'https://dl\.google\.com/developers/android/[^"\'\s<>]+/([a-z0-9_]+)_beta-ota-([a-z0-9.]+)-[0-9a-f]+\.zip',
+    beta_urls = re.findall(
+        r'https://dl\.google\.com/developers/android/[^"\'\s<>]+/([a-z0-9_]+)_beta-ota-[a-z0-9.]+-[0-9a-f]+\.zip',
         ota_html,
         flags=re.I,
     )
-    if not rows:
-        raise RuntimeError("未能从 Google 官方页面解析出公开 Pixel Beta OTA 条目（请手动导入 pif.json）")
-
-    # 优先选较新的常规 Pixel 手机代号
-    preferred = ("mustang", "blazer", "frankel", "komodo", "caiman", "tokay", "husky", "shiba", "akita", "tegu")
-    chosen = next(((d, b) for d, b in rows if d.lower() in preferred), rows[0])
-    device = chosen[0].lower()
-    build_id = chosen[1].upper()
-
-    sec_patch = _extract_valid_patch_from_html(ota_html)
-    ver_m = re.search(r"/about/versions/(\d+)/", ota_page_url)
-    rel_ver = ver_m.group(1) if ver_m else "16"
-    model_map = {
-        "mustang": "Pixel 10 Pro XL",
-        "blazer": "Pixel 10 Pro",
-        "frankel": "Pixel 10",
-        "tegu": "Pixel 9a",
-        "komodo": "Pixel 9 Pro XL",
-        "caiman": "Pixel 9 Pro",
-        "tokay": "Pixel 9",
-        "akita": "Pixel 8a",
-        "husky": "Pixel 8 Pro",
-        "shiba": "Pixel 8",
-    }
-    model = model_map.get(device, f"Pixel ({device})")
-    digits = re.sub(r"[^0-9]", "", build_id)
-    inc = digits[-7:] if len(digits) >= 4 else "13000000"
-    fp = f"google/{device}_beta/{device}:{rel_ver}/{build_id}/{inc}:user/release-keys"
-    return parse_pif_profile(
-        json.dumps(
-            {
-                "FINGERPRINT": fp,
-                "BRAND": "google",
-                "MANUFACTURER": "Google",
-                "MODEL": model,
-                "DEVICE": device,
-                "PRODUCT": f"{device}_beta",
-                "ID": build_id,
-                "INCREMENTAL": inc,
-                "SECURITY_PATCH": sec_patch,
-                "SOURCE": ota_page_url,
-            }
-        ).encode("utf-8")
+    full_beta_urls = re.findall(
+        r'https://dl\.google\.com/developers/android/[^"\'\s<>]+/[a-z0-9_]+_beta-ota-[a-z0-9.]+-[0-9a-f]+\.zip',
+        ota_html,
+        flags=re.I,
     )
+    if not full_beta_urls:
+        raise RuntimeError("未能从 Google 官方页面解析出公开 Pixel OTA 条目（请手动导入 pif.json）")
+
+    ordered = sorted(
+        full_beta_urls,
+        key=lambda u: next((i for i, d in enumerate(preferred) if f"/{d}_beta-ota-" in u.lower()), 99),
+    )
+    for lk in ordered[:5]:
+        try:
+            fp, patch = _probe_google_ota_metadata(lk)
+            if fp:
+                return _build_profile_from_real_fp(fp, patch or _extract_valid_patch_from_html(ota_html), ota_page_url)
+        except Exception:
+            continue
+    raise RuntimeError("无法读取 Google 官方 OTA 元数据（请手动导入 pif.json）")
 
 
 def _backup_stock_fp_once() -> bool:
@@ -1416,17 +1501,20 @@ def _apply_pif_to_stock_fp_dir(profile: dict[str, str]) -> list[str]:
             "ro.system_ext.build.fingerprint",
             "ro.product.build.fingerprint",
             "ro.vendor.build.fingerprint",
+            "ro.odm.build.fingerprint",
+            "ro.bootimage.build.fingerprint",
         ):
             rep[k] = profile["FINGERPRINT"]
     for src_k, targets in (
         ("BRAND", ("ro.product.brand", "ro.product.system.brand", "ro.product.system_ext.brand", "ro.product.product.brand", "ro.product.vendor.brand")),
         ("MANUFACTURER", ("ro.product.manufacturer", "ro.product.system.manufacturer", "ro.product.system_ext.manufacturer", "ro.product.product.manufacturer", "ro.product.vendor.manufacturer")),
         ("MODEL", ("ro.product.model", "ro.product.system.model", "ro.product.system_ext.model", "ro.product.product.model", "ro.product.vendor.model")),
-        ("DEVICE", ("ro.product.device", "ro.product.system.device", "ro.product.system_ext.device", "ro.product.product.device", "ro.product.vendor.device")),
+        ("DEVICE", ("ro.product.device", "ro.product.system.device", "ro.product.system_ext.device", "ro.product.product.device", "ro.product.vendor.device", "ro.build.product", "ro.product.board")),
         ("PRODUCT", ("ro.product.name", "ro.product.system.name", "ro.product.system_ext.name", "ro.product.product.name", "ro.product.vendor.name")),
-        ("ID", ("ro.build.id", "ro.system.build.id", "ro.vendor.build.id")),
+        ("ID", ("ro.build.id", "ro.system.build.id", "ro.vendor.build.id", "ro.product.build.id", "ro.system_ext.build.id")),
         ("INCREMENTAL", ("ro.build.version.incremental", "ro.system.build.version.incremental", "ro.vendor.build.version.incremental")),
         ("SECURITY_PATCH", ("ro.build.version.security_patch", "ro.vendor.build.security_patch")),
+        ("FIRST_API_LEVEL", ("ro.product.first_api_level",)),
     ):
         if profile.get(src_k):
             for t in targets:
