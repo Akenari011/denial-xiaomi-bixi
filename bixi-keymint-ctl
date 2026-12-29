@@ -1,51 +1,82 @@
 #!/usr/bin/env python3
-"""Xiaomi MIX Flip 2 (bixi) 宿主机原生 AOSP KeyMint V5 管理工具 (bixi-keymint-ctl)
+"""Xiaomi MIX Flip 2 (bixi) 宿主机原生 AOSP KeyMint V5 管理工具 (bixi-keymint-ctl v2.2)
 
 零容器侵入、零 ptrace、零内核 SELinux 依赖，直接通过 Droidloom 官方
-`/run/keymint/worker.sock` 通道管理宿主机 KeyMint 守护进程：
-- status           查看宿主机 KeyMint 模式、socket 实时 CBOR 探活、keybox 与容器 BL 属性
-- import-keybox    严格校验私钥配对与 Google 吊销名单并免重启热加载 keybox.xml
-- check-keybox     核对当前 keybox.xml 证书链与 Google 官方吊销名单（十六进制+十进制全兼容）
-- set-vbhash       同步 64 位 vbmeta digest 到宿主机 config.toml 与容器 droidloom-framework.rc
+`/run/keymint/worker.sock` 通道管理宿主机 KeyMint V5 守护进程：
+- status           查看运行模式、CBOR 探活、Keybox 剩余天数/吊销状态、巡检状态与容器属性
+- preset           一键三绿预设（保留原厂 bixi 指纹或应用本地 PIF / Google 官方 Pixel Beta + 对齐补丁 + 刷新缓存）
+- align-patch      一键对齐宿主机 KeyMint 安全补丁日期与容器当前系统补丁日期
+- restore-fp       一键无损还原原厂 Xiaomi MIX Flip 2 (bixi) 容器指纹与宿主机 Attestation IDs
+- import-keybox    严格校验私钥配对、有效期与 Google 吊销名单并免重启热加载 keybox.xml
+- check-keybox     核对当前 keybox.xml 证书链、剩余有效天数与 Google 官方吊销名单
+- backup/backups/restore-keybox/delete-backup/export-keybox  密钥库全套备份、恢复与导出管理
+- monitor          后台自动巡检到期/吊销提醒与用户自定义 HTTPS 同步源（零内置第三方泄露源）
+- set-vbhash       支持 auto / random / 64 位十六进制同步 vbmeta digest
 - patch            设置安全补丁日期 (YYYY-MM-DD 或 auto) 并热重载
-- mode             一键在 keybox (本地 KeyMint V5) 与 qcom (硬件 TEE 直通) 模式间无损切换
-- clear-gms        清理容器内 GMS / Play 商店缓存以便重测 Play Integrity
+- mode             一键在 keybox (本地 KeyMint V5) 与 qcom (原厂硬件 TEE 直通) 间无损切换
+- clear-gms        安全强停 GMS（不删账号）并清空 Play 商店缓存（--wipe-gms 显式彻底清空）
+- history          查看操作与巡检历史记录
 - reload           向 bixi-keymint.service 发送 SIGHUP 立即热重载
-- webui            按需启动本机 127.0.0.1:18765 网页控制台（零 innerHTML，强 Host/Origin/CSRF 防护）
+- webui            按需启动本机 127.0.0.1:18765 液态玻璃网页控制台（零 innerHTML，强 Host/Origin/CSRF 防护）
 """
 
 from __future__ import annotations
 
 import argparse
 import datetime
+import hashlib
 import hmac
 import http.server
+import ipaddress
 import json
 import os
 import re
 import secrets
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
 import tomllib
 import urllib.error
+import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
 CELL_JSON = Path("/etc/droidloom/cell.json")
 FRAMEWORK_RC = Path("/etc/droidloom/droidloom-framework.rc")
+STOCK_FP_DIR = Path("/etc/droidloom/stock-fp")
 CONFIG_TOML = Path("/etc/bixi-keymint/config.toml")
+MONITOR_TOML = Path("/etc/bixi-keymint/monitor.toml")
 STATE_DIR = Path("/var/lib/bixi-keymint")
 KEYBOX_PATH = STATE_DIR / "keybox.xml"
 STATUS_JSON_PATH = STATE_DIR / "google_attestation_status.json"
+MONITOR_STATE_PATH = STATE_DIR / "monitor_state.json"
+HISTORY_LOG_PATH = STATE_DIR / "history.log"
+ACTIVE_PIF_PATH = STATE_DIR / "active_pif.json"
 BACKUP_DIR = Path("/var/backups/bixi-keymint")
+KEYBOX_BACKUP_DIR = BACKUP_DIR / "keyboxes"
+STOCK_FP_ORIG_DIR = BACKUP_DIR / "stock-fp-orig"
 DAEMON_BIN = Path("/usr/local/bin/bixi-keybox-keymintd")
 SOCKET_PATH = Path("/run/keymint/worker.sock")
 
 GOOGLE_STATUS_URL = "https://android.googleapis.com/attestation/status"
+GOOGLE_DEV_VERSIONS_URL = "https://developer.android.com/about/versions"
 MAX_STATUS_JSON_BYTES = 10 * 1024 * 1024
+MAX_KEYBOX_BYTES = 512 * 1024
+MAX_PIF_BYTES = 64 * 1024
+MAX_HISTORY_LINES = 200
+SAFE_BACKUP_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+STOCK_BIXI_IDS = {
+    "brand": "Xiaomi",
+    "device": "bixi",
+    "product": "bixi",
+    "manufacturer": "Xiaomi",
+    "model": "2505APX7BC",
+}
+
 ANDROID_NSENTER_ENV = [
     "env",
     "PATH=/system/bin:/vendor/bin:/apex/com.android.runtime/bin",
@@ -62,6 +93,10 @@ def die(msg: str, code: int = 1) -> None:
 def require_root() -> None:
     if os.geteuid() != 0:
         die("请使用 sudo 运行 bixi-keymint-ctl。")
+
+
+def _now_iso() -> str:
+    return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
 def atomic_write(path: Path, content: bytes, mode: int, uid: int = 0, gid: int = 0) -> None:
@@ -82,6 +117,45 @@ def atomic_write(path: Path, content: bytes, mode: int, uid: int = 0, gid: int =
         except Exception:
             pass
         raise
+
+
+def append_history(action: str, ok: bool, detail: str) -> None:
+    entry = {
+        "time": _now_iso(),
+        "action": action,
+        "result": "ok" if ok else "failed",
+        "detail": detail[:500],
+    }
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        lines: list[str] = []
+        if HISTORY_LOG_PATH.is_file():
+            lines = [
+                ln for ln in HISTORY_LOG_PATH.read_text(encoding="utf-8", errors="replace").splitlines()
+                if ln.strip()
+            ]
+        lines.append(json.dumps(entry, ensure_ascii=False))
+        lines = lines[-MAX_HISTORY_LINES:]
+        atomic_write(HISTORY_LOG_PATH, ("\n".join(lines) + "\n").encode("utf-8"), 0o600, 0, 0)
+    except Exception:
+        pass
+
+
+def read_history(limit: int = 40) -> list[dict]:
+    if not HISTORY_LOG_PATH.is_file():
+        return []
+    items: list[dict] = []
+    for ln in HISTORY_LOG_PATH.read_text(encoding="utf-8", errors="replace").splitlines():
+        ln = ln.strip()
+        if not ln:
+            continue
+        try:
+            obj = json.loads(ln)
+            if isinstance(obj, dict):
+                items.append(obj)
+        except Exception:
+            pass
+    return list(reversed(items[-limit:]))
 
 
 def run_cmd(cmd: list[str], timeout: int = 15, input_bytes: bytes | None = None) -> tuple[int, str, str]:
@@ -105,22 +179,35 @@ def run_cmd(cmd: list[str], timeout: int = 15, input_bytes: bytes | None = None)
 
 
 def find_container_init_pid() -> str:
-    rc, out, _ = run_cmd(["ps", "-eo", "pid=,args="], timeout=5)
-    if rc != 0:
+    try:
+        host_mnt_ns = os.readlink("/proc/1/ns/mnt")
+    except OSError:
+        host_mnt_ns = ""
+    best = ""
+    fallback = ""
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
         return ""
-    lines = [line.strip() for line in out.splitlines() if line.strip()]
-    patterns = [
-        r"^(\d+)\s+/system/bin/init\s+second_stage\b",
-        r"^(\d+)\s+/init\s+second_stage\b",
-        r"^(\d+)\s+/system/bin/init(?:\s|$)",
-        r"^(\d+)\s+system_server(?:\s|$)",
-    ]
-    for pat in patterns:
-        for line in lines:
-            m = re.match(pat, line)
-            if m:
-                return m.group(1)
-    return ""
+    for name in entries:
+        if not name.isdigit():
+            continue
+        try:
+            if host_mnt_ns and os.readlink(f"/proc/{name}/ns/mnt") == host_mnt_ns:
+                continue
+            raw = Path(f"/proc/{name}/cmdline").read_bytes()
+        except OSError:
+            continue
+        parts = [p.decode("utf-8", errors="ignore") for p in raw.split(b"\x00") if p]
+        if not parts:
+            continue
+        if parts[0] in ("/system/bin/init", "/init") and len(parts) >= 2 and parts[1] == "second_stage":
+            return name
+        if parts[0] in ("/system/bin/init", "/init") and not best:
+            best = name
+        if parts[0] == "system_server" and not fallback:
+            fallback = name
+    return best or fallback
 
 
 def nsenter_run(cmd: list[str], timeout: int = 10) -> tuple[int, str, str]:
@@ -134,6 +221,19 @@ def nsenter_run(cmd: list[str], timeout: int = 10) -> tuple[int, str, str]:
 def _normalize_pem(raw: str) -> str:
     lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
     return "\n".join(lines) + "\n"
+
+
+def _parse_openssl_time(val: str) -> datetime.datetime | None:
+    cleaned = re.sub(r"\s+", " ", (val or "").strip())
+    if not cleaned:
+        return None
+    for fmt in ("%b %d %H:%M:%S %Y %Z", "%b %d %H:%M:%S %Y"):
+        try:
+            dt = datetime.datetime.strptime(cleaned, fmt)
+            return dt.replace(tzinfo=datetime.timezone.utc)
+        except ValueError:
+            continue
+    return None
 
 
 def _openssl_x509_info(pem_text: str) -> dict:
@@ -178,7 +278,7 @@ def _openssl_pub_match(priv_pem: str, cert_pem: str) -> bool | None:
 
 
 def parse_keybox_xml(xml_bytes: bytes, require_openssl: bool = False) -> dict:
-    if len(xml_bytes) > 512 * 1024:
+    if len(xml_bytes) > MAX_KEYBOX_BYTES:
         raise ValueError("keybox.xml 体积超过 512 KiB 上限")
     try:
         root = ET.fromstring(xml_bytes)
@@ -233,26 +333,152 @@ def parse_keybox_xml(xml_bytes: bytes, require_openssl: bool = False) -> dict:
     return {"entries": entries}
 
 
+def _is_public_ip(ip_str: str) -> bool:
+    clean = ip_str.split("%", 1)[0].strip()
+    try:
+        addr = ipaddress.ip_address(clean)
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    if (
+        addr.is_private
+        or addr.is_loopback
+        or addr.is_link_local
+        or addr.is_multicast
+        or addr.is_reserved
+        or addr.is_unspecified
+    ):
+        return False
+    return bool(addr.is_global)
+
+
+def _validate_https_url(
+    url: str,
+    allowed_hosts: set[str] | None = None,
+    resolve_dns: bool = True,
+) -> urllib.parse.ParseResult:
+    if not isinstance(url, str) or not url.strip():
+        raise ValueError("URL 不能为空")
+    url = url.strip()
+    if len(url) > 2048 or any(ord(c) < 32 or ord(c) == 127 or c in "\u0085\u2028\u2029" for c in url):
+        raise ValueError("URL 包含非法控制字符或超长")
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme.lower() != "https" or not parsed.netloc or not parsed.hostname:
+        raise ValueError(f"仅允许标准 https:// 链接: {url}")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("URL 不允许携带用户名或密码凭据")
+    try:
+        port = parsed.port or 443
+    except ValueError as exc:
+        raise ValueError("URL 端口号非法") from exc
+    if not (1 <= port <= 65535):
+        raise ValueError("URL 端口号越界")
+
+    host = parsed.hostname.lower().rstrip(".")
+    if not host:
+        raise ValueError("URL 主机名为空")
+    if allowed_hosts is not None and host not in allowed_hosts:
+        raise ValueError(f"目标域名不在允许白名单中: {host}")
+    if (
+        host in ("localhost", "localhost.localdomain")
+        or host.endswith(".localhost")
+        or host.endswith(".local")
+        or host.endswith(".internal")
+    ):
+        raise ValueError(f"拒绝访问本机或内网域名: {host}")
+
+    # 字面量 IP 必须为公网 IP
+    is_literal_ip = False
+    try:
+        ipaddress.ip_address(host.split("%", 1)[0])
+        is_literal_ip = True
+    except ValueError:
+        is_literal_ip = False
+    if is_literal_ip and not _is_public_ip(host):
+        raise ValueError(f"拒绝访问私网、回环或保留 IP 地址: {host}")
+
+    if resolve_dns:
+        try:
+            infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except OSError as exc:
+            raise ValueError(f"无法解析目标主机 {host}: {exc}") from exc
+        if not infos:
+            raise ValueError(f"目标主机 {host} 未解析到任何地址")
+        for item in infos:
+            ip_s = item[4][0]
+            if not _is_public_ip(ip_s):
+                raise ValueError(f"目标主机 {host} 解析到非公网地址 ({ip_s})，已拦截 SSRF")
+    return parsed
+
+
+class _SafeHTTPSRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def __init__(self, allowed_hosts: set[str] | None = None, max_redirects: int = 3) -> None:
+        super().__init__()
+        self.allowed_hosts = allowed_hosts
+        self.max_redirects = max_redirects
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        count = getattr(req, "_bixi_redirects", 0) + 1
+        if count > self.max_redirects:
+            raise ValueError(f"HTTPS 重定向次数超过上限 ({self.max_redirects})")
+        target = urllib.parse.urljoin(req.full_url, newurl)
+        _validate_https_url(target, allowed_hosts=self.allowed_hosts, resolve_dns=True)
+        new_req = super().redirect_request(req, fp, code, msg, headers, target)
+        if new_req is not None:
+            new_req._bixi_redirects = count
+        return new_req
+
+
+def _safe_https_fetch(
+    url: str,
+    max_bytes: int,
+    timeout: int = 15,
+    allowed_hosts: set[str] | None = None,
+) -> bytes:
+    _validate_https_url(url, allowed_hosts=allowed_hosts, resolve_dns=True)
+    opener = urllib.request.OpenerDirector()
+    proxies = urllib.request.getproxies()
+    https_proxy = proxies.get("https")
+    if https_proxy:
+        opener.add_handler(urllib.request.ProxyHandler({"https": https_proxy}))
+    opener.add_handler(urllib.request.HTTPSHandler())
+    opener.add_handler(_SafeHTTPSRedirectHandler(allowed_hosts=allowed_hosts, max_redirects=3))
+    opener.add_handler(urllib.request.HTTPErrorProcessor())
+    opener.add_handler(urllib.request.HTTPDefaultErrorHandler())
+    opener.add_handler(urllib.request.UnknownHandler())
+
+    req = urllib.request.Request(url, headers={"User-Agent": "bixi-keymint-ctl/2.2"})
+    req._bixi_redirects = 0
+    with opener.open(req, timeout=timeout) as resp:
+        final_url = resp.geturl()
+        if final_url:
+            _validate_https_url(final_url, allowed_hosts=allowed_hosts, resolve_dns=False)
+        data = resp.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError(f"远端响应体积超过 {max_bytes} 字节上限")
+    return data
+
+
 def load_google_revocation_status(offline: bool = False) -> tuple[dict, str]:
     raw_obj = None
     source = "无可用吊销名单"
     if not offline:
         try:
-            req = urllib.request.Request(
+            data = _safe_https_fetch(
                 GOOGLE_STATUS_URL,
-                headers={"User-Agent": "bixi-keymint-ctl/1.0"},
+                MAX_STATUS_JSON_BYTES,
+                timeout=10,
+                allowed_hosts={"android.googleapis.com"},
             )
-            with urllib.request.urlopen(req, timeout=10) as resp:
-                data = resp.read(MAX_STATUS_JSON_BYTES + 1)
-            if len(data) <= MAX_STATUS_JSON_BYTES:
-                parsed = json.loads(data.decode("utf-8"))
-                if isinstance(parsed, dict) and isinstance(parsed.get("entries"), dict):
-                    raw_obj = parsed
-                    source = "Google 在线最新名单"
-                    try:
-                        atomic_write(STATUS_JSON_PATH, data, 0o644, 0, 0)
-                    except Exception:
-                        pass
+            parsed = json.loads(data.decode("utf-8"))
+            if isinstance(parsed, dict) and isinstance(parsed.get("entries"), dict):
+                raw_obj = parsed
+                source = "Google 在线最新名单"
+                try:
+                    atomic_write(STATUS_JSON_PATH, data, 0o644, 0, 0)
+                except Exception:
+                    pass
         except Exception:
             pass
 
@@ -273,26 +499,26 @@ def load_google_revocation_status(offline: bool = False) -> tuple[dict, str]:
     return normalized, source
 
 
-def check_keybox_details(offline: bool = False) -> dict:
-    if not KEYBOX_PATH.is_file():
-        return {
-            "present": False,
-            "using_placeholder": True,
-            "path": str(KEYBOX_PATH),
-            "note": "尚未导入用户 keybox.xml（宿主机守护进程当前使用本地自签锁定占位链）",
-        }
-    try:
-        parsed = parse_keybox_xml(KEYBOX_PATH.read_bytes(), require_openssl=False)
-    except Exception as exc:
-        return {"present": True, "valid": False, "path": str(KEYBOX_PATH), "error": str(exc)}
-
+def inspect_keybox_bytes(xml_bytes: bytes, offline: bool = False) -> dict:
+    parsed = parse_keybox_xml(xml_bytes, require_openssl=False)
     rev_entries, rev_source = load_google_revocation_status(offline=offline)
+    now_utc = datetime.datetime.now(datetime.timezone.utc)
     any_revoked = False
     any_unknown = False
+    any_expired = False
     is_aosp_test = False
+    earliest_expiry: datetime.datetime | None = None
+    algorithms: list[str] = []
+    leaf_serials: list[str] = []
+
     for entry in parsed["entries"]:
-        for c in entry["certs"]:
+        algo = entry["algorithm"].upper()
+        if algo not in algorithms:
+            algorithms.append(algo)
+        for idx, c in enumerate(entry["certs"]):
             s_hex = c["serial"].replace(":", "").strip().lower()
+            if idx == 0 and s_hex:
+                leaf_serials.append(s_hex)
             if not s_hex:
                 c["revocation"] = "UNKNOWN (缺少 openssl 或序列号不可读)"
                 any_unknown = True
@@ -312,6 +538,21 @@ def check_keybox_details(offline: bool = False) -> dict:
                     any_unknown = True
                 else:
                     c["revocation"] = "OK"
+
+            exp_dt = _parse_openssl_time(c.get("not_after", ""))
+            if exp_dt is not None:
+                c["expires_iso"] = exp_dt.strftime("%Y-%m-%d")
+                if exp_dt < now_utc:
+                    any_expired = True
+                    c["expired"] = True
+                else:
+                    c["expired"] = False
+                if earliest_expiry is None or exp_dt < earliest_expiry:
+                    earliest_expiry = exp_dt
+            else:
+                c["expires_iso"] = ""
+                c["expired"] = False
+
             subj_iss = f"{c['subject']} {c['issuer']}"
             if (
                 "Android Keystore Software Attestation" in subj_iss
@@ -320,21 +561,53 @@ def check_keybox_details(offline: bool = False) -> dict:
             ):
                 is_aosp_test = True
 
+    days_remaining: int | None = None
+    earliest_expiry_str = ""
+    if earliest_expiry is not None:
+        delta = earliest_expiry - now_utc
+        days_remaining = int(delta.total_seconds() // 86400)
+        earliest_expiry_str = earliest_expiry.strftime("%Y-%m-%d")
+
     return {
         "present": True,
         "using_placeholder": False,
         "valid": True,
-        "path": str(KEYBOX_PATH),
+        "sha256": hashlib.sha256(xml_bytes).hexdigest(),
+        "algorithms": algorithms,
+        "leaf_serials": leaf_serials,
         "revocation_source": rev_source,
         "any_revoked": any_revoked,
         "any_unknown": any_unknown,
+        "any_expired": any_expired,
         "is_aosp_test": is_aosp_test,
+        "earliest_expiry": earliest_expiry_str,
+        "days_remaining": days_remaining,
         "entries": parsed["entries"],
     }
 
 
+def check_keybox_details(offline: bool = False) -> dict:
+    if not KEYBOX_PATH.is_file():
+        return {
+            "present": False,
+            "using_placeholder": True,
+            "path": str(KEYBOX_PATH),
+            "note": "尚未导入用户 keybox.xml（宿主机守护进程当前使用本地自签锁定占位链）",
+        }
+    try:
+        raw = KEYBOX_PATH.read_bytes()
+        st = KEYBOX_PATH.stat()
+        res = inspect_keybox_bytes(raw, offline=offline)
+        res["path"] = str(KEYBOX_PATH)
+        res["file_mtime"] = datetime.datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M:%S")
+        res["size"] = st.st_size
+        return res
+    except Exception as exc:
+        return {"present": True, "valid": False, "path": str(KEYBOX_PATH), "error": str(exc)}
+
+
 def reload_daemon() -> str:
-    rc, _, err = run_cmd(["systemctl", "is-active", "--quiet", "bixi-keymint.service"], timeout=5)
+    rc, _, _ = run_cmd(["systemctl", "is-active", "--quiet", "bixi-keymint.service"], timeout=5)
     if rc == 0:
         rc2, _, err2 = run_cmd(["systemctl", "kill", "-s", "HUP", "bixi-keymint.service"], timeout=5)
         if rc2 == 0:
@@ -343,35 +616,257 @@ def reload_daemon() -> str:
     return "bixi-keymint.service 当前未处于运行态（将在下次容器请求按需激活时自动载入最新配置）"
 
 
-def install_keybox_bytes(xml_bytes: bytes, source_label: str) -> dict:
-    # 1) 优先用守护进程自身静态内置 OpenSSL 3 + AOSP PKCS#8 解析器校验
-    daemon_validated = False
-    if DAEMON_BIN.is_file():
-        with tempfile.NamedTemporaryFile(prefix="kb_val_", suffix=".xml", delete=False) as tf:
-            tf.write(xml_bytes)
-            tmp_val = Path(tf.name)
+def backup_current_keybox(tag: str = "manual") -> dict:
+    if not KEYBOX_PATH.is_file():
+        raise FileNotFoundError(f"当前不存在 {KEYBOX_PATH}，无法备份")
+    KEYBOX_BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(KEYBOX_BACKUP_DIR, 0o700)
+    raw = KEYBOX_PATH.read_bytes()
+    sha = hashlib.sha256(raw).hexdigest()
+    safe_tag = re.sub(r"[^A-Za-z0-9_-]", "", tag)[:24] or "manual"
+    ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    fname = f"keybox_{ts}_{safe_tag}_{sha[:8]}.xml"
+    dst = KEYBOX_BACKUP_DIR / fname
+    atomic_write(dst, raw, 0o600, 0, 0)
+    append_history("backup", True, f"已备份为 {fname} (sha256={sha[:12]})")
+    return {"name": fname, "path": str(dst), "sha256": sha, "size": len(raw)}
+
+
+def list_keybox_backups() -> list[dict]:
+    items: list[dict] = []
+    if not KEYBOX_BACKUP_DIR.is_dir():
+        return items
+    collected: list[tuple[float, int, Path]] = []
+    try:
+        entries = list(KEYBOX_BACKUP_DIR.iterdir())
+    except OSError:
+        return items
+    for p in entries:
+        if not SAFE_BACKUP_NAME_RE.match(p.name):
+            continue
         try:
-            rc, out, err = run_cmd([str(DAEMON_BIN), "--validate-keybox", str(tmp_val)], timeout=10)
-            if rc != 0:
-                raise ValueError((err or out).strip() or "守护进程校验 keybox.xml 失败")
-            daemon_validated = True
-        finally:
-            tmp_val.unlink(missing_ok=True)
+            if p.is_symlink() or not p.is_file():
+                continue
+            st = p.stat()
+            collected.append((st.st_mtime, st.st_size, p))
+        except OSError:
+            continue
+    collected.sort(key=lambda t: t[0], reverse=True)
+    for mtime, size, p in collected:
+        try:
+            if p.is_symlink():
+                continue
+            raw = p.read_bytes()
+            items.append({
+                "name": p.name,
+                "size": size,
+                "mtime": datetime.datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M:%S"),
+                "sha256": hashlib.sha256(raw).hexdigest()[:16],
+            })
+        except OSError:
+            continue
+    return items
 
-    # 2) 二次 Python 解析（守护进程已用静态 OpenSSL 3 严校时，不硬依赖宿主机外部 openssl CLI）
+
+def _resolve_backup_path(name: str) -> Path:
+    if not SAFE_BACKUP_NAME_RE.match(name):
+        raise ValueError(f"非法的备份文件名: {name}")
+    KEYBOX_BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+    target = (KEYBOX_BACKUP_DIR / name).resolve()
+    if target.parent != KEYBOX_BACKUP_DIR.resolve():
+        raise ValueError("拒绝目录穿越路径")
+    if not target.is_file():
+        raise FileNotFoundError(f"备份文件不存在: {name}")
+    return target
+
+
+def delete_keybox_backup(name: str) -> str:
+    target = _resolve_backup_path(name)
+    target.unlink()
+    append_history("delete-backup", True, f"已删除备份 {name}")
+    return name
+
+
+_PROTECTED_EXPORT_DIRS = (
+    Path("/etc"),
+    Path("/usr"),
+    Path("/bin"),
+    Path("/sbin"),
+    Path("/lib"),
+    Path("/lib64"),
+    Path("/boot"),
+    Path("/proc"),
+    Path("/sys"),
+    Path("/dev"),
+    Path("/run"),
+    Path("/opt"),
+    Path("/srv"),
+    Path("/root"),
+    Path("/var/lib"),
+)
+
+
+def _path_within_home_a_safely(raw_parent: Path, resolved_dst: Path) -> bool:
+    home_a = Path("/home/a")
+    if not home_a.exists() or home_a.is_symlink() or not home_a.is_dir():
+        return False
+    home_a_res = home_a.resolve()
+    if not resolved_dst.is_relative_to(home_a_res):
+        return False
+    # 确保从 /home/a 到目标父目录链上不存在任何符号链接，防止目录穿越提权 chown
+    cur = raw_parent
+    if not cur.is_absolute():
+        cur = Path.cwd() / cur
+    checked: list[Path] = []
+    probe = cur
+    while True:
+        checked.append(probe)
+        if probe == home_a or probe == probe.parent:
+            break
+        probe = probe.parent
+    if home_a not in checked:
+        return False
+    for p in checked:
+        if p.is_symlink():
+            return False
+    return True
+
+
+def export_current_keybox(dest_path: str | None = None) -> str:
+    if not KEYBOX_PATH.is_file():
+        raise FileNotFoundError(f"当前不存在 {KEYBOX_PATH}，无法导出")
+    ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    home_a = Path("/home/a")
+    uid, gid = 0, 0
+
+    if dest_path:
+        raw_input = Path(dest_path)
+        if raw_input.is_symlink():
+            raise ValueError("拒绝导出到符号链接路径")
+        if raw_input.exists() and raw_input.is_dir():
+            raw_dst = raw_input / f"keybox_export_{ts}.xml"
+        else:
+            raw_dst = raw_input
+        if raw_dst.suffix.lower() != ".xml" or not raw_dst.name or raw_dst.name in (".", ".."):
+            raise ValueError("导出目标文件名必须以 .xml 结尾")
+        if raw_dst.exists() or raw_dst.is_symlink():
+            raise ValueError(f"目标文件已存在（为防意外覆写已拒绝）: {raw_dst}")
+
+        raw_parent = raw_dst.parent
+        if not raw_parent.exists() or not raw_parent.is_dir():
+            raise FileNotFoundError(f"导出目标父目录不存在: {raw_parent}")
+        resolved_parent = raw_parent.resolve()
+        resolved_dst = resolved_parent / raw_dst.name
+        if resolved_dst.exists() or resolved_dst.is_symlink():
+            raise ValueError(f"解析后的目标文件已存在（为防覆写已拒绝）: {resolved_dst}")
+
+        # 拦截通过 /home/a/... 含 .. 或符号链接逃逸到其它目录的穿越企图
+        if str(raw_input).startswith("/home/a/"):
+            if not _path_within_home_a_safely(raw_parent, resolved_dst):
+                raise ValueError("拒绝跨越 /home/a 边界或包含符号链接的导出路径")
+
+        # 拒绝写入任何受保护系统目录
+        for prot in _PROTECTED_EXPORT_DIRS:
+            try:
+                prot_res = prot.resolve()
+            except OSError:
+                prot_res = prot
+            if resolved_parent == prot_res or resolved_parent.is_relative_to(prot_res):
+                raise ValueError(f"拒绝向受保护系统目录导出 keybox: {resolved_parent}")
+
+        dst = resolved_dst
+        if _path_within_home_a_safely(raw_parent, resolved_dst):
+            try:
+                import pwd
+                pw = pwd.getpwnam("a")
+                uid, gid = pw.pw_uid, pw.pw_gid
+            except Exception:
+                uid, gid = 0, 0
+    else:
+        dl = home_a / "Downloads"
+        if (
+            home_a.exists()
+            and not home_a.is_symlink()
+            and home_a.is_dir()
+            and dl.exists()
+            and not dl.is_symlink()
+            and dl.is_dir()
+            and dl.resolve().is_relative_to(home_a.resolve())
+        ):
+            dst = dl.resolve() / f"keybox_export_{ts}.xml"
+            try:
+                import pwd
+                pw = pwd.getpwnam("a")
+                uid, gid = pw.pw_uid, pw.pw_gid
+            except Exception:
+                uid, gid = 0, 0
+        else:
+            exp_dir = BACKUP_DIR / "exports"
+            exp_dir.mkdir(parents=True, exist_ok=True)
+            os.chmod(exp_dir, 0o700)
+            dst = exp_dir / f"keybox_export_{ts}.xml"
+        if dst.exists() or dst.is_symlink():
+            dst = dst.with_name(f"keybox_export_{ts}_{secrets.token_hex(3)}.xml")
+
+    raw = KEYBOX_PATH.read_bytes()
+    atomic_write(dst, raw, 0o600, uid, gid)
+    append_history("export-keybox", True, f"已导出至 {dst}")
+    return str(dst)
+
+
+def validate_keybox_with_daemon(xml_bytes: bytes) -> bool:
+    if not DAEMON_BIN.is_file():
+        return False
+    with tempfile.NamedTemporaryFile(prefix="kb_val_", suffix=".xml", delete=False) as tf:
+        tf.write(xml_bytes)
+        tmp_val = Path(tf.name)
+    try:
+        rc, out, err = run_cmd([str(DAEMON_BIN), "--validate-keybox", str(tmp_val)], timeout=10)
+        if rc != 0:
+            raise ValueError((err or out).strip() or "守护进程校验 keybox.xml 失败")
+        return True
+    finally:
+        tmp_val.unlink(missing_ok=True)
+
+
+def install_keybox_bytes(xml_bytes: bytes, source_label: str, require_unrevoked: bool = False) -> dict:
+    daemon_validated = validate_keybox_with_daemon(xml_bytes)
     parsed = parse_keybox_xml(xml_bytes, require_openssl=(not daemon_validated))
+    preview = inspect_keybox_bytes(xml_bytes, offline=False)
+    if require_unrevoked:
+        if preview.get("any_revoked"):
+            raise ValueError("目标 keybox 命中 Google 吊销名单，已拒绝覆盖当前密钥")
+        if preview.get("any_expired"):
+            raise ValueError("目标 keybox 证书已过期，已拒绝覆盖当前密钥")
+        if preview.get("any_unknown"):
+            raise ValueError("无法核验 Google 吊销名单（离线或缺少 openssl），已拒绝自动覆盖当前密钥")
+        if preview.get("is_aosp_test"):
+            raise ValueError("目标 keybox 为 AOSP 测试软根，已拒绝覆盖当前密钥")
+        if preview.get("days_remaining") is None:
+            raise ValueError("无法解析目标 keybox 证书有效期，已拒绝覆盖当前密钥")
 
-    BACKUP_DIR.mkdir(parents=True, exist_ok=True)
     if KEYBOX_PATH.is_file():
-        ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-        shutil.copy2(KEYBOX_PATH, BACKUP_DIR / f"keybox.xml.{ts}")
+        try:
+            backup_current_keybox("auto")
+        except Exception:
+            pass
     atomic_write(KEYBOX_PATH, xml_bytes, 0o600, 0, 0)
     reload_msg = reload_daemon()
-    details = check_keybox_details(offline=False)
+    details = check_keybox_details(offline=True)
     details["source"] = source_label
     details["reload"] = reload_msg
     details["parsed_keys"] = len(parsed["entries"])
+    append_history(
+        "import-keybox",
+        True,
+        f"来源={source_label} sha256={details.get('sha256', '')[:12]} revoked={details.get('any_revoked')} days={details.get('days_remaining')}",
+    )
     return details
+
+
+def restore_keybox_backup(name: str) -> dict:
+    target = _resolve_backup_path(name)
+    return install_keybox_bytes(target.read_bytes(), f"备份恢复:{name}")
 
 
 def _split_toml_comment(value_and_rest: str) -> str:
@@ -401,6 +896,12 @@ def _split_toml_comment(value_and_rest: str) -> str:
     return ""
 
 
+def _toml_escape(val: str) -> str:
+    if any(ord(c) < 32 or ord(c) == 127 or c in "\u0085\u2028\u2029" for c in val):
+        raise ValueError("配置值包含非法控制字符或行分隔符")
+    return val.replace("\\", "\\\\").replace('"', '\\"')
+
+
 def update_toml_section_keys(text: str, section: str, updates: dict[str, str]) -> str:
     lines = text.splitlines(keepends=True)
     if lines and not lines[-1].endswith("\n"):
@@ -408,10 +909,11 @@ def update_toml_section_keys(text: str, section: str, updates: dict[str, str]) -
     header_re = re.compile(r"^[ \t]*(\[\[?)([A-Za-z0-9_.-]+)(\]\]?)[ \t]*(?:#.*)?$")
     key_re = re.compile(r"^([ \t]*)([A-Za-z0-9_-]+)([ \t]*=[ \t]*)(.*)$")
 
+    escaped_updates = {k: _toml_escape(v) for k, v in updates.items()}
     out: list[str] = []
     in_sec = False
     seen_sec = False
-    remaining = dict(updates)
+    remaining = dict(escaped_updates)
 
     for line in lines:
         stripped = line.rstrip("\r\n")
@@ -452,15 +954,23 @@ def update_toml_section_keys(text: str, section: str, updates: dict[str, str]) -
     return result
 
 
-def set_security_patch(value: str) -> tuple[str, str]:
+def validate_patch_date(value: str, allow_auto: bool = True) -> str:
     value = value.strip()
-    if value != "auto":
-        try:
-            d = datetime.date.fromisoformat(value)
-        except ValueError as exc:
-            raise ValueError("日期格式必须为真实公历 YYYY-MM-DD（如 2026-06-05）或 auto") from exc
-        if len(value) != 10 or d.isoformat() != value:
-            raise ValueError("日期格式必须为 YYYY-MM-DD 或 auto")
+    if value == "auto":
+        if not allow_auto:
+            raise ValueError("安全补丁日期必须为真实公历 YYYY-MM-DD（不能为 auto）")
+        return value
+    try:
+        d = datetime.date.fromisoformat(value)
+    except ValueError as exc:
+        raise ValueError("日期格式必须为真实公历 YYYY-MM-DD（如 2026-06-05）" + (" 或 auto" if allow_auto else "")) from exc
+    if len(value) != 10 or d.isoformat() != value or not (2018 <= d.year <= 2099):
+        raise ValueError("日期格式必须为 YYYY-MM-DD（2018-2099）" + (" 或 auto" if allow_auto else ""))
+    return value
+
+
+def set_security_patch(value: str) -> tuple[str, str]:
+    value = validate_patch_date(value)
     if not CONFIG_TOML.is_file():
         raise FileNotFoundError(f"未找到 {CONFIG_TOML}，请先运行部署脚本。")
     new_text = update_toml_section_keys(
@@ -469,13 +979,29 @@ def set_security_patch(value: str) -> tuple[str, str]:
         {"security_patch": value},
     )
     atomic_write(CONFIG_TOML, new_text.encode("utf-8"), 0o600, 0, 0)
-    return value, reload_daemon()
+    rmsg = reload_daemon()
+    append_history("patch", True, f"security_patch={value}")
+    return value, rmsg
 
 
-def set_vbmeta_hash(digest: str) -> tuple[list[str], str]:
-    digest = digest.strip().lower()
-    if not re.match(r"^[0-9a-f]{64}$", digest):
-        raise ValueError("vbmeta digest 必须为 64 位十六进制字符串")
+def resolve_vbhash_input(spec: str) -> str:
+    raw = spec.strip().lower()
+    if raw == "auto":
+        mid = "bixi"
+        try:
+            mid = Path("/etc/machine-id").read_text(encoding="utf-8").strip() or "bixi"
+        except OSError:
+            pass
+        return hashlib.sha256(f"bixi-vbmeta:{mid}".encode("utf-8")).hexdigest()
+    if raw == "random":
+        return secrets.token_hex(32)
+    if not re.match(r"^[0-9a-f]{64}$", raw):
+        raise ValueError("vbmeta digest 必须为 auto、random 或 64 位十六进制字符串")
+    return raw
+
+
+def set_vbmeta_hash(digest_or_mode: str) -> tuple[str, list[str], str]:
+    digest = resolve_vbhash_input(digest_or_mode)
     updated: list[str] = []
     if CONFIG_TOML.is_file():
         new_cfg = update_toml_section_keys(
@@ -494,7 +1020,9 @@ def set_vbmeta_hash(digest: str) -> tuple[list[str], str]:
             updated.append(str(FRAMEWORK_RC))
     if not updated:
         raise FileNotFoundError("未找到可更新的 config.toml 或 droidloom-framework.rc")
-    return updated, reload_daemon()
+    rmsg = reload_daemon()
+    append_history("set-vbhash", True, f"mode={digest_or_mode} digest={digest[:16]}...")
+    return digest, updated, rmsg
 
 
 def _unit_state(unit: str) -> str:
@@ -611,6 +1139,7 @@ def switch_mode(mode: str) -> str:
             )
         rc_sync = _ensure_bixi_keymint_rc_block()
         rc_note = "已同步恢复容器 BL 锁定与禁 RKP 块" if rc_sync else "容器 BL 锁定块已对齐"
+        append_history("mode", True, "切换至 keybox 模式")
         return (
             f"已切换至 keybox 模式（宿主机 AOSP KeyMint V5，{rc_note}），探活通过：{out2.strip()}。"
             "请在桌面终端执行 droidloomctl restart 生效。"
@@ -627,6 +1156,7 @@ def switch_mode(mode: str) -> str:
             raise RuntimeError(f"启用 qcom-keymint.socket 失败（已自动回滚 bixi-keymint）: {err.strip()}")
         stripped = _strip_bixi_keymint_rc_block()
         rc_note = "已清理容器内禁 RKP 与伪造 vbmeta 属性块，恢复原厂 RKP 签发" if stripped else "容器 framework.rc 已处于干净态"
+        append_history("mode", True, "切回 qcom 硬件 TEE 模式")
         return (
             f"已切换回 qcom 模式（原厂高通硬件 TEE 直通，{rc_note}）。"
             "请在桌面终端执行 droidloomctl restart 生效。"
@@ -654,7 +1184,577 @@ def clear_gms_cache(wipe_gms: bool = False) -> list[str]:
         msgs.append(f"[OK] 已清空 com.android.vending 缓存: {out2.strip() or 'Success'}")
     else:
         msgs.append(f"[提示] 清空 com.android.vending 失败 ({rc2}): {(err2 or out2).strip()}")
+    append_history("clear-gms", True, f"wipe_gms={wipe_gms}")
     return msgs
+
+
+# ==================== PIF 指纹解析、一键三绿预设与原厂指纹保护 ====================
+
+def _sanitize_prop_val(val: str, field: str) -> str:
+    s = str(val).strip()
+    if len(s) > 256 or not all(32 <= ord(c) <= 126 for c in s):
+        raise ValueError(f"PIF 字段 {field} 含非可打印 ASCII 字符或超长")
+    return s
+
+
+def parse_pif_profile(raw_bytes: bytes) -> dict[str, str]:
+    if len(raw_bytes) > MAX_PIF_BYTES:
+        raise ValueError("PIF 文件体积超过 64 KiB 上限")
+    text = raw_bytes.decode("utf-8", errors="strict").strip()
+    if not text:
+        raise ValueError("PIF 内容为空")
+
+    raw_map: dict[str, str] = {}
+    if text.startswith("{"):
+        try:
+            obj = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"PIF JSON 语法无效: {exc}") from exc
+        if not isinstance(obj, dict):
+            raise ValueError("PIF JSON 根必须是对象")
+        for k, v in obj.items():
+            if v is not None and not isinstance(v, bool) and isinstance(v, (str, int, float)):
+                raw_map[str(k).strip().upper()] = str(v).strip()
+    else:
+        for ln in text.splitlines():
+            s = ln.strip()
+            if not s or s.startswith("#") or "=" not in s:
+                continue
+            k, v = s.split("=", 1)
+            raw_map[k.strip().upper()] = v.strip().strip('"').strip("'")
+
+    # 兼容直接提供 FINGERPRINT 推导 BRAND/PRODUCT/DEVICE/ID/INCREMENTAL
+    fp = raw_map.get("FINGERPRINT", "")
+    if fp:
+        m = re.match(r"^([^/]+)/([^/]+)/([^:]+):([^/]+)/([^/]+)/([^:]+):([^/]+)/(.+)$", fp)
+        if m:
+            raw_map.setdefault("BRAND", m.group(1))
+            raw_map.setdefault("PRODUCT", m.group(2))
+            raw_map.setdefault("DEVICE", m.group(3))
+            raw_map.setdefault("ID", m.group(5))
+            raw_map.setdefault("INCREMENTAL", m.group(6))
+
+    keys = ("FINGERPRINT", "BRAND", "MANUFACTURER", "MODEL", "DEVICE", "PRODUCT", "SECURITY_PATCH", "ID", "INCREMENTAL")
+    profile: dict[str, str] = {}
+    for k in keys:
+        if k in raw_map and raw_map[k]:
+            profile[k] = _sanitize_prop_val(raw_map[k], k)
+
+    if not profile.get("FINGERPRINT") and not (profile.get("BRAND") and profile.get("DEVICE") and profile.get("MODEL")):
+        raise ValueError("PIF 缺少必要的 FINGERPRINT 或 BRAND/DEVICE/MODEL 字段")
+
+    if "SECURITY_PATCH" in profile:
+        profile["SECURITY_PATCH"] = validate_patch_date(profile["SECURITY_PATCH"], allow_auto=False)
+
+    if "BRAND" in profile and "MANUFACTURER" not in profile:
+        profile["MANUFACTURER"] = profile["BRAND"]
+    if "DEVICE" in profile and "PRODUCT" not in profile:
+        profile["PRODUCT"] = profile["DEVICE"]
+    return profile
+
+
+def _extract_valid_patch_from_html(html: str) -> str:
+    # 优先匹配紧邻 Security patch 的合法公历日期
+    near = re.findall(r"(?:security\s+patch[^0-9]{0,40})(202[4-9]-\d{2}-\d{2})", html, flags=re.I)
+    for cand in near:
+        try:
+            return validate_patch_date(cand, allow_auto=False)
+        except ValueError:
+            continue
+    # 其次筛选页面中全部合法公历 YYYY-MM-DD（优先 -05 Android 常规安全补丁日）
+    valid_dates: list[str] = []
+    for cand in re.findall(r"\b(202[4-9]-\d{2}-\d{2})\b", html):
+        try:
+            valid_dates.append(validate_patch_date(cand, allow_auto=False))
+        except ValueError:
+            continue
+    day05 = sorted({d for d in valid_dates if d.endswith("-05")}, reverse=True)
+    if day05:
+        return day05[0]
+    if valid_dates:
+        return sorted(set(valid_dates), reverse=True)[0]
+    return datetime.date.today().replace(day=5).isoformat()
+
+
+def fetch_google_pixel_beta_pif() -> dict[str, str]:
+    """仅从 Google 官方公开 Android Developers Beta OTA 页面获取最新公开 Pixel Beta 指纹元数据。"""
+    ota_page_url = ""
+    ota_html = ""
+    html = _safe_https_fetch(
+        GOOGLE_DEV_VERSIONS_URL,
+        max_bytes=2 * 1024 * 1024,
+        timeout=15,
+        allowed_hosts={"developer.android.com"},
+    ).decode("utf-8", errors="replace")
+    vers = sorted({int(x) for x in re.findall(r"/about/versions/(\d+)", html)}, reverse=True)
+    for v in vers[:3]:
+        cand = f"https://developer.android.com/about/versions/{v}/download-ota"
+        try:
+            body = _safe_https_fetch(
+                cand,
+                max_bytes=2 * 1024 * 1024,
+                timeout=15,
+                allowed_hosts={"developer.android.com"},
+            ).decode("utf-8", errors="replace")
+            if "_beta-ota-" in body or "dl.google.com/developers/android" in body:
+                ota_page_url = cand
+                ota_html = body
+                break
+        except Exception:
+            continue
+    if not ota_page_url:
+        raise RuntimeError("无法访问 Google 官方 Pixel Beta 页面或未找到公开 Beta 列表（可改用本地 pif.json）")
+
+    # 提取首个公开 Pixel Beta 机型代号与 OTA 文件名（如 komodo_beta-ota-bp22.250325.007-xxxx.zip）
+    rows = re.findall(
+        r'https://dl\.google\.com/developers/android/[^"\'\s<>]+/([a-z0-9_]+)_beta-ota-([a-z0-9.]+)-[0-9a-f]+\.zip',
+        ota_html,
+        flags=re.I,
+    )
+    if not rows:
+        raise RuntimeError("未能从 Google 官方页面解析出公开 Pixel Beta OTA 条目（请手动导入 pif.json）")
+
+    # 优先选较新的常规 Pixel 手机代号
+    preferred = ("mustang", "blazer", "frankel", "komodo", "caiman", "tokay", "husky", "shiba", "akita", "tegu")
+    chosen = next(((d, b) for d, b in rows if d.lower() in preferred), rows[0])
+    device = chosen[0].lower()
+    build_id = chosen[1].upper()
+
+    sec_patch = _extract_valid_patch_from_html(ota_html)
+    ver_m = re.search(r"/about/versions/(\d+)/", ota_page_url)
+    rel_ver = ver_m.group(1) if ver_m else "16"
+    model_map = {
+        "mustang": "Pixel 10 Pro XL",
+        "blazer": "Pixel 10 Pro",
+        "frankel": "Pixel 10",
+        "tegu": "Pixel 9a",
+        "komodo": "Pixel 9 Pro XL",
+        "caiman": "Pixel 9 Pro",
+        "tokay": "Pixel 9",
+        "akita": "Pixel 8a",
+        "husky": "Pixel 8 Pro",
+        "shiba": "Pixel 8",
+    }
+    model = model_map.get(device, f"Pixel ({device})")
+    digits = re.sub(r"[^0-9]", "", build_id)
+    inc = digits[-7:] if len(digits) >= 4 else "13000000"
+    fp = f"google/{device}_beta/{device}:{rel_ver}/{build_id}/{inc}:user/release-keys"
+    return parse_pif_profile(
+        json.dumps(
+            {
+                "FINGERPRINT": fp,
+                "BRAND": "google",
+                "MANUFACTURER": "Google",
+                "MODEL": model,
+                "DEVICE": device,
+                "PRODUCT": f"{device}_beta",
+                "ID": build_id,
+                "INCREMENTAL": inc,
+                "SECURITY_PATCH": sec_patch,
+                "SOURCE": ota_page_url,
+            }
+        ).encode("utf-8")
+    )
+
+
+def _backup_stock_fp_once() -> bool:
+    if not STOCK_FP_DIR.is_dir():
+        return False
+    prop_files = sorted(STOCK_FP_DIR.glob("*.prop"))
+    if not prop_files:
+        return False
+    if STOCK_FP_ORIG_DIR.is_dir() and any(STOCK_FP_ORIG_DIR.glob("*.prop")):
+        return True
+    STOCK_FP_ORIG_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(STOCK_FP_ORIG_DIR, 0o700)
+    for pf in prop_files:
+        shutil.copy2(pf, STOCK_FP_ORIG_DIR / pf.name)
+    return True
+
+
+def _rewrite_prop_file(path: Path, replacements: dict[str, str]) -> bool:
+    orig = path.read_text(encoding="utf-8", errors="replace")
+    out_lines: list[str] = []
+    changed = False
+    for line in orig.splitlines(keepends=True):
+        stripped = line.rstrip("\r\n")
+        if "=" in stripped and not stripped.lstrip().startswith("#"):
+            k, v = stripped.split("=", 1)
+            key = k.strip()
+            if key in replacements and v != replacements[key]:
+                out_lines.append(f"{key}={replacements[key]}\n")
+                changed = True
+                continue
+        out_lines.append(line)
+    if changed:
+        atomic_write(path, "".join(out_lines).encode("utf-8"), 0o644, 0, 0)
+    return changed
+
+
+def _apply_pif_to_stock_fp_dir(profile: dict[str, str]) -> list[str]:
+    if not _backup_stock_fp_once():
+        return []
+    rep: dict[str, str] = {
+        "ro.build.type": "user",
+        "ro.build.tags": "release-keys",
+    }
+    if profile.get("FINGERPRINT"):
+        for k in (
+            "ro.build.fingerprint",
+            "ro.system.build.fingerprint",
+            "ro.system_ext.build.fingerprint",
+            "ro.product.build.fingerprint",
+            "ro.vendor.build.fingerprint",
+        ):
+            rep[k] = profile["FINGERPRINT"]
+    for src_k, targets in (
+        ("BRAND", ("ro.product.brand", "ro.product.system.brand", "ro.product.system_ext.brand", "ro.product.product.brand", "ro.product.vendor.brand")),
+        ("MANUFACTURER", ("ro.product.manufacturer", "ro.product.system.manufacturer", "ro.product.system_ext.manufacturer", "ro.product.product.manufacturer", "ro.product.vendor.manufacturer")),
+        ("MODEL", ("ro.product.model", "ro.product.system.model", "ro.product.system_ext.model", "ro.product.product.model", "ro.product.vendor.model")),
+        ("DEVICE", ("ro.product.device", "ro.product.system.device", "ro.product.system_ext.device", "ro.product.product.device", "ro.product.vendor.device")),
+        ("PRODUCT", ("ro.product.name", "ro.product.system.name", "ro.product.system_ext.name", "ro.product.product.name", "ro.product.vendor.name")),
+        ("ID", ("ro.build.id", "ro.system.build.id", "ro.vendor.build.id")),
+        ("INCREMENTAL", ("ro.build.version.incremental", "ro.system.build.version.incremental", "ro.vendor.build.version.incremental")),
+        ("SECURITY_PATCH", ("ro.build.version.security_patch", "ro.vendor.build.security_patch")),
+    ):
+        if profile.get(src_k):
+            for t in targets:
+                rep[t] = profile[src_k]
+
+    modified: list[str] = []
+    for pf in sorted(STOCK_FP_DIR.glob("*.prop")):
+        if _rewrite_prop_file(pf, rep):
+            modified.append(str(pf))
+    return modified
+
+
+def read_stock_fp_security_patch() -> str:
+    """直接读取宿主机磁盘 /etc/droidloom/stock-fp/*.prop 中的安全补丁日期（不读取未重启容器的旧运行时状态）。"""
+    if STOCK_FP_DIR.is_dir():
+        for pf in sorted(STOCK_FP_DIR.glob("*.prop")):
+            try:
+                text = pf.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            for ln in text.splitlines():
+                if ln.startswith("ro.build.version.security_patch="):
+                    cand = ln.split("=", 1)[1].strip()
+                    try:
+                        return validate_patch_date(cand, allow_auto=False)
+                    except ValueError:
+                        pass
+    return "auto"
+
+
+def read_container_security_patch() -> str:
+    rc, out, _ = nsenter_run(["/system/bin/getprop", "ro.build.version.security_patch"], timeout=6)
+    val = out.strip()
+    if rc == 0 and val:
+        try:
+            return validate_patch_date(val, allow_auto=False)
+        except ValueError:
+            pass
+    return read_stock_fp_security_patch()
+
+
+def _is_pif_modified_from_stock() -> bool:
+    if ACTIVE_PIF_PATH.is_file():
+        return True
+    if STOCK_FP_ORIG_DIR.is_dir() and STOCK_FP_DIR.is_dir():
+        for orig_f in sorted(STOCK_FP_ORIG_DIR.glob("*.prop")):
+            dst = STOCK_FP_DIR / orig_f.name
+            try:
+                if not dst.is_file() or dst.read_bytes() != orig_f.read_bytes():
+                    return True
+            except OSError:
+                return True
+    return False
+
+
+def _restore_stock_fp_props_from_backup() -> list[str]:
+    restored_props: list[str] = []
+    if STOCK_FP_ORIG_DIR.is_dir() and STOCK_FP_DIR.is_dir():
+        for orig_f in sorted(STOCK_FP_ORIG_DIR.glob("*.prop")):
+            dst = STOCK_FP_DIR / orig_f.name
+            orig_bytes = orig_f.read_bytes()
+            changed = (not dst.is_file()) or (dst.read_bytes() != orig_bytes)
+            atomic_write(dst, orig_bytes, 0o644, 0, 0)
+            if changed:
+                restored_props.append(str(dst))
+    if ACTIVE_PIF_PATH.is_file():
+        ACTIVE_PIF_PATH.unlink(missing_ok=True)
+    return restored_props
+
+
+def align_security_patch(preferred_patch: str | None = None) -> tuple[str, str]:
+    target = validate_patch_date(preferred_patch) if preferred_patch else read_container_security_patch()
+    return set_security_patch(target)
+
+
+def restore_stock_fingerprint() -> dict:
+    restored_props = _restore_stock_fp_props_from_backup()
+    patch_val = read_stock_fp_security_patch()
+    if CONFIG_TOML.is_file():
+        txt = CONFIG_TOML.read_text(encoding="utf-8")
+        txt = update_toml_section_keys(txt, "attestation_ids", STOCK_BIXI_IDS)
+        txt = update_toml_section_keys(txt, "trust", {"security_patch": patch_val})
+        atomic_write(CONFIG_TOML, txt.encode("utf-8"), 0o600, 0, 0)
+    rmsg = reload_daemon()
+    append_history("restore-fp", True, f"已还原原厂 bixi 指纹 ({len(restored_props)} 个 prop 变更, patch={patch_val})")
+    return {
+        "restored_props": restored_props,
+        "patch": patch_val,
+        "attestation_ids": STOCK_BIXI_IDS,
+        "reload": rmsg,
+        "need_restart": bool(restored_props),
+    }
+
+
+def apply_three_green_preset(
+    pif_bytes: bytes | None = None,
+    fetch_pixel_beta: bool = False,
+    keep_stock_fp: bool = True,
+) -> dict:
+    steps: list[str] = []
+    need_restart = False
+    kb = check_keybox_details(offline=False)
+    warnings: list[str] = []
+    if kb.get("using_placeholder"):
+        warnings.append("当前使用本地占位链，请导入你自备的有效 keybox.xml 以通过 DEVICE/STRONG。")
+    elif kb.get("any_revoked"):
+        warnings.append("当前 keybox.xml 已被 Google 吊销，请更换有效 keybox.xml。")
+    elif kb.get("any_expired"):
+        warnings.append("当前 keybox.xml 证书已过期，请更换有效 keybox.xml。")
+    elif kb.get("is_aosp_test"):
+        warnings.append("当前 keybox.xml 为 AOSP 测试软根，请更换有效硬件 keybox.xml。")
+    elif kb.get("any_unknown"):
+        warnings.append("未能联机核对 Google 吊销名单，请联网后复核。")
+
+    profile: dict[str, str] | None = None
+    if pif_bytes is not None:
+        profile = parse_pif_profile(pif_bytes)
+        keep_stock_fp = False
+    elif fetch_pixel_beta:
+        profile = fetch_google_pixel_beta_pif()
+        keep_stock_fp = False
+
+    if not CONFIG_TOML.is_file():
+        raise FileNotFoundError(f"未找到 {CONFIG_TOML}，请先运行部署脚本。")
+    cfg_txt = CONFIG_TOML.read_text(encoding="utf-8")
+
+    if keep_stock_fp or profile is None:
+        had_pif = _is_pif_modified_from_stock()
+        if had_pif:
+            restored_props = _restore_stock_fp_props_from_backup()
+            need_restart = bool(restored_props)
+            patch_val = read_stock_fp_security_patch()
+        else:
+            restored_props = []
+            patch_val = read_container_security_patch()
+        cfg_txt = update_toml_section_keys(cfg_txt, "attestation_ids", STOCK_BIXI_IDS)
+        cfg_txt = update_toml_section_keys(cfg_txt, "trust", {"security_patch": patch_val})
+        atomic_write(CONFIG_TOML, cfg_txt.encode("utf-8"), 0o600, 0, 0)
+        if had_pif and need_restart:
+            steps.append(
+                f"1. 指纹模式：检测到此前使用过 PIF，已还原 {len(restored_props)} 个原厂 Xiaomi MIX Flip 2 (bixi) 容器 prop 与 Attestation IDs（需执行 droidloomctl restart 生效）"
+            )
+        else:
+            steps.append("1. 指纹模式：保留原厂 Xiaomi MIX Flip 2 (bixi) 指纹与 Attestation IDs")
+        steps.append(f"2. 安全补丁：已自动对齐为 {patch_val}")
+    else:
+        att_updates = {
+            k.lower(): profile[k]
+            for k in ("BRAND", "DEVICE", "PRODUCT", "MANUFACTURER", "MODEL")
+            if profile.get(k)
+        }
+        if att_updates:
+            cfg_txt = update_toml_section_keys(cfg_txt, "attestation_ids", att_updates)
+        patch_val = profile.get("SECURITY_PATCH") or read_stock_fp_security_patch()
+        cfg_txt = update_toml_section_keys(cfg_txt, "trust", {"security_patch": patch_val})
+        atomic_write(CONFIG_TOML, cfg_txt.encode("utf-8"), 0o600, 0, 0)
+        mod_props = _apply_pif_to_stock_fp_dir(profile)
+        atomic_write(
+            ACTIVE_PIF_PATH,
+            json.dumps(profile, indent=2, ensure_ascii=False).encode("utf-8"),
+            0o600,
+            0,
+            0,
+        )
+        need_restart = bool(mod_props)
+        steps.append(
+            f"1. 指纹模式：已应用 PIF ({profile.get('MODEL', profile.get('DEVICE', 'custom'))})，"
+            f"同步 {len(mod_props)} 个容器 prop 文件（原厂 bixi 已备份，可随时一键还原）"
+        )
+        steps.append(f"2. 安全补丁：已同步对齐为 {patch_val}")
+
+    rmsg = reload_daemon()
+    steps.append(f"3. 宿主机 KeyMint V5 全应用接管：{rmsg}")
+    gms_msgs = clear_gms_cache(wipe_gms=False)
+    steps.append("4. 缓存刷新：" + "；".join(gms_msgs))
+    append_history("preset", True, f"keep_stock_fp={keep_stock_fp} patch={patch_val} need_restart={need_restart}")
+    return {
+        "ok": True,
+        "keep_stock_fp": keep_stock_fp,
+        "patch": patch_val,
+        "need_restart": need_restart,
+        "steps": steps,
+        "warnings": warnings,
+        "keybox": kb,
+    }
+
+
+# ==================== 后台自动巡检与用户自定义 URL 同步 ====================
+
+DEFAULT_MONITOR_CFG = {
+    "enabled": False,
+    "warn_days": 3,
+    "auto_sync_on_issue": False,
+    "sync_urls": [],
+}
+
+
+def load_monitor_config() -> dict:
+    cfg = dict(DEFAULT_MONITOR_CFG)
+    if MONITOR_TOML.is_file():
+        try:
+            raw = tomllib.loads(MONITOR_TOML.read_text(encoding="utf-8"))
+            sec = raw.get("monitor", raw) if isinstance(raw, dict) else {}
+            if isinstance(sec, dict):
+                cfg["enabled"] = bool(sec.get("enabled", False))
+                wd = sec.get("warn_days", 3)
+                if isinstance(wd, int) and not isinstance(wd, bool):
+                    cfg["warn_days"] = max(1, min(90, wd))
+                cfg["auto_sync_on_issue"] = bool(sec.get("auto_sync_on_issue", False))
+                urls = sec.get("sync_urls", [])
+                if isinstance(urls, list):
+                    cfg["sync_urls"] = [str(u).strip() for u in urls if isinstance(u, str) and str(u).strip()]
+        except Exception:
+            pass
+    return cfg
+
+
+def save_monitor_config(enabled: bool, warn_days: int, auto_sync_on_issue: bool, sync_urls: list[str]) -> dict:
+    if not isinstance(enabled, bool) or not isinstance(auto_sync_on_issue, bool):
+        raise ValueError("enabled 与 auto_sync_on_issue 必须为布尔值")
+    if not isinstance(warn_days, int) or isinstance(warn_days, bool) or not (1 <= warn_days <= 90):
+        raise ValueError("预警天数必须在 1..=90 之间（整数）")
+    if not isinstance(sync_urls, list) or not all(isinstance(u, str) for u in sync_urls):
+        raise ValueError("sync_urls 必须是字符串列表")
+
+    clean_urls: list[str] = []
+    for u in sync_urls:
+        u = u.strip()
+        if not u:
+            continue
+        _validate_https_url(u, allowed_hosts=None, resolve_dns=False)
+        clean_urls.append(u)
+
+    url_toml = ", ".join(f'"{_toml_escape(u)}"' for u in clean_urls)
+    txt = (
+        "# Bixi KeyMint 后台自动检测与用户自定义同步源配置（不内置任何第三方源）\n"
+        "[monitor]\n"
+        f"enabled = {'true' if enabled else 'false'}\n"
+        f"warn_days = {warn_days}\n"
+        f"auto_sync_on_issue = {'true' if auto_sync_on_issue else 'false'}\n"
+        f"sync_urls = [{url_toml}]\n"
+    )
+    tomllib.loads(txt)
+
+    prev_bytes = MONITOR_TOML.read_bytes() if MONITOR_TOML.is_file() else None
+    atomic_write(MONITOR_TOML, txt.encode("utf-8"), 0o600, 0, 0)
+    cmd = (
+        ["systemctl", "enable", "--now", "bixi-keymint-monitor.timer"]
+        if enabled
+        else ["systemctl", "disable", "--now", "bixi-keymint-monitor.timer"]
+    )
+    rc, out, err = run_cmd(cmd, timeout=10)
+    if rc != 0:
+        if prev_bytes is not None:
+            atomic_write(MONITOR_TOML, prev_bytes, 0o600, 0, 0)
+        else:
+            MONITOR_TOML.unlink(missing_ok=True)
+        detail = (err or out).strip() or f"exit={rc}"
+        raise RuntimeError(f"切换 bixi-keymint-monitor.timer 失败（配置已回滚）: {detail}")
+
+    append_history("monitor-config", True, f"enabled={enabled} warn_days={warn_days} urls={len(clean_urls)}")
+    return load_monitor_config()
+
+
+def sync_keybox_from_url(url: str) -> dict:
+    parsed = _validate_https_url(url, allowed_hosts=None, resolve_dns=True)
+    data = _safe_https_fetch(url.strip(), max_bytes=MAX_KEYBOX_BYTES, timeout=15, allowed_hosts=None)
+    return install_keybox_bytes(data, f"自定义源:{parsed.netloc}", require_unrevoked=True)
+
+
+def run_monitor_check(force_sync: bool = False) -> dict:
+    cfg = load_monitor_config()
+    kb = check_keybox_details(offline=False)
+    days = kb.get("days_remaining")
+    issue_reasons: list[str] = []
+    if kb.get("using_placeholder"):
+        issue_reasons.append("尚未导入用户 keybox.xml")
+    elif not kb.get("valid"):
+        issue_reasons.append(f"keybox 无效: {kb.get('error', '')}")
+    else:
+        if kb.get("any_revoked"):
+            issue_reasons.append("证书已命中 Google 吊销名单")
+        if kb.get("any_expired"):
+            issue_reasons.append("证书已过期")
+        elif isinstance(days, int) and days <= cfg["warn_days"]:
+            issue_reasons.append(f"证书即将过期（剩余 {days} 天）")
+        if kb.get("is_aosp_test"):
+            issue_reasons.append("当前 keybox 为 AOSP 测试软根")
+
+    sync_msg = ""
+    if (force_sync or (cfg["auto_sync_on_issue"] and issue_reasons)) and cfg["sync_urls"]:
+        last_err = ""
+        for u in cfg["sync_urls"]:
+            try:
+                kb = sync_keybox_from_url(u)
+                sync_msg = f"已从用户自定义源同步并热加载新 keybox（剩余 {kb.get('days_remaining')} 天）"
+                issue_reasons = []
+                break
+            except Exception as exc:
+                last_err = str(exc)
+        if not sync_msg and last_err:
+            sync_msg = f"自定义源同步失败（已保留旧 keybox）: {last_err}"
+
+    if issue_reasons:
+        status_val = "warning"
+    elif kb.get("any_unknown"):
+        status_val = "unknown"
+    else:
+        status_val = "ok"
+
+    state = {
+        "last_check": _now_iso(),
+        "status": status_val,
+        "issues": issue_reasons,
+        "days_remaining": kb.get("days_remaining"),
+        "earliest_expiry": kb.get("earliest_expiry", ""),
+        "any_revoked": kb.get("any_revoked", False),
+        "any_unknown": kb.get("any_unknown", False),
+        "revocation_source": kb.get("revocation_source", ""),
+        "sync_msg": sync_msg,
+    }
+    atomic_write(MONITOR_STATE_PATH, json.dumps(state, indent=2, ensure_ascii=False).encode("utf-8"), 0o600, 0, 0)
+    append_history(
+        "monitor-check",
+        status_val == "ok",
+        f"status={state['status']} days={state['days_remaining']} issues={';'.join(issue_reasons) or 'none'} {sync_msg}".strip(),
+    )
+    return state
+
+
+def load_monitor_state() -> dict:
+    if MONITOR_STATE_PATH.is_file():
+        try:
+            obj = json.loads(MONITOR_STATE_PATH.read_text(encoding="utf-8"))
+            if isinstance(obj, dict):
+                return obj
+        except Exception:
+            pass
+    return {"last_check": "", "status": "never", "issues": []}
 
 
 def collect_status() -> dict:
@@ -662,6 +1762,7 @@ def collect_status() -> dict:
     bixi_svc = _unit_state("bixi-keymint.service")
     qcom_sock = _unit_state("qcom-keymint.socket")
     qcom_svc = _unit_state("qcom-keymint.service")
+    mon_timer = _unit_state("bixi-keymint-monitor.timer")
 
     if bixi_sock == "active" or bixi_svc == "active":
         active_mode = "keybox"
@@ -703,10 +1804,20 @@ def collect_status() -> dict:
                         "remote_provisioning",
                         "security_patch",
                         "ro.build.fingerprint",
+                        "ro.build.version.release",
+                        "ro.build.version.sdk",
                         "ro.product.model",
+                        "ro.product.brand",
                     )
                 ):
                     props[m.group(1)] = m.group(2)
+
+    active_pif = None
+    if ACTIVE_PIF_PATH.is_file():
+        try:
+            active_pif = json.loads(ACTIVE_PIF_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            active_pif = None
 
     return {
         "mode": active_mode,
@@ -715,15 +1826,22 @@ def collect_status() -> dict:
             "bixi-keymint.service": bixi_svc,
             "qcom-keymint.socket": qcom_sock,
             "qcom-keymint.service": qcom_svc,
+            "bixi-keymint-monitor.timer": mon_timer,
         },
         "socket_exists": SOCKET_PATH.exists(),
         "probe_ok": probe_ok,
         "probe_msg": probe_msg,
         "config": cfg_data,
         "keybox": check_keybox_details(offline=True),
+        "backups": list_keybox_backups(),
+        "monitor_config": load_monitor_config(),
+        "monitor_state": load_monitor_state(),
+        "active_pif": active_pif,
+        "has_stock_fp_backup": STOCK_FP_ORIG_DIR.is_dir() and any(STOCK_FP_ORIG_DIR.glob("*.prop")),
         "container_running": bool(init_pid),
         "container_init_pid": init_pid,
         "container_props": props,
+        "history": read_history(30),
     }
 
 
@@ -732,67 +1850,187 @@ WEBUI_HTML_TEMPLATE = """<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Bixi KeyMint V5 宿主机控制台</title>
+<title>Bixi KeyMint V5 控制台</title>
 <style>
-  :root { color-scheme: dark; --bg:#0f1218; --card:#171c26; --bd:#273042; --fg:#e6edf7; --mut:#8fa0b8; --acc:#4f9cf9; --ok:#3ecf8e; --warn:#f5a623; --err:#f25f5c; }
-  body { margin:0; font-family: system-ui, -apple-system, sans-serif; background:var(--bg); color:var(--fg); padding:16px; max-width:860px; margin-inline:auto; }
-  h1 { font-size:1.25rem; margin:0 0 12px; }
-  .card { background:var(--card); border:1px solid var(--bd); border-radius:12px; padding:14px 16px; margin-bottom:14px; }
-  .card h2 { font-size:1rem; margin:0 0 10px; color:#cfe0ff; }
+  :root {
+    color-scheme: dark;
+    --bg1:#0b0f17; --bg2:#131c2e; --glass:rgba(24,31,46,.72); --bd:rgba(148,179,235,.18);
+    --fg:#eef3fb; --mut:#94a6c2; --acc:#58a6ff; --acc2:#3b82f6; --ok:#3ecf8e; --warn:#f5a623; --err:#f25f5c;
+  }
+  * { box-sizing:border-box; }
+  body {
+    margin:0; min-height:100vh; font-family:system-ui,-apple-system,sans-serif; color:var(--fg);
+    background:radial-gradient(circle at 15% 10%,#1b2b4a 0%,var(--bg1) 52%),linear-gradient(160deg,var(--bg1),var(--bg2));
+    padding:14px 14px 72px; max-width:900px; margin-inline:auto;
+  }
+  h1 { font-size:1.22rem; margin:0 0 12px; font-weight:700; letter-spacing:.2px; }
+  .tabs { display:flex; gap:6px; margin-bottom:14px; background:var(--glass); backdrop-filter:blur(14px);
+    padding:6px; border-radius:14px; border:1px solid var(--bd); position:sticky; top:8px; z-index:20; }
+  .tab { flex:1; text-align:center; padding:8px 6px; border-radius:10px; font-size:.88rem; cursor:pointer;
+    background:transparent; color:var(--mut); border:none; font-weight:600; }
+  .tab.active { background:rgba(88,166,255,.2); color:#fff; border:1px solid rgba(88,166,255,.35); }
+  .panel { display:none; }
+  .panel.active { display:block; }
+  .card {
+    background:var(--glass); backdrop-filter:blur(16px); border:1px solid var(--bd);
+    border-radius:16px; padding:14px 16px; margin-bottom:14px; box-shadow:0 8px 28px rgba(0,0,0,.28);
+  }
+  .card h2 { font-size:.98rem; margin:0 0 10px; color:#d6e6ff; display:flex; justify-content:space-between; align-items:center; }
   .row { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-bottom:8px; }
-  .badge { display:inline-block; padding:3px 9px; border-radius:999px; font-size:0.82rem; font-weight:600; background:#232b3a; }
-  .ok { background:rgba(62,207,142,.18); color:var(--ok); }
-  .warn { background:rgba(245,166,35,.18); color:var(--warn); }
-  .err { background:rgba(242,95,92,.18); color:var(--err); }
-  button { background:var(--acc); color:#fff; border:none; border-radius:8px; padding:8px 14px; font-size:0.9rem; cursor:pointer; }
-  button.sec { background:#2a3447; }
-  button.danger { background:#7c2d2d; }
-  input[type=text] { background:#0d1016; color:var(--fg); border:1px solid var(--bd); border-radius:8px; padding:7px 10px; font-family:monospace; flex:1; min-width:220px; }
-  pre { background:#0d1016; border:1px solid var(--bd); border-radius:8px; padding:10px; overflow:auto; font-size:0.82rem; margin:8px 0 0; max-height:260px; }
-  .mut { color:var(--mut); font-size:0.85rem; }
-  #toast { position:fixed; bottom:16px; right:16px; background:#1e2636; border:1px solid var(--acc); padding:10px 14px; border-radius:10px; display:none; max-width:360px; }
+  .kv { display:grid; grid-template-columns:110px 1fr; gap:6px 10px; font-size:.88rem; margin-bottom:10px; }
+  .kv .k { color:var(--mut); }
+  .badge { display:inline-block; padding:3px 10px; border-radius:999px; font-size:.8rem; font-weight:600; background:rgba(255,255,255,.08); }
+  .ok { background:rgba(62,207,142,.2); color:var(--ok); }
+  .warn { background:rgba(245,166,35,.2); color:var(--warn); }
+  .err { background:rgba(242,95,92,.2); color:var(--err); }
+  button { background:var(--acc2); color:#fff; border:none; border-radius:10px; padding:8px 14px; font-size:.88rem; font-weight:600; cursor:pointer; }
+  button.sec { background:rgba(255,255,255,.1); color:var(--fg); }
+  button.okbtn { background:rgba(62,207,142,.24); color:var(--ok); border:1px solid rgba(62,207,142,.35); }
+  button.danger { background:rgba(242,95,92,.22); color:#ff8a87; border:1px solid rgba(242,95,92,.35); }
+  input[type=text], input[type=number], textarea {
+    background:rgba(10,14,22,.75); color:var(--fg); border:1px solid var(--bd);
+    border-radius:10px; padding:8px 10px; font-family:monospace; font-size:.86rem; flex:1; min-width:180px;
+  }
+  textarea { width:100%; min-height:74px; resize:vertical; }
+  pre { background:rgba(9,12,20,.82); border:1px solid var(--bd); border-radius:10px; padding:10px; overflow:auto; font-size:.8rem; margin:8px 0 0; max-height:240px; }
+  .mut { color:var(--mut); font-size:.82rem; line-height:1.45; }
+  .list-item { display:flex; justify-content:space-between; align-items:center; gap:8px; padding:8px 10px;
+    border-radius:10px; background:rgba(10,14,22,.55); border:1px solid var(--bd); margin-bottom:6px; font-size:.84rem; }
+  .modal-bg { position:fixed; inset:0; background:rgba(0,0,0,.62); backdrop-filter:blur(6px); display:none; align-items:center; justify-content:center; padding:16px; z-index:40; }
+  .modal-bg.show { display:flex; }
+  .modal { background:#182032; border:1px solid var(--bd); border-radius:18px; padding:18px; width:100%; max-width:460px; box-shadow:0 16px 40px rgba(0,0,0,.5); }
+  .modal h3 { margin:0 0 8px; font-size:1.05rem; }
+  .modal ul { padding-left:18px; margin:10px 0 14px; font-size:.86rem; line-height:1.6; color:#dbe7fb; }
+  #toast { position:fixed; bottom:16px; right:16px; left:16px; max-width:420px; margin-inline:auto; background:#1c2740; border:1px solid var(--acc); padding:10px 14px; border-radius:12px; display:none; z-index:60; font-size:.88rem; }
 </style>
 </head>
 <body>
-<h1>Xiaomi MIX Flip 2 · 宿主机原生 KeyMint V5 控制台</h1>
-<div class="card">
-  <h2>1. 运行模式与实时 CBOR 探活</h2>
-  <div class="row" id="badges"></div>
-  <div class="row">
-    <button onclick="loadAll()">刷新状态</button>
-    <button class="sec" onclick="switchMode('keybox')">切到 Keybox 锁定模式</button>
-    <button class="sec" onclick="switchMode('qcom')">切回高通 TEE 直通模式</button>
-    <button class="sec" onclick="doPost('/api/reload',{})">SIGHUP 热重载</button>
-    <button class="sec" onclick="doPost('/api/clear-gms',{wipe_gms:false})">刷新 GMS / 清空 Play 缓存</button>
-    <button class="danger" onclick="wipeGmsConfirm()">彻底清空 GMS 数据</button>
-  </div>
-  <pre id="probeBox">加载中...</pre>
+<h1>Xiaomi MIX Flip 2 · 宿主机原生 KeyMint V5</h1>
+<div class="tabs">
+  <button class="tab active" onclick="showTab('home',this)">概览与三绿预设</button>
+  <button class="tab" onclick="showTab('kb',this)">密钥库管理</button>
+  <button class="tab" onclick="showTab('fp',this)">指纹与补丁</button>
+  <button class="tab" onclick="showTab('mon',this)">巡检与日志</button>
 </div>
-<div class="card">
-  <h2>2. 导入有效 keybox.xml（免重启容器热生效）</h2>
-  <div class="row">
-    <input type="file" id="kbFile" accept=".xml,text/xml,application/xml">
-    <button onclick="uploadKeybox()">校验并热加载</button>
-    <button class="sec" onclick="checkOnline()">在线查 Google 吊销</button>
+
+<div id="tab-home" class="panel active">
+  <div class="card">
+    <h2><span>运行状态与实时探活</span><button class="sec" onclick="loadAll()">刷新</button></h2>
+    <div class="row" id="badges"></div>
+    <div class="kv" id="summaryKv"></div>
+    <div class="row">
+      <button class="okbtn" onclick="openPresetModal()">一键三绿预设</button>
+      <button class="sec" onclick="doPost('/api/align-patch',{})">一键对齐补丁</button>
+      <button class="sec" onclick="doPost('/api/monitor/run',{force_sync:false})">重新检测到期/吊销</button>
+    </div>
+    <div class="row">
+      <button class="sec" onclick="doPost('/api/mode',{mode:'keybox'})">切到 Keybox 模式</button>
+      <button class="sec" onclick="doPost('/api/mode',{mode:'qcom'})">切回高通 TEE 模式</button>
+      <button class="sec" onclick="doPost('/api/reload',{})">SIGHUP 热重载</button>
+      <button class="sec" onclick="doPost('/api/clear-gms',{wipe_gms:false})">刷新 GMS / Play 缓存</button>
+      <button class="danger" onclick="wipeGmsConfirm()">彻底清空 GMS 数据</button>
+    </div>
+    <pre id="probeBox">加载中...</pre>
   </div>
-  <pre id="kbBox">加载中...</pre>
-</div>
-<div class="card">
-  <h2>3. 同步 vbmeta digest 与安全补丁日期</h2>
-  <div class="row">
-    <input type="text" id="vbInput" placeholder="64 位小写十六进制 vbmeta digest">
-    <button onclick="saveVbHash()">同步 vb_hash</button>
+  <div class="card">
+    <h2>容器关键属性实时核对</h2>
+    <pre id="propsBox">加载中...</pre>
   </div>
-  <div class="row">
-    <input type="text" id="patchInput" placeholder="YYYY-MM-DD 或 auto">
-    <button onclick="savePatch()">保存补丁日期</button>
+</div>
+
+<div id="tab-kb" class="panel">
+  <div class="card">
+    <h2>导入你自备的 keybox.xml（免重启热生效）</h2>
+    <div class="row">
+      <input type="file" id="kbFile" accept=".xml,text/xml,application/xml">
+      <button onclick="uploadKeybox()">校验并热加载</button>
+      <button class="sec" onclick="checkOnline()">在线查 Google 吊销</button>
+    </div>
+    <div class="row">
+      <button class="sec" onclick="doPost('/api/backup',{})">备份当前 Keybox</button>
+      <button class="sec" onclick="doPost('/api/export-keybox',{})">导出到下载目录</button>
+    </div>
+    <pre id="kbBox">加载中...</pre>
   </div>
-  <div class="mut">注：修改 vbmeta digest 或切换模式后，请在手机桌面终端执行 droidloomctl restart 使容器同步。</div>
+  <div class="card">
+    <h2>历史备份（一键恢复 / 删除）</h2>
+    <div id="backupList" class="mut">暂无备份</div>
+  </div>
 </div>
-<div class="card">
-  <h2>4. 容器 BL 属性实时核对</h2>
-  <pre id="propsBox">加载中...</pre>
+
+<div id="tab-fp" class="panel">
+  <div class="card">
+    <h2>安全补丁与 Boot Hash（vbmeta digest）</h2>
+    <div class="row">
+      <input type="text" id="patchInput" placeholder="YYYY-MM-DD 或 auto">
+      <button onclick="savePatch()">保存补丁</button>
+      <button class="sec" onclick="doPost('/api/align-patch',{})">对齐当前容器补丁</button>
+    </div>
+    <div class="row">
+      <input type="text" id="vbInput" placeholder="64 位小写十六进制 / auto / random">
+      <button onclick="saveVbHash()">同步 vb_hash</button>
+      <button class="sec" onclick="doPost('/api/vbhash',{digest:'auto'})">Auto</button>
+      <button class="sec" onclick="doPost('/api/vbhash',{digest:'random'})">随机生成</button>
+    </div>
+    <div class="mut">提示：vbmeta 展示属性会在容器 boot_completed 后写入，绝不影响 LocalTa 解锁应用数据。</div>
+  </div>
+  <div class="card">
+    <h2>指纹管理（保留原厂 bixi / 导入本地 PIF / 拉取官方 Pixel Beta）</h2>
+    <div class="row">
+      <input type="file" id="pifFile" accept=".json,.prop,.txt">
+      <button onclick="uploadPif()">应用本地 PIF 并对齐</button>
+      <button class="sec" onclick="doPost('/api/preset',{fetch_pixel_beta:true})">拉取 Google 官方 Pixel Beta</button>
+      <button class="sec" onclick="doPost('/api/restore-fp',{})">一键还原原厂 bixi 指纹</button>
+    </div>
+    <div class="mut">修改容器指纹后需在桌面终端执行 droidloomctl restart 生效；默认推荐保持原厂 bixi 指纹即可。</div>
+    <pre id="pifBox">当前使用原厂 Xiaomi MIX Flip 2 (bixi) 指纹</pre>
+  </div>
 </div>
+
+<div id="tab-mon" class="panel">
+  <div class="card">
+    <h2>后台自动检测与自定义同步源（不内置任何第三方源）</h2>
+    <div class="row">
+      <label><input type="checkbox" id="monEnabled"> 开启后台定时检测（开机 + 每 6 小时核验到期/吊销）</label>
+    </div>
+    <div class="row">
+      <label><input type="checkbox" id="monAutoSync"> 检测到吊销或临期时自动从下方你自填的 HTTPS 源同步</label>
+    </div>
+    <div class="row">
+      <span class="mut">临期预警天数：</span>
+      <input type="number" id="monWarnDays" min="1" max="90" value="3" style="max-width:90px">
+    </div>
+    <div class="mut" style="margin-bottom:6px">自定义 HTTPS 同步源（每行一个 https:// 地址，留空则仅检测提醒不同步）：</div>
+    <textarea id="monUrls" placeholder="https://your-private-host.example/keybox.xml"></textarea>
+    <div class="row" style="margin-top:8px">
+      <button onclick="saveMonitor()">保存巡检设置</button>
+      <button class="sec" onclick="doPost('/api/monitor/run',{force_sync:false})">立即检测一次</button>
+      <button class="sec" onclick="doPost('/api/monitor/run',{force_sync:true})">立即从自定义源同步</button>
+    </div>
+  </div>
+  <div class="card">
+    <h2>最近操作与巡检日志</h2>
+    <pre id="historyBox">暂无记录</pre>
+  </div>
+</div>
+
+<div id="presetModal" class="modal-bg">
+  <div class="modal">
+    <h3>一键三绿预设</h3>
+    <div class="mut">在宿主机原生 KeyMint V5 下自动完成补丁对齐、全应用接管热重载与缓存刷新，零容器注入且不删账号数据：</div>
+    <ul>
+      <li><b>指纹对齐</b>：默认保留原厂 Xiaomi MIX Flip 2 (bixi) 指纹（不影响 Play 商店搜国产应用）</li>
+      <li><b>对齐安全补丁</b>：自动读取容器当前安全补丁日期并同步至宿主机 KeyMint 证书</li>
+      <li><b>接管全部用户应用</b>：宿主机通道已天然覆盖所有已装与新装 App、GMS、GSF、Play 商店</li>
+      <li><b>安全刷新 GMS 缓存</b>：强停 GMS（保留账号/推送）并清空 Play 商店缓存</li>
+    </ul>
+    <div class="row" style="justify-content:flex-end">
+      <button class="sec" onclick="closePresetModal()">取消</button>
+      <button class="okbtn" onclick="runStockPreset()">立即应用（免重启）</button>
+    </div>
+  </div>
+</div>
+
 <div id="toast"></div>
 <script>
 const CSRF_TOKEN = "__BIXI_CSRF_TOKEN__";
@@ -801,8 +2039,16 @@ function toast(msg) {
   el.textContent = msg;
   el.style.display = 'block';
   clearTimeout(window.__tt);
-  window.__tt = setTimeout(() => { el.style.display = 'none'; }, 4000);
+  window.__tt = setTimeout(() => { el.style.display = 'none'; }, 4500);
 }
+function showTab(id, btn) {
+  document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
+  document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+  document.getElementById('tab-' + id).classList.add('active');
+  if (btn) btn.classList.add('active');
+}
+function openPresetModal() { document.getElementById('presetModal').classList.add('show'); }
+function closePresetModal() { document.getElementById('presetModal').classList.remove('show'); }
 async function api(path, opts = {}) {
   const headers = Object.assign({}, opts.headers || {}, {'X-Bixi-Token': CSRF_TOKEN});
   const r = await fetch(path, Object.assign({}, opts, {headers}));
@@ -816,6 +2062,43 @@ function mkBadge(text, cls) {
   s.textContent = text;
   return s;
 }
+function addKv(box, k, v) {
+  const dk = document.createElement('div'); dk.className = 'k'; dk.textContent = k;
+  const dv = document.createElement('div'); dv.textContent = v;
+  box.appendChild(dk); box.appendChild(dv);
+}
+function renderBackups(list) {
+  const box = document.getElementById('backupList');
+  box.replaceChildren();
+  if (!list || !list.length) {
+    box.textContent = '暂无历史备份';
+    return;
+  }
+  list.forEach(item => {
+    const row = document.createElement('div');
+    row.className = 'list-item';
+    const info = document.createElement('div');
+    info.textContent = item.name + '  (' + item.mtime + ', ' + item.sha256 + ')';
+    const btns = document.createElement('div');
+    btns.className = 'row';
+    btns.style.marginBottom = '0';
+    const b1 = document.createElement('button');
+    b1.className = 'sec';
+    b1.textContent = '恢复';
+    b1.onclick = () => doPost('/api/restore-backup', {name: item.name});
+    const b2 = document.createElement('button');
+    b2.className = 'danger';
+    b2.textContent = '删除';
+    b2.onclick = () => {
+      if (window.confirm('确定删除备份 ' + item.name + ' 吗？')) {
+        doPost('/api/delete-backup', {name: item.name});
+      }
+    };
+    btns.appendChild(b1); btns.appendChild(b2);
+    row.appendChild(info); row.appendChild(btns);
+    box.appendChild(row);
+  });
+}
 async function loadAll() {
   try {
     const st = await api('/api/status');
@@ -823,27 +2106,71 @@ async function loadAll() {
     b.replaceChildren();
     b.appendChild(mkBadge('模式: ' + st.mode, st.mode === 'keybox' ? 'ok' : 'warn'));
     b.appendChild(mkBadge('CBOR 探活: ' + (st.probe_ok ? '通过' : '异常'), st.probe_ok ? 'ok' : 'err'));
-    b.appendChild(mkBadge('容器: ' + (st.container_running ? ('运行中 PID ' + st.container_init_pid) : '未运行'), st.container_running ? 'ok' : 'warn'));
-    if (st.keybox.using_placeholder) {
+    b.appendChild(mkBadge('容器: ' + (st.container_running ? ('PID ' + st.container_init_pid) : '未运行'), st.container_running ? 'ok' : 'warn'));
+    const kb = st.keybox || {};
+    if (kb.using_placeholder) {
       b.appendChild(mkBadge('Keybox: 占位链（待导入）', 'warn'));
-    } else if (st.keybox.any_revoked) {
+    } else if (kb.any_revoked) {
       b.appendChild(mkBadge('Keybox: 已吊销', 'err'));
-    } else if (st.keybox.is_aosp_test) {
+    } else if (kb.any_expired) {
+      b.appendChild(mkBadge('Keybox: 已过期', 'err'));
+    } else if (kb.is_aosp_test) {
       b.appendChild(mkBadge('Keybox: 测试软根', 'warn'));
-    } else if (st.keybox.any_unknown) {
-      b.appendChild(mkBadge('Keybox: 吊销状态未知（请在线核验）', 'warn'));
-    } else if (st.keybox.valid) {
-      b.appendChild(mkBadge('Keybox: 有效未吊销', 'ok'));
+    } else if (kb.any_unknown) {
+      b.appendChild(mkBadge('Keybox: 吊销状态未知', 'warn'));
+    } else if (kb.valid) {
+      const d = (typeof kb.days_remaining === 'number') ? (' · 剩余 ' + kb.days_remaining + ' 天') : '';
+      b.appendChild(mkBadge('Keybox: 有效未吊销' + d, 'ok'));
     } else {
       b.appendChild(mkBadge('Keybox: 无效', 'err'));
     }
+
+    const kv = document.getElementById('summaryKv');
+    kv.replaceChildren();
+    const model = (st.container_props && st.container_props['ro.product.model']) || '2505APX7BC';
+    const rel = (st.container_props && st.container_props['ro.build.version.release']) || '17';
+    const sdk = (st.container_props && st.container_props['ro.build.version.sdk']) || '37';
+    addKv(kv, '当前机型', model + ' · Android ' + rel + ' (SDK ' + sdk + ')');
+    let kbDesc = '本地自签占位链（请导入 keybox.xml）';
+    if (!kb.using_placeholder && kb.valid) {
+      const algos = (kb.algorithms || []).join(' / ') || 'KEY';
+      const exp = kb.earliest_expiry ? (' · 到期 ' + kb.earliest_expiry + ' (剩余约 ' + kb.days_remaining + ' 天)') : '';
+      let stText = '正常';
+      if (kb.any_revoked) stText = '已吊销';
+      else if (kb.any_expired) stText = '已过期';
+      else if (kb.is_aosp_test) stText = '测试软根';
+      else if (kb.any_unknown) stText = '未在线核验';
+      kbDesc = stText + ' · ' + algos + exp;
+    } else if (!kb.using_placeholder && !kb.valid) {
+      kbDesc = '无效（' + (kb.error || '解析失败') + '）';
+    }
+    addKv(kv, '本地 Keybox', kbDesc);
+    addKv(kv, '上次巡检', (st.monitor_state && st.monitor_state.last_check) || '尚未执行');
+    addKv(kv, '后台巡检', st.units['bixi-keymint-monitor.timer'] === 'active' ? '运行中（每 6 小时）' : '未开启');
+
     document.getElementById('probeBox').textContent = JSON.stringify({units: st.units, probe: st.probe_msg}, null, 2);
-    document.getElementById('kbBox').textContent = JSON.stringify(st.keybox, null, 2);
+    document.getElementById('kbBox').textContent = JSON.stringify(kb, null, 2);
     document.getElementById('propsBox').textContent = JSON.stringify(st.container_props, null, 2);
+    renderBackups(st.backups);
+
     if (st.config && st.config.trust) {
       document.getElementById('vbInput').value = st.config.trust.vb_hash || '';
       document.getElementById('patchInput').value = st.config.trust.security_patch || 'auto';
     }
+    if (st.active_pif) {
+      document.getElementById('pifBox').textContent = JSON.stringify(st.active_pif, null, 2);
+    } else {
+      document.getElementById('pifBox').textContent = '当前使用原厂 Xiaomi MIX Flip 2 (bixi) 指纹';
+    }
+    if (st.monitor_config) {
+      document.getElementById('monEnabled').checked = !!st.monitor_config.enabled;
+      document.getElementById('monAutoSync').checked = !!st.monitor_config.auto_sync_on_issue;
+      document.getElementById('monWarnDays').value = st.monitor_config.warn_days || 3;
+      document.getElementById('monUrls').value = (st.monitor_config.sync_urls || []).join('\n');
+    }
+    document.getElementById('historyBox').textContent = (st.history || []).map(
+      h => '[' + h.time + '] ' + h.action + ' (' + h.result + ') ' + h.detail
+    ).join('\n') || '暂无记录';
   } catch (e) {
     toast(e.message);
   }
@@ -851,13 +2178,30 @@ async function loadAll() {
 async function doPost(path, obj) {
   try {
     const res = await api(path, {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(obj)});
-    toast(res.message || JSON.stringify(res));
+    toast(res.message || (res.steps ? res.steps.join(' | ') : JSON.stringify(res)));
     loadAll();
   } catch (e) { toast(e.message); }
 }
-async function switchMode(m) { await doPost('/api/mode', {mode: m}); }
+async function runStockPreset() {
+  closePresetModal();
+  try {
+    const res = await api('/api/preset', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({keep_stock_fp: true})});
+    const suffix = res.need_restart ? '（已还原原厂指纹，请在桌面终端执行 droidloomctl restart 生效）' : '';
+    toast((res.steps ? res.steps.join(' | ') : '预设已应用') + suffix);
+    loadAll();
+  } catch (e) { toast(e.message); }
+}
 async function saveVbHash() { await doPost('/api/vbhash', {digest: document.getElementById('vbInput').value.trim()}); }
 async function savePatch() { await doPost('/api/patch', {value: document.getElementById('patchInput').value.trim()}); }
+async function saveMonitor() {
+  const urls = document.getElementById('monUrls').value.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+  await doPost('/api/monitor/config', {
+    enabled: document.getElementById('monEnabled').checked,
+    auto_sync_on_issue: document.getElementById('monAutoSync').checked,
+    warn_days: parseInt(document.getElementById('monWarnDays').value || '3', 10),
+    sync_urls: urls
+  });
+}
 async function wipeGmsConfirm() {
   if (!window.confirm('警告：彻底清空 GMS 数据会退出 Google 账号并重置 FCM 推送与 Play 游戏数据，确定继续吗？')) {
     return;
@@ -881,6 +2225,17 @@ async function uploadKeybox() {
     const res = await api('/api/import-keybox', {method:'POST', headers:{'Content-Type':'application/xml'}, body: txt});
     document.getElementById('kbBox').textContent = JSON.stringify(res, null, 2);
     toast('keybox.xml 已校验并热加载！');
+    loadAll();
+  } catch (e) { toast(e.message); }
+}
+async function uploadPif() {
+  const f = document.getElementById('pifFile').files[0];
+  if (!f) { toast('请先选择本地 pif.json 或 pif.prop 文件'); return; }
+  if (f.size > 64 * 1024) { toast('PIF 文件体积超过 64 KiB 上限'); return; }
+  try {
+    const txt = await f.text();
+    const res = await api('/api/import-pif', {method:'POST', headers:{'Content-Type':'text/plain'}, body: txt});
+    toast(res.need_restart ? '已应用 PIF 并对齐补丁，请在桌面终端执行 droidloomctl restart 生效' : '已同步 PIF 配置');
     loadAll();
   } catch (e) { toast(e.message); }
 }
@@ -957,17 +2312,48 @@ def run_webui(port: int) -> None:
             except ValueError:
                 self._send_json(400, {"error": "无效的 Content-Length"})
                 return
-            if length < 0 or length > 512 * 1024:
+            if length < 0 or length > MAX_KEYBOX_BYTES:
                 self._send_json(413, {"error": "请求体大小超出限制"})
                 return
             body = self.rfile.read(length) if length > 0 else b""
             try:
                 if self.path == "/api/import-keybox":
                     self._send_json(200, install_keybox_bytes(body, "WebUI 上传"))
+                elif self.path == "/api/import-pif":
+                    self._send_json(200, apply_three_green_preset(pif_bytes=body, keep_stock_fp=False))
+                elif self.path == "/api/preset":
+                    data = json.loads(body.decode("utf-8")) if body else {}
+                    fetch_beta = bool(data.get("fetch_pixel_beta", False)) if isinstance(data, dict) else False
+                    keep_fp = bool(data.get("keep_stock_fp", not fetch_beta)) if isinstance(data, dict) else True
+                    res = apply_three_green_preset(fetch_pixel_beta=fetch_beta, keep_stock_fp=keep_fp)
+                    self._send_json(200, res)
+                elif self.path == "/api/align-patch":
+                    val, rmsg = align_security_patch()
+                    self._send_json(200, {"message": f"已对齐安全补丁为 {val}；{rmsg}"})
+                elif self.path == "/api/restore-fp":
+                    res = restore_stock_fingerprint()
+                    msg = "已还原原厂 Xiaomi MIX Flip 2 (bixi) 指纹"
+                    if res["need_restart"]:
+                        msg += "，请执行 droidloomctl restart 生效"
+                    self._send_json(200, {"message": msg, "detail": res})
+                elif self.path == "/api/backup":
+                    b = backup_current_keybox("webui")
+                    self._send_json(200, {"message": f"已备份为 {b['name']}", "backup": b})
+                elif self.path == "/api/restore-backup":
+                    data = json.loads(body.decode("utf-8"))
+                    res = restore_keybox_backup(str(data.get("name", "")))
+                    self._send_json(200, {"message": f"已恢复备份并热重载：{res.get('reload', '')}", "keybox": res})
+                elif self.path == "/api/delete-backup":
+                    data = json.loads(body.decode("utf-8"))
+                    n = delete_keybox_backup(str(data.get("name", "")))
+                    self._send_json(200, {"message": f"已删除备份 {n}"})
+                elif self.path == "/api/export-keybox":
+                    dst = export_current_keybox()
+                    self._send_json(200, {"message": f"已导出至 {dst}"})
                 elif self.path == "/api/vbhash":
                     data = json.loads(body.decode("utf-8"))
-                    targets, rmsg = set_vbmeta_hash(str(data.get("digest", "")))
-                    self._send_json(200, {"message": f"已同步 {', '.join(targets)}；{rmsg}"})
+                    digest, targets, rmsg = set_vbmeta_hash(str(data.get("digest", "")))
+                    self._send_json(200, {"message": f"已同步 vb_hash={digest[:16]}... 到 {', '.join(targets)}；{rmsg}"})
                 elif self.path == "/api/patch":
                     data = json.loads(body.decode("utf-8"))
                     val, rmsg = set_security_patch(str(data.get("value", "")))
@@ -982,6 +2368,31 @@ def run_webui(port: int) -> None:
                     data = json.loads(body.decode("utf-8")) if body else {}
                     wipe = bool(data.get("wipe_gms", False)) if isinstance(data, dict) else False
                     self._send_json(200, {"message": "；".join(clear_gms_cache(wipe_gms=wipe))})
+                elif self.path == "/api/monitor/config":
+                    data = json.loads(body.decode("utf-8"))
+                    if not isinstance(data, dict):
+                        raise ValueError("请求体必须是 JSON 对象")
+                    raw_warn = data.get("warn_days", 3)
+                    if isinstance(raw_warn, bool) or not isinstance(raw_warn, int):
+                        raise ValueError("warn_days 必须为整数")
+                    raw_urls = data.get("sync_urls", [])
+                    if not isinstance(raw_urls, list):
+                        raise ValueError("sync_urls 必须是 URL 字符串数组")
+                    cfg = save_monitor_config(
+                        enabled=bool(data.get("enabled", False)),
+                        warn_days=raw_warn,
+                        auto_sync_on_issue=bool(data.get("auto_sync_on_issue", False)),
+                        sync_urls=raw_urls,
+                    )
+                    self._send_json(200, {"message": "巡检配置已保存", "config": cfg})
+                elif self.path == "/api/monitor/run":
+                    data = json.loads(body.decode("utf-8")) if body else {}
+                    force = bool(data.get("force_sync", False)) if isinstance(data, dict) else False
+                    st = run_monitor_check(force_sync=force)
+                    msg = f"巡检完成（状态: {st['status']}，剩余 {st.get('days_remaining')} 天）"
+                    if st.get("sync_msg"):
+                        msg += f"；{st['sync_msg']}"
+                    self._send_json(200, {"message": msg, "state": st})
                 else:
                     self._send_json(404, {"error": "not found"})
             except Exception as exc:
@@ -1002,19 +2413,38 @@ def run_webui(port: int) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(
         prog="bixi-keymint-ctl",
-        description="Xiaomi MIX Flip 2 (bixi) 宿主机原生 AOSP KeyMint V5 管理工具",
+        description="Xiaomi MIX Flip 2 (bixi) 宿主机原生 AOSP KeyMint V5 管理工具 (v2.2)",
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("status", help="查看宿主机 KeyMint 模式、CBOR 探活、keybox 与容器 BL 属性")
+    sub.add_parser("status", help="查看宿主机 KeyMint 模式、CBOR 探活、Keybox 剩余天数与容器属性")
+
+    p_pre = sub.add_parser("preset", help="一键三绿预设（默认保留原厂 bixi 指纹 + 自动对齐补丁 + 刷新缓存）")
+    p_pre.add_argument("--pif", help="可选：导入本地 pif.json 或 pif.prop 文件并同步对齐")
+    p_pre.add_argument("--fetch-pixel-beta", action="store_true", help="可选：从 Google 官方公开页面拉取最新 Pixel Beta 指纹")
+
+    sub.add_parser("align-patch", help="一键读取容器当前安全补丁日期并对齐至宿主机 KeyMint")
+    sub.add_parser("restore-fp", help="一键无损还原原厂 Xiaomi MIX Flip 2 (bixi) 指纹")
 
     p_imp = sub.add_parser("import-keybox", help="校验并热加载本地 keybox.xml（免重启容器）")
     p_imp.add_argument("file", help="本地 keybox.xml 文件路径")
 
-    p_chk = sub.add_parser("check-keybox", help="检查当前 keybox.xml 证书链与 Google 官方吊销状态")
+    p_sync = sub.add_parser("sync-keybox", help="从用户自填的 HTTPS 链接拉取并校验 keybox.xml（不内置任何源）")
+    p_sync.add_argument("--url", required=True, help="用户自己的 https:// keybox.xml 地址")
+
+    p_chk = sub.add_parser("check-keybox", help="检查当前 keybox.xml 证书链、剩余天数与 Google 吊销状态")
     p_chk.add_argument("--offline", action="store_true", help="仅使用本地吊销缓存离线检查")
 
-    p_vb = sub.add_parser("set-vbhash", help="同步设置 64 位 vbmeta digest 到宿主机与容器配置")
-    p_vb.add_argument("digest", help="64 位十六进制 SHA-256 哈希")
+    sub.add_parser("backup", help="备份当前 keybox.xml")
+    sub.add_parser("backups", help="列出全部历史 keybox 备份")
+    p_rb = sub.add_parser("restore-keybox", help="从历史备份恢复 keybox.xml 并热重载")
+    p_rb.add_argument("name", help="备份文件名")
+    p_db = sub.add_parser("delete-backup", help="删除指定的历史备份")
+    p_db.add_argument("name", help="备份文件名")
+    p_exp = sub.add_parser("export-keybox", help="导出当前 keybox.xml（默认导出至 /home/a/Downloads/）")
+    p_exp.add_argument("dest", nargs="?", default=None, help="可选目标路径")
+
+    p_vb = sub.add_parser("set-vbhash", help="同步设置 vbmeta digest（支持 auto / random / 64 位十六进制）")
+    p_vb.add_argument("digest", help="auto、random 或 64 位十六进制 SHA-256 哈希")
 
     p_pat = sub.add_parser("patch", help="设置安全补丁日期 (YYYY-MM-DD 或 auto) 并热重载")
     p_pat.add_argument("value", help="日期如 2026-06-05 或 auto")
@@ -1022,6 +2452,11 @@ def main() -> None:
     p_mode = sub.add_parser("mode", help="在 keybox (本地 KeyMint V5) 与 qcom (硬件 TEE 直通) 模式间切换")
     p_mode.add_argument("target", choices=["keybox", "qcom"], help="目标模式")
 
+    p_mon = sub.add_parser("monitor", help="管理后台到期/吊销自动检测与自定义同步源")
+    p_mon.add_argument("action", choices=["enable", "disable", "status", "run"], help="操作类型")
+    p_mon.add_argument("--force-sync", action="store_true", help="run 时强制尝试从用户自定义源同步")
+
+    sub.add_parser("history", help="查看最近操作与巡检历史记录")
     sub.add_parser("reload", help="向 bixi-keymint.service 发送 SIGHUP 热重载配置与 keybox.xml")
 
     p_gms = sub.add_parser("clear-gms", help="安全强停 GMS 并清空 Play 商店缓存（不删账号数据）")
@@ -1031,7 +2466,7 @@ def main() -> None:
         help="危险：彻底清空 com.google.android.gms 全部数据（会退出账号并重置推送）",
     )
 
-    p_web = sub.add_parser("webui", help="按需启动本机 127.0.0.1 WebUI 控制台")
+    p_web = sub.add_parser("webui", help="按需启动本机 127.0.0.1 液态玻璃 WebUI 控制台")
     p_web.add_argument("--port", type=int, default=18765)
 
     args = parser.parse_args()
@@ -1042,6 +2477,7 @@ def main() -> None:
         print(f"宿主机 KeyMint 模式 : {st['mode']}")
         print(f"  bixi-keymint      : socket={st['units']['bixi-keymint.socket']}  service={st['units']['bixi-keymint.service']}")
         print(f"  qcom-keymint      : socket={st['units']['qcom-keymint.socket']}  service={st['units']['qcom-keymint.service']}")
+        print(f"  后台巡检定时器    : {st['units']['bixi-keymint-monitor.timer']}  (上次检查: {st['monitor_state'].get('last_check') or '从未'})")
         print(f"Socket 实时 CBOR 探活: {'PASS' if st['probe_ok'] else 'FAIL'}  ({st['probe_msg']})")
         trust = st["config"].get("trust", {}) if isinstance(st["config"], dict) else {}
         if trust:
@@ -1054,13 +2490,18 @@ def main() -> None:
         elif kb.get("valid"):
             if kb.get("any_revoked"):
                 flag = "已吊销!"
+            elif kb.get("any_expired"):
+                flag = "已过期!"
             elif kb.get("is_aosp_test"):
                 flag = "测试软根"
             elif kb.get("any_unknown"):
                 flag = "吊销状态未知（请联网执行 check-keybox 核验）"
             else:
                 flag = "有效未吊销"
-            print(f"Keybox 状态         : {flag} ({kb['revocation_source']})")
+            exp_note = ""
+            if kb.get("earliest_expiry"):
+                exp_note = f"  到期={kb['earliest_expiry']} (剩余约 {kb['days_remaining']} 天)"
+            print(f"Keybox 状态         : {flag} ({kb['revocation_source']}){exp_note}")
         else:
             print(f"Keybox 状态         : 无效 ({kb.get('error', '')})")
         print(f"Droidloom 容器      : {'运行中 (PID ' + st['container_init_pid'] + ')' if st['container_running'] else '未运行'}")
@@ -1068,6 +2509,40 @@ def main() -> None:
             print("容器关键属性:")
             for k in sorted(st["container_props"]):
                 print(f"  {k} = {st['container_props'][k]}")
+
+    elif args.cmd == "preset":
+        try:
+            pif_bytes = Path(args.pif).read_bytes() if args.pif else None
+            res = apply_three_green_preset(
+                pif_bytes=pif_bytes,
+                fetch_pixel_beta=args.fetch_pixel_beta,
+                keep_stock_fp=(not args.pif and not args.fetch_pixel_beta),
+            )
+        except Exception as exc:
+            die(str(exc))
+        print("[OK] 一键三绿预设已执行完成：")
+        for s in res["steps"]:
+            print(" ", s)
+        for w in res["warnings"]:
+            print(f"  [提示] {w}")
+        if res["need_restart"]:
+            print("  [下一步] 容器指纹已更新，请在桌面终端执行: droidloomctl restart")
+
+    elif args.cmd == "align-patch":
+        try:
+            val, rmsg = align_security_patch()
+        except Exception as exc:
+            die(str(exc))
+        print(f"[OK] 已自动对齐宿主机安全补丁为 {val}；{rmsg}")
+
+    elif args.cmd == "restore-fp":
+        try:
+            res = restore_stock_fingerprint()
+        except Exception as exc:
+            die(str(exc))
+        print(f"[OK] 已还原原厂 Xiaomi MIX Flip 2 (bixi) 指纹（恢复 {len(res['restored_props'])} 个 prop 文件）；{res['reload']}")
+        if res["need_restart"]:
+            print("  请在桌面终端执行 droidloomctl restart 生效。")
 
     elif args.cmd == "import-keybox":
         p = Path(args.file)
@@ -1077,10 +2552,12 @@ def main() -> None:
             res = install_keybox_bytes(p.read_bytes(), str(p))
         except Exception as exc:
             die(str(exc))
-        print(f"[OK] 已导入并校验 keybox.xml（含 {res['parsed_keys']} 组密钥）")
+        print(f"[OK] 已导入并校验 keybox.xml（含 {res['parsed_keys']} 组密钥，到期={res.get('earliest_expiry') or '未知'}，剩余约 {res.get('days_remaining')} 天）")
         print(f"  热重载状态: {res['reload']}")
         if res.get("any_revoked"):
             print("  [警告] Google 吊销名单显示该 keybox 含已吊销证书，可能无法通过 STRONG/DEVICE。")
+        elif res.get("any_expired"):
+            print("  [警告] 该 keybox 含已过期证书。")
         elif res.get("is_aosp_test"):
             print("  [提示] 检测到测试软根证书。")
         elif res.get("any_unknown"):
@@ -1091,18 +2568,61 @@ def main() -> None:
         else:
             print("  [OK] 所有证书均未命中 Google 官方吊销名单！")
 
+    elif args.cmd == "sync-keybox":
+        try:
+            res = sync_keybox_from_url(args.url)
+        except Exception as exc:
+            die(str(exc))
+        print(f"[OK] 已从自定义源同步并热加载 keybox.xml（剩余约 {res.get('days_remaining')} 天）；{res['reload']}")
+
     elif args.cmd == "check-keybox":
         res = check_keybox_details(offline=args.offline)
         print(json.dumps(res, indent=2, ensure_ascii=False))
-        if res.get("any_revoked") or (res.get("present") and not res.get("valid")):
+        if res.get("any_revoked") or res.get("any_expired") or (res.get("present") and not res.get("valid")):
             sys.exit(2)
+
+    elif args.cmd == "backup":
+        try:
+            b = backup_current_keybox("manual")
+        except Exception as exc:
+            die(str(exc))
+        print(f"[OK] 已备份当前 keybox.xml -> {b['path']} (sha256={b['sha256'][:16]}...)")
+
+    elif args.cmd == "backups":
+        items = list_keybox_backups()
+        if not items:
+            print("暂无历史备份。")
+        else:
+            for it in items:
+                print(f"  {it['name']}  {it['mtime']}  {it['size']}B  sha256={it['sha256']}")
+
+    elif args.cmd == "restore-keybox":
+        try:
+            res = restore_keybox_backup(args.name)
+        except Exception as exc:
+            die(str(exc))
+        print(f"[OK] 已从备份恢复 keybox.xml；{res['reload']}")
+
+    elif args.cmd == "delete-backup":
+        try:
+            n = delete_keybox_backup(args.name)
+        except Exception as exc:
+            die(str(exc))
+        print(f"[OK] 已删除备份 {n}")
+
+    elif args.cmd == "export-keybox":
+        try:
+            dst = export_current_keybox(args.dest)
+        except Exception as exc:
+            die(str(exc))
+        print(f"[OK] 已导出当前 keybox.xml（权限 0600，含私钥请妥善保管）-> {dst}")
 
     elif args.cmd == "set-vbhash":
         try:
-            targets, rmsg = set_vbmeta_hash(args.digest)
+            digest, targets, rmsg = set_vbmeta_hash(args.digest)
         except Exception as exc:
             die(str(exc))
-        print(f"[OK] 已同步 vbmeta digest 到: {', '.join(targets)}")
+        print(f"[OK] 已同步 vbmeta digest ({digest[:16]}...{digest[-16:]}) 到: {', '.join(targets)}")
         print(f"  {rmsg}（同步容器内 ro.boot.vbmeta.digest 需在桌面终端执行 droidloomctl restart）")
 
     elif args.cmd == "patch":
@@ -1117,6 +2637,35 @@ def main() -> None:
             print(f"[OK] {switch_mode(args.target)}")
         except Exception as exc:
             die(str(exc))
+
+    elif args.cmd == "monitor":
+        if args.action == "enable":
+            cfg = load_monitor_config()
+            try:
+                save_monitor_config(True, cfg["warn_days"], cfg["auto_sync_on_issue"], cfg["sync_urls"])
+            except Exception as exc:
+                die(str(exc))
+            print("[OK] 已开启后台自动检测定时器（开机 + 每 6 小时核验到期与 Google 吊销状态）")
+        elif args.action == "disable":
+            cfg = load_monitor_config()
+            try:
+                save_monitor_config(False, cfg["warn_days"], cfg["auto_sync_on_issue"], cfg["sync_urls"])
+            except Exception as exc:
+                die(str(exc))
+            print("[OK] 已暂停后台自动检测定时器")
+        elif args.action == "status":
+            print(json.dumps({
+                "timer": _unit_state("bixi-keymint-monitor.timer"),
+                "config": load_monitor_config(),
+                "last_state": load_monitor_state(),
+            }, indent=2, ensure_ascii=False))
+        elif args.action == "run":
+            st = run_monitor_check(force_sync=args.force_sync)
+            print(json.dumps(st, indent=2, ensure_ascii=False))
+
+    elif args.cmd == "history":
+        for h in read_history(40):
+            print(f"[{h.get('time')}] {h.get('action')} ({h.get('result')}) {h.get('detail')}")
 
     elif args.cmd == "reload":
         print(f"[OK] {reload_daemon()}")

@@ -13,7 +13,7 @@ BASE_URL="https://raw.githubusercontent.com/Akenari011/denial-xiaomi-bixi/power-
 DAEMON_URL="${BASE_URL}/bixi-keybox-keymintd"
 DAEMON_SHA256="89ba45a29332dc8e4f467e3e266d63f62825bd9c0dd7eac12826358fd92a9939"
 CTL_URL="${BASE_URL}/bixi-keymint-ctl"
-CTL_SHA256="6807a3e57f4eb3bb410f0c89617d74f3e9747fc9cd3b738ef44698ec2766b0b3"
+CTL_SHA256="d93000f39fc1b29512a42a95da0c0ede38e52a779a9e5057ddec33924cf0f836"
 
 DAEMON_BIN="/usr/local/bin/bixi-keybox-keymintd"
 CTL_BIN="/usr/local/bin/bixi-keymint-ctl"
@@ -24,6 +24,8 @@ KEYBOX_FILE="${STATE_DIR}/keybox.xml"
 BACKUP_DIR="/var/backups/bixi-keymint"
 SOCKET_UNIT="/etc/systemd/system/bixi-keymint.socket"
 SERVICE_UNIT="/etc/systemd/system/bixi-keymint.service"
+MONITOR_SERVICE_UNIT="/etc/systemd/system/bixi-keymint-monitor.service"
+MONITOR_TIMER_UNIT="/etc/systemd/system/bixi-keymint-monitor.timer"
 SOCKET_PATH="/run/keymint/worker.sock"
 
 CELL_JSON="/etc/droidloom/cell.json"
@@ -119,10 +121,69 @@ restore_qcom_keymint() {
 
 if [ "$DO_ROLLBACK" -eq 1 ]; then
   echo "==> 执行 Bixi KeyMint V5 无损回滚（保留原厂 bixi 指纹与应用数据）"
-  systemctl stop bixi-keymint.service bixi-keymint.socket >/dev/null 2>&1 || true
-  systemctl disable bixi-keymint.socket >/dev/null 2>&1 || true
-  rm -f "$SOCKET_UNIT" "$SERVICE_UNIT"
+  systemctl stop bixi-keymint-monitor.timer bixi-keymint-monitor.service bixi-keymint.service bixi-keymint.socket >/dev/null 2>&1 || true
+  systemctl disable bixi-keymint-monitor.timer bixi-keymint.socket >/dev/null 2>&1 || true
+  rm -f "$SOCKET_UNIT" "$SERVICE_UNIT" "$MONITOR_SERVICE_UNIT" "$MONITOR_TIMER_UNIT"
   systemctl daemon-reload
+
+  if [ -d "${BACKUP_DIR}/stock-fp-orig" ] && [ -d /etc/droidloom/stock-fp ]; then
+    for pf in "${BACKUP_DIR}/stock-fp-orig"/*.prop; do
+      [ -f "$pf" ] || continue
+      install -m 0644 -o root -g root "$pf" "/etc/droidloom/stock-fp/$(basename "$pf")"
+    done
+    echo "  [已还原] /etc/droidloom/stock-fp 原厂 bixi 指纹 prop"
+  fi
+  rm -f "${STATE_DIR}/active_pif.json"
+  if [ -f "$CONFIG_TOML" ]; then
+    python3 - "$CONFIG_TOML" <<'PY' >/dev/null 2>&1 || true
+import os, re, sys, tomllib
+p = sys.argv[1]
+txt = open(p, encoding="utf-8").read()
+ids = {"brand": "Xiaomi", "device": "bixi", "product": "bixi", "manufacturer": "Xiaomi", "model": "2505APX7BC"}
+lines = txt.splitlines(keepends=True)
+if lines and not lines[-1].endswith("\n"):
+    lines[-1] += "\n"
+header_re = re.compile(r"^[ \t]*(\[\[?)([A-Za-z0-9_.-]+)(\]\]?)[ \t]*(?:#.*)?$")
+key_re = re.compile(r"^([ \t]*)([A-Za-z0-9_-]+)([ \t]*=[ \t]*)(.*)$")
+out, in_sec, seen_sec, rem = [], False, False, dict(ids)
+for line in lines:
+    st = line.rstrip("\r\n")
+    hm = header_re.match(st)
+    if hm:
+        if in_sec and rem:
+            for k, v in rem.items():
+                out.append(f'{k} = "{v}"\n')
+            rem.clear()
+        in_sec = (hm.group(1) == "[" and hm.group(3) == "]" and hm.group(2) == "attestation_ids")
+        if in_sec:
+            seen_sec = True
+        out.append(line)
+        continue
+    if in_sec:
+        km = key_re.match(st)
+        if km and km.group(2) in rem:
+            v = rem.pop(km.group(2))
+            out.append(f'{km.group(1)}{km.group(2)}{km.group(3)}"{v}"\n')
+            continue
+    out.append(line)
+if in_sec and rem:
+    for k, v in rem.items():
+        out.append(f'{k} = "{v}"\n')
+elif not seen_sec and rem:
+    if out and out[-1].strip():
+        out.append("\n")
+    out.append("[attestation_ids]\n")
+    for k, v in rem.items():
+        out.append(f'{k} = "{v}"\n')
+new_txt = "".join(out)
+tomllib.loads(new_txt)
+tmp = p + ".tmp"
+with open(tmp, "w", encoding="utf-8") as f:
+    f.write(new_txt)
+os.chmod(tmp, 0o600)
+os.replace(tmp, p)
+PY
+  fi
 
   if [ -f "${BACKUP_DIR}/cell.json.before_kmv2" ]; then
     cp -a "${BACKUP_DIR}/cell.json.before_kmv2" "$CELL_JSON"
@@ -284,7 +345,19 @@ if [ -f "$SERVICE_UNIT" ]; then
   cp -a "$SERVICE_UNIT" "${BACKUP_DIR}/bixi-keymint.service.${TS}"
   HAD_PREV_SERVICE_UNIT=1
 fi
+HAD_PREV_MON_SVC=0
+if [ -f "$MONITOR_SERVICE_UNIT" ]; then
+  cp -a "$MONITOR_SERVICE_UNIT" "${BACKUP_DIR}/bixi-keymint-monitor.service.${TS}"
+  HAD_PREV_MON_SVC=1
+fi
+HAD_PREV_MON_TMR=0
+if [ -f "$MONITOR_TIMER_UNIT" ]; then
+  cp -a "$MONITOR_TIMER_UNIT" "${BACKUP_DIR}/bixi-keymint-monitor.timer.${TS}"
+  HAD_PREV_MON_TMR=1
+fi
 PREV_BIXI_ACTIVE="$(systemctl is-active bixi-keymint.socket 2>/dev/null || echo inactive)"
+PREV_MON_ENABLED="$(systemctl is-enabled bixi-keymint-monitor.timer 2>/dev/null || echo disabled)"
+PREV_MON_ACTIVE="$(systemctl is-active bixi-keymint-monitor.timer 2>/dev/null || echo inactive)"
 if [ ! -f "${BACKUP_DIR}/qcom_state.env" ]; then
   Q_EN="$(systemctl is-enabled qcom-keymint.socket 2>/dev/null || echo disabled)"
   Q_ACT="$(systemctl is-active qcom-keymint.socket 2>/dev/null || echo inactive)"
@@ -296,8 +369,8 @@ rollback_on_fail() {
   DEPLOY_ROLLBACK_ARMED=0
   set +e
   echo "!! 部署或宿主机探活失败，正在自动原子回滚配置 !!" >&2
-  systemctl stop bixi-keymint.service bixi-keymint.socket >/dev/null 2>&1 || true
-  systemctl disable bixi-keymint.socket >/dev/null 2>&1 || true
+  systemctl stop bixi-keymint-monitor.timer bixi-keymint-monitor.service bixi-keymint.service bixi-keymint.socket >/dev/null 2>&1 || true
+  systemctl disable bixi-keymint-monitor.timer bixi-keymint.socket >/dev/null 2>&1 || true
   if [ "$HAD_PREV_SOCKET_UNIT" -eq 1 ]; then
     cp -a "${BACKUP_DIR}/bixi-keymint.socket.${TS}" "$SOCKET_UNIT" 2>/dev/null || true
   else
@@ -307,6 +380,16 @@ rollback_on_fail() {
     cp -a "${BACKUP_DIR}/bixi-keymint.service.${TS}" "$SERVICE_UNIT" 2>/dev/null || true
   else
     rm -f "$SERVICE_UNIT"
+  fi
+  if [ "$HAD_PREV_MON_SVC" -eq 1 ]; then
+    cp -a "${BACKUP_DIR}/bixi-keymint-monitor.service.${TS}" "$MONITOR_SERVICE_UNIT" 2>/dev/null || true
+  else
+    rm -f "$MONITOR_SERVICE_UNIT"
+  fi
+  if [ "$HAD_PREV_MON_TMR" -eq 1 ]; then
+    cp -a "${BACKUP_DIR}/bixi-keymint-monitor.timer.${TS}" "$MONITOR_TIMER_UNIT" 2>/dev/null || true
+  else
+    rm -f "$MONITOR_TIMER_UNIT"
   fi
   systemctl daemon-reload >/dev/null 2>&1 || true
   cp -a "${BACKUP_DIR}/cell.json.${TS}" "$CELL_JSON" 2>/dev/null || true
@@ -326,6 +409,9 @@ rollback_on_fail() {
     chmod 0755 "$DAEMON_BIN" 2>/dev/null || true
   else
     rm -f "$DAEMON_BIN" 2>/dev/null || true
+  fi
+  if [ "$HAD_PREV_MON_TMR" -eq 1 ] && { [ "$PREV_MON_ENABLED" = "enabled" ] || [ "$PREV_MON_ACTIVE" = "active" ]; }; then
+    systemctl enable --now bixi-keymint-monitor.timer >/dev/null 2>&1 || true
   fi
   if [ "$HAD_PREV_SOCKET_UNIT" -eq 1 ] && [ "$PREV_BIXI_ACTIVE" = "active" ]; then
     systemctl enable --now bixi-keymint.socket >/dev/null 2>&1 || true
@@ -516,6 +602,39 @@ EOF
 install -m 0644 -o root -g root "${TMP_WORK}/bixi-keymint.socket" "$SOCKET_UNIT"
 install -m 0644 -o root -g root "${TMP_WORK}/bixi-keymint.service" "$SERVICE_UNIT"
 
+cat > "${TMP_WORK}/bixi-keymint-monitor.service" <<'EOF'
+[Unit]
+Description=Xiaomi MIX Flip 2 (bixi) KeyMint Keybox Expiry and Revocation Check
+After=network-online.target bixi-keymint.socket
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+ExecStart=/usr/local/bin/bixi-keymint-ctl monitor run
+LimitCORE=0
+NoNewPrivileges=yes
+ProtectHome=yes
+PrivateTmp=yes
+EOF
+
+cat > "${TMP_WORK}/bixi-keymint-monitor.timer" <<'EOF'
+[Unit]
+Description=Xiaomi MIX Flip 2 (bixi) Periodic KeyMint Keybox Check Timer
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=6h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+
+install -m 0644 -o root -g root "${TMP_WORK}/bixi-keymint-monitor.service" "$MONITOR_SERVICE_UNIT"
+install -m 0644 -o root -g root "${TMP_WORK}/bixi-keymint-monitor.timer" "$MONITOR_TIMER_UNIT"
+
 # 优雅停用 qcom-keymint 释放 /run/keymint/worker.sock（绝不触碰 disk-keymint）
 systemctl stop qcom-keymint.service qcom-keymint.socket >/dev/null 2>&1 || true
 systemctl disable qcom-keymint.socket >/dev/null 2>&1 || true
@@ -625,8 +744,8 @@ DMAIL_AFTER="missing"
 [ -f /usr/bin/dmail ] && DMAIL_AFTER="$(sha256sum /usr/bin/dmail | awk '{print substr($1,1,12)}')"
 echo "  [保护核验] steinerd=${STEINER_BEFORE}->${STEINER_AFTER}  dmail=${DMAIL_BEFORE}->${DMAIL_AFTER}"
 echo ""
-echo "[OK] 宿主机原生 AOSP KeyMint V5 已部署并探活通过！"
+echo "[OK] 宿主机原生 AOSP KeyMint V5 (v2.2) 已部署并探活通过！"
 echo "  1. 请在当前桌面终端执行一次普通用户重启让容器连上新后端: droidloomctl restart"
-echo "  2. 导入你自备的有效 keybox.xml（免重启容器秒级热生效）:  sudo bixi-keymint-ctl import-keybox /home/a/Downloads/keybox.xml"
-echo "  3. 查看实时状态与 CBOR 探活:                             sudo bixi-keymint-ctl status"
+echo "  2. 导入你自备的有效 keybox.xml 并一键三绿对齐（免重启）: sudo bixi-keymint-ctl import-keybox /home/a/Downloads/keybox.xml && sudo bixi-keymint-ctl preset"
+echo "  3. 打开本机液态玻璃控制台 (127.0.0.1:18765):             sudo bixi-keymint-ctl webui"
 echo "  4. 如需一键切回高通硬件 TEE 直通或完全回滚:              sudo bixi-keymint-ctl mode qcom  或  sudo bash $0 --rollback"
