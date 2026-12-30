@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""Xiaomi MIX Flip 2 (bixi) 宿主机原生 AOSP KeyMint 管理工具 (bixi-keymint-ctl v2.6)
+"""Xiaomi MIX Flip 2 (bixi) 宿主机原生 AOSP KeyMint 管理工具 (bixi-keymint-ctl v2.7)
 
 零容器侵入、零 ptrace、零内核 SELinux 依赖，直接通过 Droidloom 官方
 `/run/keymint/worker.sock` 通道管理宿主机 KeyMint 守护进程：
-- status           查看运行模式、CBOR 探活、Keybox 剩余天数/吊销状态、证明版本、容器隐身增强与容器属性
-- stealth          管理 v2.6 容器隐身增强（定向 SELinux Enforcing、ART Java Build 修补、硬件 Keystore 特性 XML、fopen/openat /proc 过滤、系统属性隐身、uname、cmdline/serialno、otacerts 与 vendor_dlkm）
+- status           查看运行模式、CBOR 探活、Keybox 剩余天数/吊销状态、证明版本、v2.7 双层隔离隐身状态与容器属性
+- stealth          管理 v2.7 容器隐身增强（原厂 Xiaomi/bixi 全局 + 进程内定向 PIF 隔离 + PackageInfo ROM 签名伪装 + 穿透 Linker Namespace 的 ART JNI 修补 + 硬件 Keystore 特性 XML + /proc 与属性隐身）
+- pif-mode         免重启热切进程内定向 PIF 隔离模式 (isolate 开启进程内 Pixel 伪装 / off 关闭并保持原厂)
+- rom-sig          免重启热切 GMS/Play 进程内 ROM 平台签名隔离伪装 (on 推荐 / off)
 - keymint-ver      免重启热切宿主机 KeyMint 证明版本 (300=V3 推荐 / 400=V4 / 500=V5)
 - module-hash      免重启控制是否透传容器 APEX moduleHash (off 推荐 / on)
-- preset           一键三绿预设（保留原厂 bixi 指纹或应用本地 PIF / Google 官方 Pixel Canary + 对齐补丁 + 刷新缓存）
+- preset           一键三绿预设（v2.7 双层隔离：全局与 KeyMint 证书保持原厂 Xiaomi/bixi，进程内定向应用本地 PIF / Google 官方 Pixel Canary + ROM 签名伪装 + 对齐补丁 + 刷新缓存）
 - align-patch      一键对齐宿主机 KeyMint 安全补丁日期与容器当前系统补丁日期
 - restore-fp       一键无损还原原厂 Xiaomi MIX Flip 2 (bixi) 容器指纹与宿主机 Attestation IDs
 - import-keybox    严格校验私钥配对、有效期与 Google 吊销名单并免重启热加载 keybox.xml
@@ -73,6 +75,23 @@ INIT_WRAP_BACKUP = BACKUP_DIR / "bixi-init-wrap.orig"
 STOCK_CMDLINE_PATH = STOCK_FP_DIR / "cmdline"
 STOCK_OTACERTS_PATH = STOCK_FP_DIR / "otacerts.zip"
 STOCK_APP_WIDGETS_XML = STOCK_FP_DIR / "app_widgets.xml"
+PIF_RUNTIME_CONF = STOCK_FP_DIR / "pif_runtime.conf"
+ROM_SIG_DER = STOCK_FP_DIR / "rom_sig.der"
+STOCK_BIXI_FIRST_API_LEVEL = "35"
+PIF_RUNTIME_KEYS = (
+    "FINGERPRINT",
+    "BRAND",
+    "MANUFACTURER",
+    "MODEL",
+    "DEVICE",
+    "PRODUCT",
+    "BOARD",
+    "ID",
+    "INCREMENTAL",
+    "RELEASE",
+    "SECURITY_PATCH",
+    "FIRST_API_LEVEL",
+)
 APP_WIDGETS_ORIG_XML = STOCK_FP_ORIG_DIR / "app_widgets.xml"
 APP_WIDGETS_CONTAINER_PATH = "/vendor/etc/permissions/android.software.app_widgets.xml"
 DEFAULT_APP_WIDGETS_XML = (
@@ -1850,8 +1869,8 @@ def _is_valid_hw_keystore_xml(path: Path) -> bool:
 
 
 def _read_container_app_widgets_xml() -> str:
-    rc, out, _ = nsenter_run(["/system/bin/cat", APP_WIDGETS_CONTAINER_PATH], timeout=6)
-    if rc == 0 and out.strip():
+    rc, out, _ = nsenter_run(["/system/bin/head", "-c", "8193", APP_WIDGETS_CONTAINER_PATH], timeout=6)
+    if rc == 0 and out.strip() and len(out.encode("utf-8", errors="ignore")) <= 8192:
         cleaned = _strip_injected_hw_keystore_xml(out)
         if _is_valid_base_app_widgets_xml(cleaned):
             return cleaned if cleaned.endswith("\n") else (cleaned + "\n")
@@ -2230,6 +2249,147 @@ def _set_cell_selinux_compat(use_custom: bool) -> bool:
     return changed
 
 
+def _is_selinux_compat_v27() -> bool:
+    """检查本地 libbixi_selinux_compat.so 是否已包含 v2.7.0 进程内 PIF 隔离与 ROM 签名代理特征。"""
+    if not SELINUX_COMPAT_CUSTOM.is_file():
+        return False
+    try:
+        raw = SELINUX_COMPAT_CUSTOM.read_bytes()
+    except OSError:
+        return False
+    return (
+        raw[:4] == b"\x7fELF"
+        and b"pif_runtime.conf" in raw
+        and b"InMemoryDexClassLoader" in raw
+        and b"dex\n039\x00" in raw
+    )
+
+
+def _read_pif_runtime_conf() -> dict[str, str]:
+    kv: dict[str, str] = {}
+    if not PIF_RUNTIME_CONF.is_file():
+        return kv
+    try:
+        for line in PIF_RUNTIME_CONF.read_text(encoding="utf-8", errors="replace").splitlines():
+            st = line.strip()
+            if not st or st.startswith("#") or "=" not in st:
+                continue
+            k, v = st.split("=", 1)
+            kv[k.strip()] = v.strip()
+    except OSError:
+        pass
+    return kv
+
+
+def _write_pif_runtime_conf(
+    profile: dict[str, str] | None,
+    spoof_vending: bool = True,
+    spoof_signature: bool = True,
+) -> dict[str, str]:
+    """原子写入容器可见的 /etc/droidloom/stock-fp/pif_runtime.conf (0644)，供 libbixi_selinux_compat.so 进程内隔离读取。"""
+    STOCK_FP_DIR.mkdir(parents=True, exist_ok=True)
+    out_kv: dict[str, str] = {
+        "SPOOF_VENDING": "1" if (spoof_vending and profile and profile.get("FINGERPRINT")) else "0",
+        "SPOOF_SIGNATURE": "1" if spoof_signature else "0",
+    }
+    if profile and profile.get("FINGERPRINT"):
+        clean: dict[str, str] = {}
+        for k in PIF_RUNTIME_KEYS:
+            raw_v = str(profile.get(k, "") or "").strip()
+            if not raw_v:
+                continue
+            val = _sanitize_prop_val(raw_v, k)
+            if k == "FIRST_API_LEVEL":
+                if not (val.isdigit() and 21 <= int(val) <= 45):
+                    continue
+            clean[k] = val
+        if clean.get("FINGERPRINT"):
+            if not clean.get("BOARD") and clean.get("DEVICE"):
+                clean["BOARD"] = clean["DEVICE"]
+            if not clean.get("RELEASE") and ":CANARY/" in clean["FINGERPRINT"]:
+                clean["RELEASE"] = "CANARY"
+            for k in PIF_RUNTIME_KEYS:
+                if k in clean:
+                    out_kv[k] = clean[k]
+    lines = ["# bixi-keymint v2.7 process-isolated runtime profile (do not contaminate global props)\n"]
+    for k, v in out_kv.items():
+        lines.append(f"{k}={v}\n")
+    atomic_write(PIF_RUNTIME_CONF, "".join(lines).encode("utf-8"), 0o644, 0, 0)
+    return out_kv
+
+
+def _load_active_pif_json() -> dict[str, str] | None:
+    if not ACTIVE_PIF_PATH.is_file():
+        return None
+    try:
+        obj = json.loads(ACTIVE_PIF_PATH.read_text(encoding="utf-8"))
+        if isinstance(obj, dict) and str(obj.get("FINGERPRINT", "")).strip():
+            return {str(k): str(v) for k, v in obj.items() if isinstance(v, (str, int))}
+    except Exception:
+        pass
+    return None
+
+
+def _is_global_fp_polluted() -> bool:
+    """检查系统全局 prop 或 config.toml [attestation_ids] 是否被旧版全局 PIF 改写为非原厂 Xiaomi/bixi。"""
+    for fname in ("system.build.prop", "vendor.build.prop", "product.build.prop"):
+        kv = _read_prop_kv(STOCK_FP_DIR / fname)
+        if not kv:
+            continue
+        brand = (
+            kv.get("ro.product.brand")
+            or kv.get("ro.product.system.brand")
+            or kv.get("ro.product.vendor.brand")
+            or kv.get("ro.product.product.brand")
+            or ""
+        )
+        dev = (
+            kv.get("ro.product.device")
+            or kv.get("ro.product.system.device")
+            or kv.get("ro.product.vendor.device")
+            or kv.get("ro.product.product.device")
+            or ""
+        )
+        fp = (
+            kv.get("ro.build.fingerprint")
+            or kv.get("ro.system.build.fingerprint")
+            or kv.get("ro.vendor.build.fingerprint")
+            or ""
+        )
+        if brand and brand.lower() != STOCK_BIXI_IDS["brand"].lower():
+            return True
+        if dev and dev.lower() != STOCK_BIXI_IDS["device"].lower():
+            return True
+        if fp and not fp.lower().startswith("xiaomi/bixi/"):
+            return True
+    if CONFIG_TOML.is_file():
+        try:
+            cfg = tomllib.loads(CONFIG_TOML.read_text(encoding="utf-8"))
+            att = cfg.get("attestation_ids")
+            if isinstance(att, dict):
+                for k, want in STOCK_BIXI_IDS.items():
+                    cur = str(att.get(k, "")).strip()
+                    if cur and cur != want:
+                        return True
+        except Exception:
+            pass
+    return False
+
+
+def _read_config_security_patch() -> str:
+    if CONFIG_TOML.is_file():
+        try:
+            cfg = tomllib.loads(CONFIG_TOML.read_text(encoding="utf-8"))
+            trust = cfg.get("trust")
+            if isinstance(trust, dict):
+                cand = str(trust.get("security_patch", "")).strip()
+                if cand and cand != "auto":
+                    return validate_patch_date(cand, allow_auto=False)
+        except Exception:
+            pass
+    return ""
+
+
 def collect_stealth_status() -> dict:
     selinux_src = _read_cell_selinux_compat_source()
     serial = ""
@@ -2239,19 +2399,32 @@ def collect_stealth_status() -> dict:
         except OSError:
             pass
     selinux_custom_enabled = _is_stealth_enabled()
+    selinux_v27 = _is_selinux_compat_v27()
     wrap_v23 = _is_init_wrap_v23()
     wrap_v26 = _is_init_wrap_v26()
     hw_xml_ready = _is_valid_hw_keystore_xml(STOCK_APP_WIDGETS_XML)
+    rt_kv = _read_pif_runtime_conf()
+    rt_fp = rt_kv.get("FINGERPRINT", "")
+    pif_mode = "isolate" if rt_fp else "off"
+    rom_sig_on = (rt_kv.get("SPOOF_SIGNATURE", "1") != "0") if selinux_custom_enabled else False
     return {
         "enabled": selinux_custom_enabled and STOCK_CMDLINE_PATH.is_file() and wrap_v23 and (not wrap_v26 or hw_xml_ready),
         "init_wrap_v23": wrap_v23,
         "init_wrap_v26": wrap_v26,
         "selinux_compat_active": selinux_custom_enabled,
+        "selinux_compat_v27": selinux_v27,
         "selinux_compat_source": selinux_src,
         "cmdline_managed": STOCK_CMDLINE_PATH.is_file(),
         "otacerts_managed": _is_valid_private_otacerts(STOCK_OTACERTS_PATH),
         "vendor_dlkm_ready": (STOCK_FP_DIR / "vendor_dlkm.build.prop").is_file(),
         "hw_keystore_xml_ready": hw_xml_ready,
+        "pif_runtime_conf": PIF_RUNTIME_CONF.is_file(),
+        "pif_runtime_mode": pif_mode,
+        "pif_runtime_device": rt_kv.get("MODEL") or rt_kv.get("DEVICE") or "",
+        "pif_spoof_vending": rt_kv.get("SPOOF_VENDING", "0") != "0" if rt_fp else False,
+        "rom_sig_spoof": rom_sig_on,
+        "rom_sig_custom_der": ROM_SIG_DER.is_file(),
+        "global_fp_stock_bixi": not _is_global_fp_polluted(),
         "serialno": serial,
     }
 
@@ -2286,28 +2459,34 @@ def _render_prop_with_replacements(
     return "".join(out_lines), changed
 
 
-def _expected_stealth_vendor_prop_bytes(orig_vendor_path: Path) -> bytes | None:
-    """返回原厂 vendor.build.prop 仅经 stealth 补齐原厂 ro.board.first_api_level 后的预期字节。"""
-    if not orig_vendor_path.is_file():
+def _expected_stealth_prop_bytes(orig_path: Path) -> bytes | None:
+    """返回原厂 *.prop 仅经 stealth 对齐首发 API (35) 后的预期字节。"""
+    if not orig_path.is_file():
         return None
-    vkv = _read_prop_kv(orig_vendor_path)
-    cand = vkv.get("ro.product.first_api_level", "").strip()
-    if not (cand.isdigit() and 21 <= int(cand) <= 45):
-        return None
-    orig_txt = orig_vendor_path.read_text(encoding="utf-8", errors="replace")
+    orig_txt = orig_path.read_text(encoding="utf-8", errors="replace")
+    append_map = {"ro.board.first_api_level": STOCK_BIXI_FIRST_API_LEVEL} if orig_path.name == "vendor.build.prop" else None
     rendered, _ = _render_prop_with_replacements(
         orig_txt,
-        {"ro.board.first_api_level": cand},
-        append_if_missing={"ro.board.first_api_level": cand},
+        {
+            "ro.product.first_api_level": STOCK_BIXI_FIRST_API_LEVEL,
+            "ro.board.first_api_level": STOCK_BIXI_FIRST_API_LEVEL,
+        },
+        append_if_missing=append_map,
     )
     return rendered.encode("utf-8")
 
 
-def _apply_stealth_board_first_api(vendor_prop: Path, use_active_pif: bool = True) -> str | None:
-    if not vendor_prop.is_file():
+def _expected_stealth_vendor_prop_bytes(orig_vendor_path: Path) -> bytes | None:
+    """保留兼容别名：返回原厂 vendor.build.prop 仅经 stealth 对齐首发 API 后的预期字节。"""
+    return _expected_stealth_prop_bytes(orig_vendor_path)
+
+
+def _apply_stealth_board_first_api(vendor_prop: Path, use_active_pif: bool = False) -> str | None:
+    """确保原厂全局所有 *.prop（含 product/vendor）的首发 API 级别与 MIX Flip 2 (Android 15 = 35) 一致。"""
+    if not STOCK_FP_DIR.is_dir():
         return None
-    target_api = ""
-    if use_active_pif and ACTIVE_PIF_PATH.is_file():
+    target_api = STOCK_BIXI_FIRST_API_LEVEL
+    if use_active_pif and not _is_selinux_compat_v27() and ACTIVE_PIF_PATH.is_file():
         try:
             pif_obj = json.loads(ACTIVE_PIF_PATH.read_text(encoding="utf-8"))
             cand = str(pif_obj.get("FIRST_API_LEVEL", "")).strip()
@@ -2315,33 +2494,165 @@ def _apply_stealth_board_first_api(vendor_prop: Path, use_active_pif: bool = Tru
                 target_api = cand
         except Exception:
             pass
-    if not target_api:
-        vkv = _read_prop_kv(vendor_prop)
-        cand = vkv.get("ro.product.first_api_level", "").strip()
-        if cand.isdigit() and 21 <= int(cand) <= 45:
-            target_api = cand
-    if not target_api:
-        return None
     _backup_stock_fp_once()
-    if _rewrite_prop_file(
-        vendor_prop,
-        {"ro.board.first_api_level": target_api},
-        append_if_missing={"ro.board.first_api_level": target_api},
-    ):
-        return target_api
-    return None
+    any_changed = False
+    for pf in sorted(STOCK_FP_DIR.glob("*.prop")):
+        if pf.name == "vendor_dlkm.build.prop":
+            continue
+        append_map = {"ro.board.first_api_level": target_api} if pf == vendor_prop else None
+        if _rewrite_prop_file(
+            pf,
+            {
+                "ro.product.first_api_level": target_api,
+                "ro.board.first_api_level": target_api,
+            },
+            append_if_missing=append_map,
+        ):
+            any_changed = True
+    return target_api if any_changed else None
+
+
+def _restore_global_bixi_with_patch(
+    patch_val: str | None = None,
+    first_api: str = STOCK_BIXI_FIRST_API_LEVEL,
+) -> list[str]:
+    """将系统全局 *.prop 与 config.toml [attestation_ids] 对齐回原厂 Xiaomi/bixi，并同步安全补丁与首发 API。"""
+    _ensure_vendor_dlkm_stock_fp()
+    _backup_stock_fp_once()
+    valid_patch = ""
+    if patch_val and patch_val != "auto":
+        try:
+            valid_patch = validate_patch_date(patch_val, allow_auto=False)
+        except ValueError:
+            valid_patch = ""
+    valid_api = first_api if (first_api.isdigit() and 21 <= int(first_api) <= 45) else STOCK_BIXI_FIRST_API_LEVEL
+
+    changed_props: list[str] = []
+    if STOCK_FP_DIR.is_dir():
+        prop_names: set[str] = set()
+        if STOCK_FP_ORIG_DIR.is_dir():
+            for pf in STOCK_FP_ORIG_DIR.glob("*.prop"):
+                prop_names.add(pf.name)
+        for pf in STOCK_FP_DIR.glob("*.prop"):
+            prop_names.add(pf.name)
+
+        for name in sorted(prop_names):
+            if name == "vendor_dlkm.build.prop":
+                continue
+            dst = STOCK_FP_DIR / name
+            orig_f = STOCK_FP_ORIG_DIR / name
+            prev_bytes = dst.read_bytes() if dst.is_file() else None
+            if orig_f.is_file():
+                base_txt = orig_f.read_text(encoding="utf-8", errors="replace")
+            elif dst.is_file():
+                base_txt = dst.read_text(encoding="utf-8", errors="replace")
+            else:
+                continue
+
+            rep: dict[str, str] = {
+                "ro.product.first_api_level": valid_api,
+                "ro.board.first_api_level": valid_api,
+            }
+            if valid_patch:
+                rep["ro.build.version.security_patch"] = valid_patch
+                rep["ro.vendor.build.security_patch"] = valid_patch
+            append_map = {"ro.board.first_api_level": valid_api} if name == "vendor.build.prop" else None
+            rendered, _ = _render_prop_with_replacements(base_txt, rep, append_if_missing=append_map)
+            new_bytes = rendered.encode("utf-8")
+            if new_bytes != prev_bytes:
+                atomic_write(dst, new_bytes, 0o644, 0, 0)
+                changed_props.append(str(dst))
+
+        dlkm_live = STOCK_FP_DIR / "vendor_dlkm.build.prop"
+        dlkm_orig = STOCK_FP_ORIG_DIR / "vendor_dlkm.build.prop"
+        prev_dlkm = dlkm_live.read_bytes() if dlkm_live.is_file() else None
+        if dlkm_orig.is_file():
+            atomic_write(dlkm_live, dlkm_orig.read_bytes(), 0o644, 0, 0)
+        if dlkm_live.is_file():
+            _clean_vendor_dlkm_for_stock_bixi()
+            if valid_patch:
+                _rewrite_prop_file(
+                    dlkm_live,
+                    {
+                        "ro.build.version.security_patch": valid_patch,
+                        "ro.vendor.build.security_patch": valid_patch,
+                    },
+                )
+            new_dlkm = dlkm_live.read_bytes()
+            if prev_dlkm != new_dlkm:
+                changed_props.append(str(dlkm_live))
+
+    if CONFIG_TOML.is_file():
+        cfg_txt = CONFIG_TOML.read_text(encoding="utf-8")
+        new_txt = update_toml_section_keys(cfg_txt, "attestation_ids", STOCK_BIXI_IDS)
+        if valid_patch:
+            new_txt = update_toml_section_keys(new_txt, "trust", {"security_patch": valid_patch})
+        if new_txt != cfg_txt:
+            atomic_write(CONFIG_TOML, new_txt.encode("utf-8"), 0o600, 0, 0)
+    return changed_props
+
+
+def set_pif_runtime_mode(mode: str) -> dict:
+    """免重启热切进程内定向 PIF 隔离模式（isolate / off），并自动刷新 GMS/Play 缓存。"""
+    if mode not in ("isolate", "off"):
+        raise ValueError(f"不支持的 pif-mode: {mode}（仅支持 isolate / off）")
+    cur_rt = _read_pif_runtime_conf()
+    keep_rom_sig = cur_rt.get("SPOOF_SIGNATURE", "1") != "0"
+    if mode == "isolate":
+        profile = _load_active_pif_json()
+        if not profile:
+            raise ValueError(
+                "尚未配置可用的 PIF 指纹（未找到 active_pif.json），请先执行："
+                "sudo bixi-keymint-ctl preset --fetch-pixel-beta 或 --pif <文件>"
+            )
+        written = _write_pif_runtime_conf(profile, spoof_vending=True, spoof_signature=keep_rom_sig)
+        desc = f"已开启进程内定向 PIF 隔离 ({written.get('MODEL') or written.get('DEVICE') or 'custom'})，全局与 KeyMint 保持原厂 Xiaomi/bixi"
+    else:
+        written = _write_pif_runtime_conf(None, spoof_vending=False, spoof_signature=keep_rom_sig)
+        desc = f"已关闭进程内 Pixel PIF 伪装（保持原厂 Xiaomi/bixi，ROM 签名伪装={'开启' if keep_rom_sig else '关闭'}）"
+    gms_msgs = clear_gms_cache(wipe_gms=False)
+    append_history("pif-mode", True, f"mode={mode} rom_sig={keep_rom_sig}")
+    return {
+        "mode": mode,
+        "config": written,
+        "message": desc,
+        "gms": gms_msgs,
+        "need_restart": False,
+    }
+
+
+def set_rom_sig_spoof(enabled: bool) -> dict:
+    """免重启热切 GMS/Play 进程内 PackageInfo ROM 平台签名伪装（on / off），并自动刷新 GMS/Play 缓存。"""
+    cur_rt = _read_pif_runtime_conf()
+    cur_profile = {k: cur_rt[k] for k in PIF_RUNTIME_KEYS if cur_rt.get(k)}
+    spoof_vending = (cur_rt.get("SPOOF_VENDING", "1") != "0") if cur_profile.get("FINGERPRINT") else False
+    written = _write_pif_runtime_conf(
+        cur_profile if cur_profile.get("FINGERPRINT") else None,
+        spoof_vending=spoof_vending,
+        spoof_signature=enabled,
+    )
+    gms_msgs = clear_gms_cache(wipe_gms=False)
+    state_txt = "开启" if enabled else "关闭"
+    append_history("rom-sig", True, f"enabled={enabled}")
+    return {
+        "enabled": enabled,
+        "config": written,
+        "message": f"GMS/Play 进程内 ROM 平台签名隔离伪装已{state_txt}（免重启热生效）",
+        "gms": gms_msgs,
+        "need_restart": False,
+    }
 
 
 def set_stealth_state(enable: bool) -> dict:
-    """一键开启或关闭 v2.6 容器隐身增强（进程级定向 SELinux Enforcing + ART Java Build 修补 + 硬件 Keystore 特性 XML + fopen/openat /proc 过滤 + 系统属性隐身 + uname + cmdline/serialno + otacerts + vendor_dlkm + board_first_api_level）。"""
+    """一键开启或关闭 v2.7 容器隐身增强（原厂 Xiaomi/bixi 全局 + 进程内定向 PIF 隔离 + ROM 签名伪装 + 穿透 Linker Namespace 的 ART JNI 修补 + 硬件 Keystore 特性 XML + /proc 与属性隐身）。"""
     steps: list[str] = []
     if enable:
         if STEALTH_OFF_FLAG.exists() or STEALTH_OFF_FLAG.is_symlink():
             STEALTH_OFF_FLAG.unlink(missing_ok=True)
         if _set_cell_selinux_compat(True):
-            steps.append(f"1. SELinux 兼容库：已切换至进程级定向伪装版 ({SELINUX_COMPAT_CUSTOM})")
+            steps.append(f"1. SELinux 兼容库：已切换至 v2.7 进程级深度隐身版 ({SELINUX_COMPAT_CUSTOM})")
         else:
-            steps.append(f"1. SELinux 兼容库：已处于定向伪装版 ({SELINUX_COMPAT_CUSTOM})")
+            steps.append(f"1. SELinux 兼容库：已处于 v2.7 进程级深度隐身版 ({SELINUX_COMPAT_CUSTOM})")
 
         wrap_v23 = _is_init_wrap_v23()
         wrap_v26 = _is_init_wrap_v26()
@@ -2360,15 +2671,59 @@ def set_stealth_state(enable: bool) -> dict:
             else:
                 steps.append(f"4. OTA 信任证书：私有证书包已就绪 ({STOCK_OTACERTS_PATH})")
             if _ensure_vendor_dlkm_stock_fp():
-                if not ACTIVE_PIF_PATH.is_file():
-                    _clean_vendor_dlkm_for_stock_bixi()
-                    steps.append("5. vendor_dlkm 覆盖：已清洗对齐原厂 Xiaomi/bixi/bixi 并交由 bixi-init-wrap 在 PID 1 强覆盖")
+                _clean_vendor_dlkm_for_stock_bixi()
+                steps.append("5. vendor_dlkm 覆盖：已清洗对齐原厂 Xiaomi/bixi/bixi 并交由 bixi-init-wrap 在 PID 1 强覆盖")
+
+            # v2.7 双层隔离：自动将旧版全局 PIF 平滑迁移至进程内 pif_runtime.conf，还原全局与 KeyMint 证书为原厂 Xiaomi/bixi
+            active_pif = _load_active_pif_json()
+            cur_rt = _read_pif_runtime_conf()
+            cur_rom_sig = cur_rt.get("SPOOF_SIGNATURE", "1") != "0"
+            polluted = _is_global_fp_polluted()
+            target_patch = (
+                (active_pif or {}).get("SECURITY_PATCH")
+                or _read_config_security_patch()
+                or read_stock_fp_security_patch()
+            )
+            if active_pif and (polluted or not PIF_RUNTIME_CONF.is_file()):
+                _write_pif_runtime_conf(active_pif, spoof_vending=True, spoof_signature=cur_rom_sig)
+                migrated_props = _restore_global_bixi_with_patch(
+                    patch_val=target_patch,
+                    first_api=STOCK_BIXI_FIRST_API_LEVEL,
+                )
+                reload_daemon()
+                dev_label = active_pif.get("MODEL") or active_pif.get("DEVICE") or "custom"
+                steps.append(
+                    f"6. v2.7 双层隔离迁移：已将全局 prop ({len(migrated_props)} 项) 与 KeyMint Attestation IDs 还原为原厂 Xiaomi/bixi "
+                    f"(first_api={STOCK_BIXI_FIRST_API_LEVEL}, patch={target_patch})，并将 {dev_label} 迁入进程内隔离 {PIF_RUNTIME_CONF}（含 ROM 签名伪装）"
+                )
+            elif polluted:
+                migrated_props = _restore_global_bixi_with_patch(
+                    patch_val=target_patch,
+                    first_api=STOCK_BIXI_FIRST_API_LEVEL,
+                )
+                if not PIF_RUNTIME_CONF.is_file():
+                    _write_pif_runtime_conf(None, spoof_vending=False, spoof_signature=cur_rom_sig)
+                reload_daemon()
+                steps.append(
+                    f"6. v2.7 双层隔离还原：检测到全局非原厂指纹，已还原 {len(migrated_props)} 项原厂 Xiaomi/bixi "
+                    f"(first_api={STOCK_BIXI_FIRST_API_LEVEL}, patch={target_patch}) 并启用 ROM 签名隔离伪装"
+                )
+            else:
+                vendor_prop = STOCK_FP_DIR / "vendor.build.prop"
+                applied_api = _apply_stealth_board_first_api(vendor_prop, use_active_pif=False)
+                if not PIF_RUNTIME_CONF.is_file():
+                    _write_pif_runtime_conf(active_pif, spoof_vending=bool(active_pif), spoof_signature=cur_rom_sig)
+                if applied_api:
+                    steps.append(
+                        f"6. 首发 API 与双层隔离：已对齐 ro.product/board.first_api_level={applied_api}，"
+                        f"进程内隔离配置 {PIF_RUNTIME_CONF} 已就绪（ROM 签名伪装={'开启' if cur_rom_sig else '关闭'}）"
+                    )
                 else:
-                    steps.append("5. vendor_dlkm 覆盖：已就绪（保持当前 PIF 配置）并交由 bixi-init-wrap 在 PID 1 强覆盖")
-            vendor_prop = STOCK_FP_DIR / "vendor.build.prop"
-            applied_api = _apply_stealth_board_first_api(vendor_prop, use_active_pif=True)
-            if applied_api:
-                steps.append(f"6. 首发 API 属性补齐：已将 ro.board.first_api_level={applied_api} 写入 vendor.build.prop")
+                    steps.append(
+                        f"6. v2.7 双层隔离：全局保持原厂 Xiaomi/bixi，进程内隔离配置 {PIF_RUNTIME_CONF} 已就绪"
+                        f"（ROM 签名伪装={'开启' if cur_rom_sig else '关闭'}）"
+                    )
+
             if wrap_v26:
                 xml_changed, km_ver = _ensure_hardware_keystore_features_xml()
                 if xml_changed:
@@ -2383,9 +2738,9 @@ def set_stealth_state(enable: bool) -> dict:
             else:
                 steps.append(
                     "[提示] 当前 bixi-init-wrap 尚未升级至 v2.6，已跳过硬件 Keystore 特性 XML 注入；"
-                    "请运行 v2.6 部署脚本升级 init 包装器。"
+                    "请运行 v2.7 部署脚本升级 init 包装器。"
                 )
-            append_history("stealth", True, f"enabled serial={serial} hw_xml={'ok' if wrap_v26 else 'skip'}")
+            append_history("stealth", True, f"enabled v2.7 serial={serial} hw_xml={'ok' if wrap_v26 else 'skip'}")
         else:
             # 未升级 v2.3+ bixi-init-wrap 时绝不向 config.toml 写入随机 serial，防止容器仍为 droidloom 导致 CannotAttestIds
             if CONFIG_TOML.is_file():
@@ -2397,46 +2752,59 @@ def set_stealth_state(enable: bool) -> dict:
             steps.append(
                 "[提示] 当前 /etc/droidloom/stock-fp/bixi-init-wrap 尚未升级至 v2.3+，"
                 "已跳过 cmdline / serial / otacerts / vendor_dlkm / 硬件 Keystore XML 注入（避免与容器默认 ro.serialno 失配）；"
-                "请先运行 v2.6 部署脚本升级 init 包装器。"
+                "请先运行 v2.7 部署脚本升级 init 包装器。"
             )
             append_history("stealth", True, "enabled_partial (init_wrap_v23 missing)")
     else:
         _set_cell_selinux_compat(False)
-        for p in (STOCK_CMDLINE_PATH, STOCK_OTACERTS_PATH, STOCK_APP_WIDGETS_XML, STEALTH_OFF_FLAG):
+        for p in (
+            STOCK_CMDLINE_PATH,
+            STOCK_OTACERTS_PATH,
+            STOCK_APP_WIDGETS_XML,
+            PIF_RUNTIME_CONF,
+            ROM_SIG_DER,
+            STEALTH_OFF_FLAG,
+        ):
             if p.exists() or p.is_symlink():
                 p.unlink(missing_ok=True)
         dlkm_cleaned = False
-        vendor_restored = False
+        restored_cnt = 0
         if not ACTIVE_PIF_PATH.is_file():
             if VENDOR_DLKM_FLAG.is_file():
                 dlkm_cleaned = _remove_managed_vendor_dlkm_override()
-            # 对称还原 stealth on 补写进原厂 vendor.build.prop 的 ro.board.first_api_level
-            vendor_live = STOCK_FP_DIR / "vendor.build.prop"
-            vendor_orig = STOCK_FP_ORIG_DIR / "vendor.build.prop"
-            if vendor_live.is_file() and vendor_orig.is_file():
-                try:
-                    live_bytes = vendor_live.read_bytes()
-                    orig_bytes = vendor_orig.read_bytes()
-                    expected_stealth = _expected_stealth_vendor_prop_bytes(vendor_orig)
-                    if live_bytes != orig_bytes and expected_stealth is not None and live_bytes == expected_stealth:
-                        atomic_write(vendor_live, orig_bytes, 0o644, 0, 0)
-                        vendor_restored = True
-                except OSError:
-                    pass
+            # 对称还原 stealth on 对齐过 first_api_level 的原厂 *.prop 文件
+            if STOCK_FP_ORIG_DIR.is_dir() and STOCK_FP_DIR.is_dir():
+                for orig_f in sorted(STOCK_FP_ORIG_DIR.glob("*.prop")):
+                    if orig_f.name == "vendor_dlkm.build.prop":
+                        continue
+                    live_f = STOCK_FP_DIR / orig_f.name
+                    if not live_f.is_file():
+                        continue
+                    try:
+                        live_bytes = live_f.read_bytes()
+                        orig_bytes = orig_f.read_bytes()
+                        expected_stealth = _expected_stealth_prop_bytes(orig_f)
+                        if live_bytes != orig_bytes and expected_stealth is not None and live_bytes == expected_stealth:
+                            atomic_write(live_f, orig_bytes, 0o644, 0, 0)
+                            restored_cnt += 1
+                    except OSError:
+                        pass
         extra_notes: list[str] = []
         if dlkm_cleaned:
             extra_notes.append("清理托管 vendor_dlkm.build.prop")
-        if vendor_restored:
-            extra_notes.append("还原原厂 vendor.build.prop")
+        if restored_cnt:
+            extra_notes.append(f"还原 {restored_cnt} 个原厂 prop")
         extra_str = ("、" + "、".join(extra_notes)) if extra_notes else ""
         if CONFIG_TOML.is_file():
             cfg_txt = CONFIG_TOML.read_text(encoding="utf-8")
             cfg_txt = remove_toml_section_keys(cfg_txt, "attestation_ids", {"serial"})
             atomic_write(CONFIG_TOML, cfg_txt.encode("utf-8"), 0o600, 0, 0)
             rmsg = reload_daemon()
-            steps.append(f"已切回原版 libdroidloom_selinux_compat.so，清理 cmdline/otacerts/app_widgets.xml{extra_str} 并移除 config.toml serial（{rmsg}）")
+            steps.append(
+                f"已切回原版 libdroidloom_selinux_compat.so，清理 cmdline/otacerts/app_widgets.xml/pif_runtime.conf{extra_str} 并移除 config.toml serial（{rmsg}）"
+            )
         else:
-            steps.append(f"已切回原版 libdroidloom_selinux_compat.so 并清理 cmdline/otacerts/app_widgets.xml{extra_str}")
+            steps.append(f"已切回原版 libdroidloom_selinux_compat.so 并清理 cmdline/otacerts/app_widgets.xml/pif_runtime.conf{extra_str}")
         append_history("stealth", True, "disabled")
     return {"enabled": enable, "steps": steps, "status": collect_stealth_status(), "need_restart": True}
 
@@ -2566,6 +2934,8 @@ def read_container_security_patch() -> str:
 def _is_pif_modified_from_stock() -> bool:
     if ACTIVE_PIF_PATH.is_file():
         return True
+    if _read_pif_runtime_conf().get("FINGERPRINT"):
+        return True
     if STOCK_FP_ORIG_DIR.is_dir() and STOCK_FP_DIR.is_dir():
         for orig_f in sorted(STOCK_FP_ORIG_DIR.glob("*.prop")):
             if orig_f.name == "vendor_dlkm.build.prop":
@@ -2577,10 +2947,9 @@ def _is_pif_modified_from_stock() -> bool:
                 dst_bytes = dst.read_bytes()
                 orig_bytes = orig_f.read_bytes()
                 if dst_bytes != orig_bytes:
-                    if orig_f.name == "vendor.build.prop":
-                        expected_stealth = _expected_stealth_vendor_prop_bytes(orig_f)
-                        if expected_stealth is not None and dst_bytes == expected_stealth:
-                            continue
+                    expected_stealth = _expected_stealth_prop_bytes(orig_f)
+                    if expected_stealth is not None and dst_bytes == expected_stealth:
+                        continue
                     return True
             except OSError:
                 return True
@@ -2597,8 +2966,8 @@ def _restore_stock_fp_props_from_backup() -> list[str]:
             dst = STOCK_FP_DIR / orig_f.name
             prev_bytes = dst.read_bytes() if dst.is_file() else None
             target_bytes = orig_f.read_bytes()
-            if orig_f.name == "vendor.build.prop" and keep_stealth_dlkm:
-                expected_stealth = _expected_stealth_vendor_prop_bytes(orig_f)
+            if keep_stealth_dlkm:
+                expected_stealth = _expected_stealth_prop_bytes(orig_f)
                 if expected_stealth is not None:
                     target_bytes = expected_stealth
             changed = prev_bytes != target_bytes
@@ -2630,6 +2999,12 @@ def _restore_stock_fp_props_from_backup() -> list[str]:
 
     if ACTIVE_PIF_PATH.is_file():
         ACTIVE_PIF_PATH.unlink(missing_ok=True)
+    if keep_stealth_dlkm:
+        cur_rt = _read_pif_runtime_conf()
+        keep_rom_sig = cur_rt.get("SPOOF_SIGNATURE", "1") != "0"
+        _write_pif_runtime_conf(None, spoof_vending=False, spoof_signature=keep_rom_sig)
+    elif PIF_RUNTIME_CONF.exists() or PIF_RUNTIME_CONF.is_symlink():
+        PIF_RUNTIME_CONF.unlink(missing_ok=True)
     return restored_props
 
 
@@ -2689,6 +3064,8 @@ def apply_three_green_preset(
     if not CONFIG_TOML.is_file():
         raise FileNotFoundError(f"未找到 {CONFIG_TOML}，请先运行部署脚本。")
     cfg_txt = CONFIG_TOML.read_text(encoding="utf-8")
+    cur_rt = _read_pif_runtime_conf()
+    keep_rom_sig = cur_rt.get("SPOOF_SIGNATURE", "1") != "0"
 
     if keep_stock_fp or profile is None:
         had_pif = _is_pif_modified_from_stock()
@@ -2699,28 +3076,27 @@ def apply_three_green_preset(
         else:
             restored_props = []
             patch_val = read_container_security_patch()
+            if _is_stealth_enabled():
+                _write_pif_runtime_conf(None, spoof_vending=False, spoof_signature=keep_rom_sig)
         cfg_txt = update_toml_section_keys(cfg_txt, "attestation_ids", STOCK_BIXI_IDS)
         cfg_txt = update_toml_section_keys(cfg_txt, "trust", {"security_patch": patch_val})
         atomic_write(CONFIG_TOML, cfg_txt.encode("utf-8"), 0o600, 0, 0)
         if had_pif and need_restart:
             steps.append(
-                f"1. 指纹模式：检测到此前使用过 PIF，已还原 {len(restored_props)} 个原厂 Xiaomi MIX Flip 2 (bixi) 容器 prop 与 Attestation IDs（需执行 droidloomctl restart 生效）"
+                f"1. 指纹模式：已清除 PIF 并还原 {len(restored_props)} 个原厂 Xiaomi MIX Flip 2 (bixi) 容器 prop 与 Attestation IDs（需执行 droidloomctl restart 生效）"
             )
         else:
-            steps.append("1. 指纹模式：保留原厂 Xiaomi MIX Flip 2 (bixi) 指纹与 Attestation IDs")
+            steps.append("1. 指纹模式：保留原厂 Xiaomi MIX Flip 2 (bixi) 指纹与 Attestation IDs（ROM 签名隔离保持开启）")
         steps.append(f"2. 安全补丁：已自动对齐为 {patch_val}")
     else:
-        att_updates = {
-            k.lower(): profile[k]
-            for k in ("BRAND", "DEVICE", "PRODUCT", "MANUFACTURER", "MODEL")
-            if profile.get(k)
-        }
-        if att_updates:
-            cfg_txt = update_toml_section_keys(cfg_txt, "attestation_ids", att_updates)
         patch_val = profile.get("SECURITY_PATCH") or read_stock_fp_security_patch()
-        cfg_txt = update_toml_section_keys(cfg_txt, "trust", {"security_patch": patch_val})
-        atomic_write(CONFIG_TOML, cfg_txt.encode("utf-8"), 0o600, 0, 0)
-        mod_props = _apply_pif_to_stock_fp_dir(profile)
+        # v2.7 双层隔离核心：全局 prop 与 KeyMint Attestation IDs 保持原厂 Xiaomi/bixi (first_api=35)，
+        # 仅将 Pixel PIF 写入进程内隔离配置 pif_runtime.conf（仅对 GMS/Play 进程生效，彻底消除硬件证书与机型冲突）
+        mod_props = _restore_global_bixi_with_patch(
+            patch_val=patch_val,
+            first_api=STOCK_BIXI_FIRST_API_LEVEL,
+        )
+        _write_pif_runtime_conf(profile, spoof_vending=True, spoof_signature=keep_rom_sig)
         atomic_write(
             ACTIVE_PIF_PATH,
             json.dumps(profile, indent=2, ensure_ascii=False).encode("utf-8"),
@@ -2730,21 +3106,22 @@ def apply_three_green_preset(
         )
         need_restart = bool(mod_props)
         fp_disp = profile.get("FINGERPRINT", "")
+        model_disp = profile.get("MODEL", profile.get("DEVICE", "custom"))
         steps.append(
-            f"1. 指纹模式：已应用 PIF ({profile.get('MODEL', profile.get('DEVICE', 'custom'))} · {fp_disp})，"
-            f"同步 {len(mod_props)} 个容器 prop 文件（原厂 bixi 已备份，可随时一键还原）"
+            f"1. v2.7 双层隔离：全局与 KeyMint 证书保持原厂 Xiaomi/bixi (first_api={STOCK_BIXI_FIRST_API_LEVEL})，"
+            f"GMS/Play 进程内定向伪装 {model_disp} ({fp_disp}) + ROM 签名伪装"
         )
-        steps.append(f"2. 安全补丁：已同步对齐为 {patch_val}")
+        steps.append(f"2. 安全补丁：全局/KeyMint/进程内三方已对齐为 {patch_val}")
 
     if _ensure_bixi_keymint_rc_block():
         need_restart = True
         steps.append("2.5 容器属性块：已同步更新 droidloom-framework.rc（含 ro.crypto.state=encrypted）")
 
     rmsg = reload_daemon()
-    steps.append(f"3. 宿主机 KeyMint V5 全应用接管：{rmsg}")
+    steps.append(f"3. 宿主机 KeyMint 全应用接管：{rmsg}")
     gms_msgs = clear_gms_cache(wipe_gms=False)
     steps.append("4. 缓存刷新：" + "；".join(gms_msgs))
-    append_history("preset", True, f"keep_stock_fp={keep_stock_fp} patch={patch_val} need_restart={need_restart}")
+    append_history("preset", True, f"v2.7 keep_stock_fp={keep_stock_fp} patch={patch_val} need_restart={need_restart}")
     return {
         "ok": True,
         "keep_stock_fp": keep_stock_fp,
@@ -3085,8 +3462,14 @@ WEBUI_HTML_TEMPLATE = """<!doctype html>
       <button class="okbtn" onclick="openPresetModal()">一键三绿预设</button>
       <button class="sec" onclick="doPost('/api/align-patch',{})">一键对齐补丁</button>
       <button class="sec" onclick="doPost('/api/monitor/run',{force_sync:false})">重新检测到期/吊销</button>
-      <button class="sec" onclick="doPost('/api/stealth',{enable:true})">开启 v2.6 隐身增强</button>
-      <button class="sec" onclick="doPost('/api/stealth',{enable:false})">关闭 v2.6 隐身增强</button>
+      <button class="sec" onclick="doPost('/api/stealth',{enable:true})">开启 v2.7 双层隐身增强</button>
+      <button class="sec" onclick="doPost('/api/stealth',{enable:false})">关闭 v2.7 双层隐身增强</button>
+    </div>
+    <div class="row">
+      <button class="sec" onclick="doPost('/api/pif-mode',{mode:'isolate'})">进程内 PIF 隔离 (免重启)</button>
+      <button class="sec" onclick="doPost('/api/pif-mode',{mode:'off'})">关闭进程内 PIF (纯原厂)</button>
+      <button class="sec" onclick="doPost('/api/rom-sig',{enabled:true})">ROM 签名伪装 开 (推荐)</button>
+      <button class="sec" onclick="doPost('/api/rom-sig',{enabled:false})">ROM 签名伪装 关</button>
     </div>
     <div class="row">
       <button class="sec" onclick="doPost('/api/keymint-ver',{version:300})">证明 V3 (300·推荐)</button>
@@ -3316,15 +3699,21 @@ async function loadAll() {
       'attestation_version=' + kmVer + ' (KeyMint V' + Math.floor(kmVer / 100) + ') · include_module_hash=' + (mhOn ? 'true（透传）' : 'false（已屏蔽）')
     );
     const wrapVer = stl.init_wrap_v26 ? 'v2.6' : (stl.init_wrap_v23 ? 'v2.3+' : '旧版');
+    const soVer = stl.selinux_compat_v27 ? '定制v2.7' : (stl.selinux_compat_active ? '定制v2.6' : '原版');
+    const pifDesc = stl.pif_runtime_mode === 'isolate'
+      ? ('进程内隔离(' + (stl.pif_runtime_device || 'custom') + ')')
+      : '关闭(原厂)';
     const stlDesc = (stl.enabled ? '已启用' : '未完全启用')
       + ' · init_wrap=' + wrapVer
-      + ' · selinux=' + (stl.selinux_compat_active ? '定制v2.6' : '原版')
+      + ' · selinux=' + soVer
+      + ' · pif=' + pifDesc
+      + ' · rom_sig=' + (stl.rom_sig_spoof ? '已开启' : '关闭')
+      + ' · global=' + (stl.global_fp_stock_bixi ? '原厂bixi' : '非原厂')
       + ' · cmdline=' + (stl.cmdline_managed ? '已净化' : '默认')
       + ' · otacerts=' + (stl.otacerts_managed ? '私有' : '默认')
-      + ' · vendor_dlkm=' + (stl.vendor_dlkm_ready ? '就绪' : '未就绪')
       + ' · hw_xml=' + (stl.hw_keystore_xml_ready ? '就绪' : '未就绪')
       + ' · serial=' + (stl.serialno || '未设');
-    addKv(kv, 'v2.6 隐身增强', stlDesc);
+    addKv(kv, 'v2.7 双层隐身', stlDesc);
     let kbDesc = '本地自签占位链（请导入 keybox.xml）';
     if (!kb.using_placeholder && kb.valid) {
       const algos = (kb.algorithms || []).join(' / ') || 'KEY';
@@ -3593,6 +3982,18 @@ def run_webui(port: int) -> None:
                     en, rmsg = set_include_module_hash(data["enabled"])
                     state_txt = "透传" if en else "屏蔽"
                     self._send_json(200, {"message": f"APEX moduleHash 已热切为{state_txt}；{rmsg}", "enabled": en})
+                elif self.path == "/api/pif-mode":
+                    data = json.loads(body.decode("utf-8")) if body else {}
+                    if not isinstance(data, dict) or not isinstance(data.get("mode"), str):
+                        raise ValueError("请求体必须包含字符串字段 mode (isolate / off)")
+                    res = set_pif_runtime_mode(data["mode"].strip())
+                    self._send_json(200, {"message": res["message"] + "；" + "；".join(res["gms"]), "detail": res})
+                elif self.path == "/api/rom-sig":
+                    data = json.loads(body.decode("utf-8")) if body else {}
+                    if not isinstance(data, dict) or not isinstance(data.get("enabled"), bool):
+                        raise ValueError("请求体必须包含布尔字段 enabled")
+                    res = set_rom_sig_spoof(data["enabled"])
+                    self._send_json(200, {"message": res["message"] + "；" + "；".join(res["gms"]), "detail": res})
                 elif self.path == "/api/monitor/config":
                     data = json.loads(body.decode("utf-8"))
                     if not isinstance(data, dict):
@@ -3638,15 +4039,21 @@ def run_webui(port: int) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(
         prog="bixi-keymint-ctl",
-        description="Xiaomi MIX Flip 2 (bixi) 宿主机原生 AOSP KeyMint 管理工具 (v2.6.0)",
+        description="Xiaomi MIX Flip 2 (bixi) 宿主机原生 AOSP KeyMint 管理工具 (v2.7.0)",
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
     sub.add_parser("status", help="查看宿主机 KeyMint 模式、CBOR 探活、Keybox 剩余天数与容器属性")
 
-    p_stl = sub.add_parser("stealth", help="管理 v2.6 容器隐身增强（进程级定向 SELinux Enforcing、ART Java Build 修补、硬件 Keystore 特性 XML、fopen/openat /proc 过滤、系统属性隐身、uname、cmdline/serialno、otacerts 与 vendor_dlkm）")
+    p_stl = sub.add_parser("stealth", help="管理 v2.7 双层隔离隐身增强（原厂 Xiaomi/bixi 全局、进程内定向 PIF 隔离、ROM 签名伪装、穿透 Linker Namespace 的 ART JNI 修补与硬件 Keystore XML）")
     p_stl.add_argument("action", choices=["on", "off", "status"], help="操作类型：on 开启 / off 关闭 / status 查看状态")
 
-    p_pre = sub.add_parser("preset", help="一键三绿预设（默认保留原厂 bixi 指纹 + 自动对齐补丁 + 刷新缓存）")
+    p_pm = sub.add_parser("pif-mode", help="免重启热切 GMS/Play 进程内定向 PIF 隔离模式 (isolate / off)")
+    p_pm.add_argument("mode", choices=["isolate", "off"], help="isolate 启用进程内 Pixel 伪装 / off 关闭并保持原厂")
+
+    p_rs = sub.add_parser("rom-sig", help="免重启热切 GMS/Play 进程内 ROM 平台签名伪装 (on / off)")
+    p_rs.add_argument("state", choices=["on", "off"], help="on 开启（推荐） / off 关闭")
+
+    p_pre = sub.add_parser("preset", help="一键三绿预设（v2.7 双层隔离：全局与 KeyMint 保持原厂 bixi，可选进程内应用 PIF / Pixel Canary）")
     p_pre.add_argument("--pif", help="可选：导入本地 pif.json 或 pif.prop 文件并同步对齐")
     p_pre.add_argument("--fetch-pixel-beta", action="store_true", help="可选：拉取 Google 官方最新 Pixel Canary 指纹（默认优先 Pixel 11 kodiak_beta）")
     p_pre.add_argument("--device", default=None, help="配合 --fetch-pixel-beta 可选指定 Pixel 设备代号，如 kodiak_beta / felix_beta / bluejay_beta")
@@ -3726,14 +4133,18 @@ def main() -> None:
             )
         stl = st.get("stealth") or {}
         wrap_label = "v2.6" if stl.get("init_wrap_v26") else ("v2.3+" if stl.get("init_wrap_v23") else "旧版")
+        so_label = "定制v2.7" if stl.get("selinux_compat_v27") else ("定制v2.6" if stl.get("selinux_compat_active") else "原版")
+        pif_label = f"isolate({stl.get('pif_runtime_device') or 'custom'})" if stl.get("pif_runtime_mode") == "isolate" else "off"
         print(
-            "容器隐身增强 (v2.6) : "
+            "容器隐身增强 (v2.7) : "
             f"{'已启用' if stl.get('enabled') else '未完全启用'} "
             f"(init_wrap={wrap_label}, "
-            f"selinux_compat={'定制v2.6' if stl.get('selinux_compat_active') else '原版'}, "
+            f"selinux_compat={so_label}, "
+            f"global_fp={'原厂bixi' if stl.get('global_fp_stock_bixi') else '非原厂'}, "
+            f"pif_runtime={pif_label}, "
+            f"rom_sig={'开启' if stl.get('rom_sig_spoof') else '关闭'}, "
             f"cmdline={'已净化' if stl.get('cmdline_managed') else '默认'}, "
             f"otacerts={'私有' if stl.get('otacerts_managed') else '默认'}, "
-            f"vendor_dlkm={'就绪' if stl.get('vendor_dlkm_ready') else '未就绪'}, "
             f"hw_xml={'就绪' if stl.get('hw_keystore_xml_ready') else '未就绪'}, "
             f"serial={stl.get('serialno') or '未设'})"
         )
@@ -3771,11 +4182,29 @@ def main() -> None:
                 res = set_stealth_state(args.action == "on")
             except Exception as exc:
                 die(str(exc))
-            print(f"[OK] 容器隐身增强 (v2.6) 已{'开启' if res['enabled'] else '关闭'}：")
+            print(f"[OK] 容器隐身增强 (v2.7) 已{'开启' if res['enabled'] else '关闭'}：")
             for s in res["steps"]:
                 print(" ", s)
             if res.get("need_restart"):
                 print("  [下一步] 请在桌面终端执行: droidloomctl restart")
+
+    elif args.cmd == "pif-mode":
+        try:
+            res = set_pif_runtime_mode(args.mode)
+        except Exception as exc:
+            die(str(exc))
+        print(f"[OK] {res['message']}")
+        for m in res["gms"]:
+            print(" ", m)
+
+    elif args.cmd == "rom-sig":
+        try:
+            res = set_rom_sig_spoof(args.state == "on")
+        except Exception as exc:
+            die(str(exc))
+        print(f"[OK] {res['message']}")
+        for m in res["gms"]:
+            print(" ", m)
 
     elif args.cmd == "preset":
         try:
