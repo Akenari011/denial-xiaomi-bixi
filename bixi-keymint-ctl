@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Xiaomi MIX Flip 2 (bixi) 宿主机原生 AOSP KeyMint 管理工具 (bixi-keymint-ctl v2.5)
+"""Xiaomi MIX Flip 2 (bixi) 宿主机原生 AOSP KeyMint 管理工具 (bixi-keymint-ctl v2.6)
 
 零容器侵入、零 ptrace、零内核 SELinux 依赖，直接通过 Droidloom 官方
 `/run/keymint/worker.sock` 通道管理宿主机 KeyMint 守护进程：
 - status           查看运行模式、CBOR 探活、Keybox 剩余天数/吊销状态、证明版本、容器隐身增强与容器属性
-- stealth          管理 v2.5 容器隐身增强（定向 SELinux Enforcing、fopen/openat /proc 过滤、系统属性隐身、uname、cmdline/serialno、otacerts 与 vendor_dlkm）
+- stealth          管理 v2.6 容器隐身增强（定向 SELinux Enforcing、ART Java Build 修补、硬件 Keystore 特性 XML、fopen/openat /proc 过滤、系统属性隐身、uname、cmdline/serialno、otacerts 与 vendor_dlkm）
 - keymint-ver      免重启热切宿主机 KeyMint 证明版本 (300=V3 推荐 / 400=V4 / 500=V5)
 - module-hash      免重启控制是否透传容器 APEX moduleHash (off 推荐 / on)
 - preset           一键三绿预设（保留原厂 bixi 指纹或应用本地 PIF / Google 官方 Pixel Canary + 对齐补丁 + 刷新缓存）
@@ -72,6 +72,22 @@ INIT_WRAP_PATH = STOCK_FP_DIR / "bixi-init-wrap"
 INIT_WRAP_BACKUP = BACKUP_DIR / "bixi-init-wrap.orig"
 STOCK_CMDLINE_PATH = STOCK_FP_DIR / "cmdline"
 STOCK_OTACERTS_PATH = STOCK_FP_DIR / "otacerts.zip"
+STOCK_APP_WIDGETS_XML = STOCK_FP_DIR / "app_widgets.xml"
+APP_WIDGETS_ORIG_XML = STOCK_FP_ORIG_DIR / "app_widgets.xml"
+APP_WIDGETS_CONTAINER_PATH = "/vendor/etc/permissions/android.software.app_widgets.xml"
+DEFAULT_APP_WIDGETS_XML = (
+    '<?xml version="1.0" encoding="utf-8"?>\n'
+    "<permissions>\n"
+    '    <feature name="android.software.app_widgets" />\n'
+    "</permissions>\n"
+)
+HW_KEYSTORE_FEATURE_MARKER = "<!-- bixi-keymint hardware keystore features -->"
+HW_KEYSTORE_FEATURE_NAMES = (
+    "android.hardware.hardware_keystore",
+    "android.hardware.keystore.app_attest_key",
+    "android.software.device_id_attestation",
+    "android.software.verified_boot",
+)
 STEALTH_OFF_FLAG = STOCK_FP_DIR / "selinux-stealth.off"
 DAEMON_BIN = Path("/usr/local/bin/bixi-keybox-keymintd")
 SOCKET_PATH = Path("/run/keymint/worker.sock")
@@ -1058,6 +1074,13 @@ def set_attestation_version(version: int) -> tuple[int, str]:
     )
     atomic_write(CONFIG_TOML, new_text.encode("utf-8"), 0o600, 0, 0)
     rmsg = reload_daemon()
+    if STOCK_APP_WIDGETS_XML.is_file() or (_is_stealth_enabled() and _is_init_wrap_v26()):
+        try:
+            changed, _ = _ensure_hardware_keystore_features_xml(km_ver=version)
+            if changed:
+                rmsg += f"；已同步更新 {STOCK_APP_WIDGETS_XML} hardware_keystore version={version}（容器特性声明将在下次 droidloomctl restart 后对齐）"
+        except Exception as exc:
+            rmsg += f"；[警告] 同步更新 app_widgets.xml 失败: {exc}"
     append_history("keymint-ver", True, f"attestation_version={version}")
     return version, rmsg
 
@@ -1715,6 +1738,189 @@ def _is_init_wrap_v23() -> bool:
     )
 
 
+def _is_init_wrap_v26() -> bool:
+    if not INIT_WRAP_PATH.is_file():
+        return False
+    try:
+        raw = INIT_WRAP_PATH.read_bytes()
+    except OSError:
+        return False
+    return (
+        raw[:4] == b"\x7fELF"
+        and b"/droidloom/stock-fp/vendor_dlkm.build.prop" in raw
+        and b"/droidloom/stock-fp/cmdline" in raw
+        and b"/droidloom/stock-fp/app_widgets.xml" in raw
+    )
+
+
+def _read_config_attestation_version() -> int:
+    if CONFIG_TOML.is_file():
+        try:
+            cfg = tomllib.loads(CONFIG_TOML.read_text(encoding="utf-8"))
+            ver = cfg.get("trust", {}).get("attestation_version", 300)
+            if not isinstance(ver, bool) and isinstance(ver, int) and ver in (300, 400, 500):
+                return ver
+        except Exception:
+            pass
+    return 300
+
+
+def _strip_injected_hw_keystore_xml(xml_text: str) -> str:
+    out_lines: list[str] = []
+    for line in xml_text.splitlines(keepends=True):
+        if HW_KEYSTORE_FEATURE_MARKER in line:
+            continue
+        if "<feature" in line and any(
+            f'name="{feat}"' in line or f"name='{feat}'" in line
+            for feat in HW_KEYSTORE_FEATURE_NAMES
+        ):
+            continue
+        out_lines.append(line)
+    return "".join(out_lines)
+
+
+def _is_valid_base_app_widgets_xml(xml_text: str) -> bool:
+    try:
+        raw = xml_text.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    if not (32 <= len(raw) <= 7168) or b"\x00" in raw:
+        return False
+    if (
+        "<permissions>" not in xml_text
+        or "android.software.app_widgets" not in xml_text
+        or "</permissions>" not in xml_text
+    ):
+        return False
+    try:
+        root = ET.fromstring(raw)
+    except ET.ParseError:
+        return False
+    if root.tag != "permissions":
+        return False
+    return any(
+        el.tag == "feature" and el.attrib.get("name") == "android.software.app_widgets"
+        for el in root
+    )
+
+
+def _is_valid_hw_keystore_xml_bytes(raw: bytes, expected_ver: int | None = None) -> bool:
+    if not (64 <= len(raw) <= 8192) or b"\x00" in raw:
+        return False
+    try:
+        txt = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    if (
+        "<permissions>" not in txt
+        or "android.software.app_widgets" not in txt
+        or "</permissions>" not in txt
+    ):
+        return False
+    try:
+        root = ET.fromstring(raw)
+    except ET.ParseError:
+        return False
+    if root.tag != "permissions":
+        return False
+    feats: dict[str, str | None] = {}
+    for el in root:
+        if el.tag == "feature" and el.attrib.get("name"):
+            feats[el.attrib["name"]] = el.attrib.get("version")
+    if "android.software.app_widgets" not in feats:
+        return False
+    for req in HW_KEYSTORE_FEATURE_NAMES:
+        if req not in feats:
+            return False
+    hw_ver = feats.get("android.hardware.hardware_keystore")
+    if hw_ver not in ("300", "400", "500"):
+        return False
+    if expected_ver is not None and hw_ver != str(expected_ver):
+        return False
+    return True
+
+
+def _is_valid_hw_keystore_xml(path: Path) -> bool:
+    if not path.is_file():
+        return False
+    try:
+        return _is_valid_hw_keystore_xml_bytes(path.read_bytes())
+    except OSError:
+        return False
+
+
+def _read_container_app_widgets_xml() -> str:
+    rc, out, _ = nsenter_run(["/system/bin/cat", APP_WIDGETS_CONTAINER_PATH], timeout=6)
+    if rc == 0 and out.strip():
+        cleaned = _strip_injected_hw_keystore_xml(out)
+        if _is_valid_base_app_widgets_xml(cleaned):
+            return cleaned if cleaned.endswith("\n") else (cleaned + "\n")
+    return DEFAULT_APP_WIDGETS_XML
+
+
+def _render_hardware_keystore_features_xml(base_xml: str, km_ver: int) -> bytes:
+    if isinstance(km_ver, bool) or not isinstance(km_ver, int) or km_ver not in (300, 400, 500):
+        raise ValueError(f"非法的 hardware_keystore 版本: {km_ver}")
+    cleaned = _strip_injected_hw_keystore_xml(base_xml)
+    if not _is_valid_base_app_widgets_xml(cleaned):
+        cleaned = DEFAULT_APP_WIDGETS_XML
+    idx = cleaned.rfind("</permissions>")
+    if idx < 0:
+        cleaned = DEFAULT_APP_WIDGETS_XML
+        idx = cleaned.rfind("</permissions>")
+    head = cleaned[:idx]
+    if head and not head.endswith("\n"):
+        head += "\n"
+    inject = (
+        f"    {HW_KEYSTORE_FEATURE_MARKER}\n"
+        f'    <feature name="android.hardware.hardware_keystore" version="{km_ver}" />\n'
+        '    <feature name="android.hardware.keystore.app_attest_key" />\n'
+        '    <feature name="android.software.device_id_attestation" />\n'
+        '    <feature name="android.software.verified_boot" />\n'
+    )
+    tail = cleaned[idx:]
+    if not tail.endswith("\n"):
+        tail += "\n"
+    rendered = (head + inject + tail).encode("utf-8")
+    if not _is_valid_hw_keystore_xml_bytes(rendered, expected_ver=km_ver):
+        raise ValueError("生成的 app_widgets.xml 未通过结构校验")
+    return rendered
+
+
+def _ensure_hardware_keystore_features_xml(km_ver: int | None = None) -> tuple[bool, int]:
+    """基于容器原版 android.software.app_widgets.xml 幂等生成含 4 项硬件 Keystore 特性声明的挂载源。"""
+    if not isinstance(km_ver, bool) and isinstance(km_ver, int) and km_ver in (300, 400, 500):
+        ver = km_ver
+    else:
+        ver = _read_config_attestation_version()
+    STOCK_FP_DIR.mkdir(parents=True, exist_ok=True)
+    base_xml = ""
+    if APP_WIDGETS_ORIG_XML.is_file():
+        try:
+            cand = _strip_injected_hw_keystore_xml(
+                APP_WIDGETS_ORIG_XML.read_text(encoding="utf-8", errors="replace")
+            )
+            if _is_valid_base_app_widgets_xml(cand):
+                base_xml = cand if cand.endswith("\n") else (cand + "\n")
+        except OSError:
+            base_xml = ""
+    if not base_xml:
+        base_xml = _read_container_app_widgets_xml()
+        STOCK_FP_ORIG_DIR.mkdir(parents=True, exist_ok=True)
+        os.chmod(STOCK_FP_ORIG_DIR, 0o700)
+        atomic_write(APP_WIDGETS_ORIG_XML, base_xml.encode("utf-8"), 0o644, 0, 0)
+
+    rendered = _render_hardware_keystore_features_xml(base_xml, ver)
+    if STOCK_APP_WIDGETS_XML.is_file():
+        try:
+            if STOCK_APP_WIDGETS_XML.read_bytes() == rendered:
+                return False, ver
+        except OSError:
+            pass
+    atomic_write(STOCK_APP_WIDGETS_XML, rendered, 0o644, 0, 0)
+    return True, ver
+
+
 def _remove_cell_vendor_dlkm_entry() -> bool:
     """仅从 cell.json 移除由旧版写入的 vendor_dlkm 覆盖条目（保留磁盘文件供 bixi-init-wrap 直接挂载）。"""
     if not CELL_JSON.is_file():
@@ -2034,14 +2240,18 @@ def collect_stealth_status() -> dict:
             pass
     selinux_custom_enabled = _is_stealth_enabled()
     wrap_v23 = _is_init_wrap_v23()
+    wrap_v26 = _is_init_wrap_v26()
+    hw_xml_ready = _is_valid_hw_keystore_xml(STOCK_APP_WIDGETS_XML)
     return {
-        "enabled": selinux_custom_enabled and STOCK_CMDLINE_PATH.is_file() and wrap_v23,
+        "enabled": selinux_custom_enabled and STOCK_CMDLINE_PATH.is_file() and wrap_v23 and (not wrap_v26 or hw_xml_ready),
         "init_wrap_v23": wrap_v23,
+        "init_wrap_v26": wrap_v26,
         "selinux_compat_active": selinux_custom_enabled,
         "selinux_compat_source": selinux_src,
         "cmdline_managed": STOCK_CMDLINE_PATH.is_file(),
         "otacerts_managed": _is_valid_private_otacerts(STOCK_OTACERTS_PATH),
         "vendor_dlkm_ready": (STOCK_FP_DIR / "vendor_dlkm.build.prop").is_file(),
+        "hw_keystore_xml_ready": hw_xml_ready,
         "serialno": serial,
     }
 
@@ -2123,7 +2333,7 @@ def _apply_stealth_board_first_api(vendor_prop: Path, use_active_pif: bool = Tru
 
 
 def set_stealth_state(enable: bool) -> dict:
-    """一键开启或关闭 v2.5 容器隐身增强（进程级定向 SELinux Enforcing + fopen/openat /proc 过滤 + 系统属性隐身 + uname + cmdline/serialno + otacerts + vendor_dlkm + board_first_api_level）。"""
+    """一键开启或关闭 v2.6 容器隐身增强（进程级定向 SELinux Enforcing + ART Java Build 修补 + 硬件 Keystore 特性 XML + fopen/openat /proc 过滤 + 系统属性隐身 + uname + cmdline/serialno + otacerts + vendor_dlkm + board_first_api_level）。"""
     steps: list[str] = []
     if enable:
         if STEALTH_OFF_FLAG.exists() or STEALTH_OFF_FLAG.is_symlink():
@@ -2134,6 +2344,7 @@ def set_stealth_state(enable: bool) -> dict:
             steps.append(f"1. SELinux 兼容库：已处于定向伪装版 ({SELINUX_COMPAT_CUSTOM})")
 
         wrap_v23 = _is_init_wrap_v23()
+        wrap_v26 = _is_init_wrap_v26()
         if wrap_v23:
             serial = _ensure_stable_serialno()
             _write_clean_cmdline(serial)
@@ -2158,7 +2369,23 @@ def set_stealth_state(enable: bool) -> dict:
             applied_api = _apply_stealth_board_first_api(vendor_prop, use_active_pif=True)
             if applied_api:
                 steps.append(f"6. 首发 API 属性补齐：已将 ro.board.first_api_level={applied_api} 写入 vendor.build.prop")
-            append_history("stealth", True, f"enabled serial={serial}")
+            if wrap_v26:
+                xml_changed, km_ver = _ensure_hardware_keystore_features_xml()
+                if xml_changed:
+                    steps.append(
+                        f"7. 硬件 Keystore 系统特性：已生成 {STOCK_APP_WIDGETS_XML} "
+                        f"(hardware_keystore={km_ver} + app_attest_key + device_id_attestation + verified_boot)"
+                    )
+                else:
+                    steps.append(
+                        f"7. 硬件 Keystore 系统特性：{STOCK_APP_WIDGETS_XML} 已就绪 (hardware_keystore={km_ver})"
+                    )
+            else:
+                steps.append(
+                    "[提示] 当前 bixi-init-wrap 尚未升级至 v2.6，已跳过硬件 Keystore 特性 XML 注入；"
+                    "请运行 v2.6 部署脚本升级 init 包装器。"
+                )
+            append_history("stealth", True, f"enabled serial={serial} hw_xml={'ok' if wrap_v26 else 'skip'}")
         else:
             # 未升级 v2.3+ bixi-init-wrap 时绝不向 config.toml 写入随机 serial，防止容器仍为 droidloom 导致 CannotAttestIds
             if CONFIG_TOML.is_file():
@@ -2169,13 +2396,13 @@ def set_stealth_state(enable: bool) -> dict:
                     reload_daemon()
             steps.append(
                 "[提示] 当前 /etc/droidloom/stock-fp/bixi-init-wrap 尚未升级至 v2.3+，"
-                "已跳过 cmdline / serial / otacerts / vendor_dlkm 注入（避免与容器默认 ro.serialno 失配）；"
-                "请先运行 v2.5 部署脚本升级 init 包装器。"
+                "已跳过 cmdline / serial / otacerts / vendor_dlkm / 硬件 Keystore XML 注入（避免与容器默认 ro.serialno 失配）；"
+                "请先运行 v2.6 部署脚本升级 init 包装器。"
             )
             append_history("stealth", True, "enabled_partial (init_wrap_v23 missing)")
     else:
         _set_cell_selinux_compat(False)
-        for p in (STOCK_CMDLINE_PATH, STOCK_OTACERTS_PATH, STEALTH_OFF_FLAG):
+        for p in (STOCK_CMDLINE_PATH, STOCK_OTACERTS_PATH, STOCK_APP_WIDGETS_XML, STEALTH_OFF_FLAG):
             if p.exists() or p.is_symlink():
                 p.unlink(missing_ok=True)
         dlkm_cleaned = False
@@ -2207,9 +2434,9 @@ def set_stealth_state(enable: bool) -> dict:
             cfg_txt = remove_toml_section_keys(cfg_txt, "attestation_ids", {"serial"})
             atomic_write(CONFIG_TOML, cfg_txt.encode("utf-8"), 0o600, 0, 0)
             rmsg = reload_daemon()
-            steps.append(f"已切回原版 libdroidloom_selinux_compat.so，清理 cmdline/otacerts{extra_str} 并移除 config.toml serial（{rmsg}）")
+            steps.append(f"已切回原版 libdroidloom_selinux_compat.so，清理 cmdline/otacerts/app_widgets.xml{extra_str} 并移除 config.toml serial（{rmsg}）")
         else:
-            steps.append(f"已切回原版 libdroidloom_selinux_compat.so 并清理 cmdline/otacerts{extra_str}")
+            steps.append(f"已切回原版 libdroidloom_selinux_compat.so 并清理 cmdline/otacerts/app_widgets.xml{extra_str}")
         append_history("stealth", True, "disabled")
     return {"enabled": enable, "steps": steps, "status": collect_stealth_status(), "need_restart": True}
 
@@ -2858,8 +3085,8 @@ WEBUI_HTML_TEMPLATE = """<!doctype html>
       <button class="okbtn" onclick="openPresetModal()">一键三绿预设</button>
       <button class="sec" onclick="doPost('/api/align-patch',{})">一键对齐补丁</button>
       <button class="sec" onclick="doPost('/api/monitor/run',{force_sync:false})">重新检测到期/吊销</button>
-      <button class="sec" onclick="doPost('/api/stealth',{enable:true})">开启 v2.5 隐身增强</button>
-      <button class="sec" onclick="doPost('/api/stealth',{enable:false})">关闭 v2.5 隐身增强</button>
+      <button class="sec" onclick="doPost('/api/stealth',{enable:true})">开启 v2.6 隐身增强</button>
+      <button class="sec" onclick="doPost('/api/stealth',{enable:false})">关闭 v2.6 隐身增强</button>
     </div>
     <div class="row">
       <button class="sec" onclick="doPost('/api/keymint-ver',{version:300})">证明 V3 (300·推荐)</button>
@@ -3088,14 +3315,16 @@ async function loadAll() {
       'KeyMint 证明策略',
       'attestation_version=' + kmVer + ' (KeyMint V' + Math.floor(kmVer / 100) + ') · include_module_hash=' + (mhOn ? 'true（透传）' : 'false（已屏蔽）')
     );
+    const wrapVer = stl.init_wrap_v26 ? 'v2.6' : (stl.init_wrap_v23 ? 'v2.3+' : '旧版');
     const stlDesc = (stl.enabled ? '已启用' : '未完全启用')
-      + ' · init_wrap=' + (stl.init_wrap_v23 ? 'v2.3+' : '旧版')
-      + ' · selinux=' + (stl.selinux_compat_active ? '定制' : '原版')
+      + ' · init_wrap=' + wrapVer
+      + ' · selinux=' + (stl.selinux_compat_active ? '定制v2.6' : '原版')
       + ' · cmdline=' + (stl.cmdline_managed ? '已净化' : '默认')
       + ' · otacerts=' + (stl.otacerts_managed ? '私有' : '默认')
       + ' · vendor_dlkm=' + (stl.vendor_dlkm_ready ? '就绪' : '未就绪')
+      + ' · hw_xml=' + (stl.hw_keystore_xml_ready ? '就绪' : '未就绪')
       + ' · serial=' + (stl.serialno || '未设');
-    addKv(kv, 'v2.5 隐身增强', stlDesc);
+    addKv(kv, 'v2.6 隐身增强', stlDesc);
     let kbDesc = '本地自签占位链（请导入 keybox.xml）';
     if (!kb.using_placeholder && kb.valid) {
       const algos = (kb.algorithms || []).join(' / ') || 'KEY';
@@ -3409,12 +3638,12 @@ def run_webui(port: int) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(
         prog="bixi-keymint-ctl",
-        description="Xiaomi MIX Flip 2 (bixi) 宿主机原生 AOSP KeyMint 管理工具 (v2.5.0)",
+        description="Xiaomi MIX Flip 2 (bixi) 宿主机原生 AOSP KeyMint 管理工具 (v2.6.0)",
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
     sub.add_parser("status", help="查看宿主机 KeyMint 模式、CBOR 探活、Keybox 剩余天数与容器属性")
 
-    p_stl = sub.add_parser("stealth", help="管理 v2.5 容器隐身增强（进程级定向 SELinux Enforcing、fopen/openat /proc 过滤、系统属性隐身、uname、cmdline/serialno、otacerts 与 vendor_dlkm）")
+    p_stl = sub.add_parser("stealth", help="管理 v2.6 容器隐身增强（进程级定向 SELinux Enforcing、ART Java Build 修补、硬件 Keystore 特性 XML、fopen/openat /proc 过滤、系统属性隐身、uname、cmdline/serialno、otacerts 与 vendor_dlkm）")
     p_stl.add_argument("action", choices=["on", "off", "status"], help="操作类型：on 开启 / off 关闭 / status 查看状态")
 
     p_pre = sub.add_parser("preset", help="一键三绿预设（默认保留原厂 bixi 指纹 + 自动对齐补丁 + 刷新缓存）")
@@ -3496,14 +3725,16 @@ def main() -> None:
                 f"attestation_version={km_ver}  include_module_hash={str(mh_on).lower()}"
             )
         stl = st.get("stealth") or {}
+        wrap_label = "v2.6" if stl.get("init_wrap_v26") else ("v2.3+" if stl.get("init_wrap_v23") else "旧版")
         print(
-            "容器隐身增强 (v2.5) : "
+            "容器隐身增强 (v2.6) : "
             f"{'已启用' if stl.get('enabled') else '未完全启用'} "
-            f"(init_wrap={'v2.3+' if stl.get('init_wrap_v23') else '旧版'}, "
-            f"selinux_compat={'定制v2.5' if stl.get('selinux_compat_active') else '原版'}, "
+            f"(init_wrap={wrap_label}, "
+            f"selinux_compat={'定制v2.6' if stl.get('selinux_compat_active') else '原版'}, "
             f"cmdline={'已净化' if stl.get('cmdline_managed') else '默认'}, "
             f"otacerts={'私有' if stl.get('otacerts_managed') else '默认'}, "
             f"vendor_dlkm={'就绪' if stl.get('vendor_dlkm_ready') else '未就绪'}, "
+            f"hw_xml={'就绪' if stl.get('hw_keystore_xml_ready') else '未就绪'}, "
             f"serial={stl.get('serialno') or '未设'})"
         )
         kb = st["keybox"]
@@ -3540,7 +3771,7 @@ def main() -> None:
                 res = set_stealth_state(args.action == "on")
             except Exception as exc:
                 die(str(exc))
-            print(f"[OK] 容器隐身增强 (v2.5) 已{'开启' if res['enabled'] else '关闭'}：")
+            print(f"[OK] 容器隐身增强 (v2.6) 已{'开启' if res['enabled'] else '关闭'}：")
             for s in res["steps"]:
                 print(" ", s)
             if res.get("need_restart"):

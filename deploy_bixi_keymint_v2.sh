@@ -13,11 +13,11 @@ BASE_URL="https://raw.githubusercontent.com/Akenari011/denial-xiaomi-bixi/power-
 DAEMON_URL="${BASE_URL}/bixi-keybox-keymintd"
 DAEMON_SHA256="fcd290957965845c26473c4d16aa51c45ecaf28f411744826308345372e5ed53"
 CTL_URL="${BASE_URL}/bixi-keymint-ctl"
-CTL_SHA256="12f955b11d7dca25e5dd2e6bc1510ade644b798c53640ba706e4709f1869e2d9"
+CTL_SHA256="b2368f3a6ffbfef78a1b223262b95ec1c37dbc41bb91fe6d536ae3d43e64ce75"
 INIT_WRAP_URL="${BASE_URL}/bixi-init-wrap"
-INIT_WRAP_SHA256="2c994bc8e5c1b03c34216585219abbd34a1d4ef7b0e844497d1ea01e10fcf624"
+INIT_WRAP_SHA256="f66ff15ac55cec6ea12f705710954649b598d31a5cb79934b0bec048fbf1da82"
 SELINUX_SO_URL="${BASE_URL}/libbixi_selinux_compat.so"
-SELINUX_SO_SHA256="c5266695fe649f1272fabcdc8e514804d4f41da30e03f6fbea47fbd36681b4e8"
+SELINUX_SO_SHA256="a9d6b036bea5f987e8b61cf43c5cc1854391903ad29a777b3d5f4deab118258e"
 
 DAEMON_BIN="/usr/local/bin/bixi-keybox-keymintd"
 CTL_BIN="/usr/local/bin/bixi-keymint-ctl"
@@ -27,6 +27,7 @@ SELINUX_SO_STOCK="/usr/lib/droidloom/current/lib64/libdroidloom_selinux_compat.s
 INIT_WRAP_BIN="/etc/droidloom/stock-fp/bixi-init-wrap"
 STOCK_CMDLINE="/etc/droidloom/stock-fp/cmdline"
 STOCK_OTACERTS="/etc/droidloom/stock-fp/otacerts.zip"
+STOCK_APP_WIDGETS_XML="/etc/droidloom/stock-fp/app_widgets.xml"
 STEALTH_OFF_FLAG="/etc/droidloom/stock-fp/selinux-stealth.off"
 VENDOR_DLKM_PROP="/etc/droidloom/stock-fp/vendor_dlkm.build.prop"
 VENDOR_PROP="/etc/droidloom/stock-fp/vendor.build.prop"
@@ -38,6 +39,7 @@ SERIALNO_FILE="${STATE_DIR}/serialno"
 BACKUP_DIR="/var/backups/bixi-keymint"
 VENDOR_DLKM_ORIG="${BACKUP_DIR}/stock-fp-orig/vendor_dlkm.build.prop"
 VENDOR_PROP_ORIG="${BACKUP_DIR}/stock-fp-orig/vendor.build.prop"
+APP_WIDGETS_ORIG_XML="${BACKUP_DIR}/stock-fp-orig/app_widgets.xml"
 VENDOR_DLKM_FLAG="${BACKUP_DIR}/vendor_dlkm_managed.flag"
 SOCKET_UNIT="/etc/systemd/system/bixi-keymint.socket"
 SERVICE_UNIT="/etc/systemd/system/bixi-keymint.service"
@@ -61,7 +63,7 @@ DO_ROLLBACK=0
 
 usage() {
   echo "用法: sudo $0 [--keybox 本地keybox.xml] [--vbmeta-digest 64位十六进制] [--daemon-bin 本地二进制] [--ctl-bin 本地管理脚本] [--init-wrap-bin 本地init包装器] [--selinux-so 本地SELinux伪装库] [--no-stealth] [--rollback]" >&2
-  echo "  说明: --no-stealth 仅跳过本次部署时自动开启 v2.5 隐身增强，不修改既有 stealth 状态。" >&2
+  echo "  说明: --no-stealth 仅跳过本次部署时自动开启 v2.6 隐身增强，不修改既有 stealth 状态。" >&2
 }
 
 is_hex64() {
@@ -191,7 +193,7 @@ if [ "$DO_ROLLBACK" -eq 1 ]; then
     install -m 0755 -o root -g root "${BACKUP_DIR}/bixi-init-wrap.orig" "$INIT_WRAP_BIN"
     echo "  [已还原] 原版 /etc/droidloom/stock-fp/bixi-init-wrap"
   fi
-  rm -f "$STOCK_CMDLINE" "$STOCK_OTACERTS" "$STEALTH_OFF_FLAG" "$SELINUX_SO_BIN"
+  rm -f "$STOCK_CMDLINE" "$STOCK_OTACERTS" "$STOCK_APP_WIDGETS_XML" "$APP_WIDGETS_ORIG_XML" "$STEALTH_OFF_FLAG" "$SELINUX_SO_BIN"
   rmdir "$LIB_DIR" >/dev/null 2>&1 || true
   rm -f "${STATE_DIR}/active_pif.json"
   if [ -f "$CONFIG_TOML" ]; then
@@ -360,7 +362,7 @@ cleanup_tmp() {
 }
 trap cleanup_tmp EXIT
 
-echo "==> 1. 下载并逐字节校验 v2.5 全部产物（守护进程 / 管理工具 / init 包装器 / SELinux 伪装库）"
+echo "==> 1. 下载并逐字节校验 v2.6 全部产物（守护进程 / 管理工具 / init 包装器 / SELinux 伪装库）"
 DAEMON_TMP="${TMP_WORK}/bixi-keybox-keymintd"
 if [ -n "$LOCAL_DAEMON" ]; then
   cp -a "$LOCAL_DAEMON" "$DAEMON_TMP"
@@ -474,6 +476,16 @@ HAD_PREV_OTACERTS=0
 if [ -f "$STOCK_OTACERTS" ]; then
   cp -a "$STOCK_OTACERTS" "${BACKUP_DIR}/otacerts.zip.${TS}"
   HAD_PREV_OTACERTS=1
+fi
+HAD_PREV_APP_WIDGETS_XML=0
+if [ -f "$STOCK_APP_WIDGETS_XML" ]; then
+  cp -a "$STOCK_APP_WIDGETS_XML" "${BACKUP_DIR}/app_widgets.xml.${TS}"
+  HAD_PREV_APP_WIDGETS_XML=1
+fi
+HAD_PREV_APP_WIDGETS_ORIG_XML=0
+if [ -f "$APP_WIDGETS_ORIG_XML" ]; then
+  cp -a "$APP_WIDGETS_ORIG_XML" "${BACKUP_DIR}/app_widgets.xml.orig.${TS}"
+  HAD_PREV_APP_WIDGETS_ORIG_XML=1
 fi
 HAD_PREV_STEALTH_OFF=0
 if [ -f "$STEALTH_OFF_FLAG" ]; then
@@ -610,6 +622,17 @@ rollback_on_fail() {
   else
     rm -f "$STOCK_OTACERTS" 2>/dev/null || true
   fi
+  if [ "$HAD_PREV_APP_WIDGETS_XML" -eq 1 ]; then
+    cp -a "${BACKUP_DIR}/app_widgets.xml.${TS}" "$STOCK_APP_WIDGETS_XML" 2>/dev/null || true
+  else
+    rm -f "$STOCK_APP_WIDGETS_XML" 2>/dev/null || true
+  fi
+  if [ "$HAD_PREV_APP_WIDGETS_ORIG_XML" -eq 1 ]; then
+    mkdir -p "${BACKUP_DIR}/stock-fp-orig" 2>/dev/null || true
+    cp -a "${BACKUP_DIR}/app_widgets.xml.orig.${TS}" "$APP_WIDGETS_ORIG_XML" 2>/dev/null || true
+  else
+    rm -f "$APP_WIDGETS_ORIG_XML" 2>/dev/null || true
+  fi
   if [ "$HAD_PREV_STEALTH_OFF" -eq 1 ]; then
     cp -a "${BACKUP_DIR}/selinux-stealth.off.${TS}" "$STEALTH_OFF_FLAG" 2>/dev/null || true
   else
@@ -693,7 +716,7 @@ echo "  使用 vbmeta digest: ${VBMETA_DIGEST:0:16}...${VBMETA_DIGEST:48:16}"
 
 if [ ! -f "$CONFIG_TOML" ]; then
   cat > "${TMP_WORK}/config.toml" <<EOF
-# Xiaomi MIX Flip 2 (bixi) 宿主机原生 AOSP KeyMint 配置 (v2.5)
+# Xiaomi MIX Flip 2 (bixi) 宿主机原生 AOSP KeyMint 配置 (v2.6)
 [trust]
 vb_hash = "${VBMETA_DIGEST}"
 security_patch = "auto"
@@ -818,7 +841,7 @@ CELL_ANDROID_INIT="$(python3 -c 'import json; print(json.load(open("/etc/droidlo
 if [ "$CELL_ANDROID_INIT" = "$INIT_WRAP_BIN" ] && [ -d /etc/droidloom/stock-fp ]; then
   install -m 0755 -o root -g root "$INIT_WRAP_TMP" "${INIT_WRAP_BIN}.new"
   mv -f "${INIT_WRAP_BIN}.new" "$INIT_WRAP_BIN"
-  echo "  [已升级] v2.3+ 静态 PID 1 挂载包装器 -> $INIT_WRAP_BIN"
+  echo "  [已升级] v2.6 静态 PID 1 挂载包装器 -> $INIT_WRAP_BIN"
 else
   echo "  [跳过] cell.json android_init (${CELL_ANDROID_INIT:-空}) 非 $INIT_WRAP_BIN，保持原有 init 不变"
 fi
@@ -918,7 +941,7 @@ systemctl enable --now bixi-keymint.socket
 echo "==> 5. 对 /run/keymint/worker.sock 执行真实 CBOR 硬件信息探活"
 "$DAEMON_BIN" --probe "$SOCKET_PATH"
 
-echo "==> 6. 更新 /etc/droidloom/droidloom-framework.rc、cell.json 与 v2.5 容器隐身增强"
+echo "==> 6. 更新 /etc/droidloom/droidloom-framework.rc、cell.json 与 v2.6 容器隐身增强"
 RC_BASE="${TMP_WORK}/framework.rc.base"
 if [ -f "$CUSTOM_RC" ]; then
   python3 - "$CUSTOM_RC" "$RC_BASE" <<'PY'
@@ -997,7 +1020,7 @@ print(f"  [OK] cell.json 更新完成（共保留 {len(overrides)} 条 android_f
 PY
 
 if [ "$ENABLE_STEALTH" -eq 1 ]; then
-  echo "==> 6.5 启用 v2.5 容器隐身增强（定向 SELinux Enforcing + fopen/openat /proc 过滤 + 系统属性隐身 + uname + cmdline/serialno + otacerts + vendor_dlkm + board_first_api_level）"
+  echo "==> 6.5 启用 v2.6 容器隐身增强（定向 SELinux Enforcing + ART Java Build 修补 + 硬件 Keystore 特性 XML + fopen/openat /proc 过滤 + 系统属性隐身 + uname + cmdline/serialno + otacerts + vendor_dlkm + board_first_api_level）"
   "$CTL_BIN" stealth on
 fi
 
@@ -1023,8 +1046,8 @@ DMAIL_AFTER="missing"
 [ -f /usr/bin/dmail ] && DMAIL_AFTER="$(sha256sum /usr/bin/dmail | awk '{print substr($1,1,12)}')"
 echo "  [保护核验] steinerd=${STEINER_BEFORE}->${STEINER_AFTER}  dmail=${DMAIL_BEFORE}->${DMAIL_AFTER}"
 echo ""
-echo "[OK] 宿主机原生 AOSP KeyMint (v2.5.0，KeyMint V3 300 + 屏蔽 moduleHash + fopen 防穿透 + 系统属性深度隐身) 已部署并探活通过！"
-echo "  1. 请在当前桌面终端执行一次普通用户重启让容器加载 v2.5 增强: droidloomctl restart"
+echo "[OK] 宿主机原生 AOSP KeyMint (v2.6.0，KeyMint V3 300 + 屏蔽 moduleHash + ART Java Build 修补 + 硬件 Keystore 特性声明 + fopen 防穿透) 已部署并探活通过！"
+echo "  1. 请在当前桌面终端执行一次普通用户重启让容器加载 v2.6 增强: droidloomctl restart"
 echo "  2. 免重启热切证明版本 / moduleHash 对照测试:                  sudo bixi-keymint-ctl keymint-ver 300|400|500  /  module-hash off|on"
 echo "  3. 如需切换 Pixel Canary 指纹或还原原厂指纹:                  sudo bixi-keymint-ctl preset --fetch-pixel-beta  或  restore-fp"
 echo "  4. 如需一键完全回滚至初始状态:                                sudo bash $0 --rollback"
