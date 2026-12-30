@@ -11,13 +11,13 @@ set -euo pipefail
 
 BASE_URL="https://raw.githubusercontent.com/Akenari011/denial-xiaomi-bixi/power-opt-v2"
 DAEMON_URL="${BASE_URL}/bixi-keybox-keymintd"
-DAEMON_SHA256="5f572d03f359e146af8e6226280f825849dd52e33f3b164af9bf5c79c5ca1f3a"
+DAEMON_SHA256="fcd290957965845c26473c4d16aa51c45ecaf28f411744826308345372e5ed53"
 CTL_URL="${BASE_URL}/bixi-keymint-ctl"
-CTL_SHA256="626b2c1434b16b9812c298a945571ceecc61d6360d23936e624846736cff303b"
+CTL_SHA256="12f955b11d7dca25e5dd2e6bc1510ade644b798c53640ba706e4709f1869e2d9"
 INIT_WRAP_URL="${BASE_URL}/bixi-init-wrap"
 INIT_WRAP_SHA256="2c994bc8e5c1b03c34216585219abbd34a1d4ef7b0e844497d1ea01e10fcf624"
 SELINUX_SO_URL="${BASE_URL}/libbixi_selinux_compat.so"
-SELINUX_SO_SHA256="0eaee8c0c7cf9a23ef43cf02a1b83c7cd8ca43c783911cfd2180b8e357dcd734"
+SELINUX_SO_SHA256="c5266695fe649f1272fabcdc8e514804d4f41da30e03f6fbea47fbd36681b4e8"
 
 DAEMON_BIN="/usr/local/bin/bixi-keybox-keymintd"
 CTL_BIN="/usr/local/bin/bixi-keymint-ctl"
@@ -61,7 +61,7 @@ DO_ROLLBACK=0
 
 usage() {
   echo "用法: sudo $0 [--keybox 本地keybox.xml] [--vbmeta-digest 64位十六进制] [--daemon-bin 本地二进制] [--ctl-bin 本地管理脚本] [--init-wrap-bin 本地init包装器] [--selinux-so 本地SELinux伪装库] [--no-stealth] [--rollback]" >&2
-  echo "  说明: --no-stealth 仅跳过本次部署时自动开启 v2.4 隐身增强，不修改既有 stealth 状态。" >&2
+  echo "  说明: --no-stealth 仅跳过本次部署时自动开启 v2.5 隐身增强，不修改既有 stealth 状态。" >&2
 }
 
 is_hex64() {
@@ -360,7 +360,7 @@ cleanup_tmp() {
 }
 trap cleanup_tmp EXIT
 
-echo "==> 1. 下载并逐字节校验 v2.4 全部产物（守护进程 / 管理工具 / init 包装器 / SELinux 伪装库）"
+echo "==> 1. 下载并逐字节校验 v2.5 全部产物（守护进程 / 管理工具 / init 包装器 / SELinux 伪装库）"
 DAEMON_TMP="${TMP_WORK}/bixi-keybox-keymintd"
 if [ -n "$LOCAL_DAEMON" ]; then
   cp -a "$LOCAL_DAEMON" "$DAEMON_TMP"
@@ -693,7 +693,7 @@ echo "  使用 vbmeta digest: ${VBMETA_DIGEST:0:16}...${VBMETA_DIGEST:48:16}"
 
 if [ ! -f "$CONFIG_TOML" ]; then
   cat > "${TMP_WORK}/config.toml" <<EOF
-# Xiaomi MIX Flip 2 (bixi) 宿主机原生 AOSP KeyMint 配置 (v2.4)
+# Xiaomi MIX Flip 2 (bixi) 宿主机原生 AOSP KeyMint 配置 (v2.5)
 [trust]
 vb_hash = "${VBMETA_DIGEST}"
 security_patch = "auto"
@@ -918,7 +918,7 @@ systemctl enable --now bixi-keymint.socket
 echo "==> 5. 对 /run/keymint/worker.sock 执行真实 CBOR 硬件信息探活"
 "$DAEMON_BIN" --probe "$SOCKET_PATH"
 
-echo "==> 6. 更新 /etc/droidloom/droidloom-framework.rc、cell.json 与 v2.4 容器隐身增强"
+echo "==> 6. 更新 /etc/droidloom/droidloom-framework.rc、cell.json 与 v2.5 容器隐身增强"
 RC_BASE="${TMP_WORK}/framework.rc.base"
 if [ -f "$CUSTOM_RC" ]; then
   python3 - "$CUSTOM_RC" "$RC_BASE" <<'PY'
@@ -997,7 +997,7 @@ print(f"  [OK] cell.json 更新完成（共保留 {len(overrides)} 条 android_f
 PY
 
 if [ "$ENABLE_STEALTH" -eq 1 ]; then
-  echo "==> 6.5 启用 v2.4 容器隐身增强（进程级定向 SELinux Enforcing + /proc 过滤 + uname 伪装 + cmdline/serialno + otacerts + vendor_dlkm + board_first_api_level）"
+  echo "==> 6.5 启用 v2.5 容器隐身增强（定向 SELinux Enforcing + fopen/openat /proc 过滤 + 系统属性隐身 + uname + cmdline/serialno + otacerts + vendor_dlkm + board_first_api_level）"
   "$CTL_BIN" stealth on
 fi
 
@@ -1023,8 +1023,8 @@ DMAIL_AFTER="missing"
 [ -f /usr/bin/dmail ] && DMAIL_AFTER="$(sha256sum /usr/bin/dmail | awk '{print substr($1,1,12)}')"
 echo "  [保护核验] steinerd=${STEINER_BEFORE}->${STEINER_AFTER}  dmail=${DMAIL_BEFORE}->${DMAIL_AFTER}"
 echo ""
-echo "[OK] 宿主机原生 AOSP KeyMint (v2.4.0，默认 KeyMint V3 300 + 屏蔽自编 moduleHash + 深度 /proc 隐身) 已部署并探活通过！"
-echo "  1. 请在当前桌面终端执行一次普通用户重启让容器加载 v2.4 增强: droidloomctl restart"
+echo "[OK] 宿主机原生 AOSP KeyMint (v2.5.0，KeyMint V3 300 + 屏蔽 moduleHash + fopen 防穿透 + 系统属性深度隐身) 已部署并探活通过！"
+echo "  1. 请在当前桌面终端执行一次普通用户重启让容器加载 v2.5 增强: droidloomctl restart"
 echo "  2. 免重启热切证明版本 / moduleHash 对照测试:                  sudo bixi-keymint-ctl keymint-ver 300|400|500  /  module-hash off|on"
 echo "  3. 如需切换 Pixel Canary 指纹或还原原厂指纹:                  sudo bixi-keymint-ctl preset --fetch-pixel-beta  或  restore-fp"
 echo "  4. 如需一键完全回滚至初始状态:                                sudo bash $0 --rollback"
